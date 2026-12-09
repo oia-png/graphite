@@ -81,8 +81,14 @@ int resident_load(Context& context) {
             if (avail > 0 && file_bytes > 0) {
                 constexpr double kGiB = 1073741824.0;
                 if (o.resident_budget > 0 && o.resident_budget > room) {
-                    // fork: the budget is a ceiling. Free RAM differs between loads (other programs, an idle reload),
-                    // so a budget that fit at one start must not stop the next one: take what fits now.
+                    // The budget is a ceiling: free RAM differs between loads (other programs, an idle reload), so a
+                    // budget that fit at one start takes what fits at the next. No room at all is still refused (0
+                    // would mean the automatic size).
+                    if (room == 0) {
+                        return fatal_start_error("--resident-budget-gib " + gib_text(o.resident_budget) + ": no RAM left for "
+                                                 "experts (" + gib_text(avail) + " GiB free, " + gib_text(resident_headroom) +
+                                                 " GiB reserve, file cache and the driver's page tracking)");
+                    }
                     basalt::log::warn("basalt", "--resident-budget-gib %s above what fits now (%s GiB free, %s GiB reserve, "
                                       "file cache and page tracking): %s GiB of experts in RAM",
                                       gib_text(o.resident_budget).c_str(), gib_text(avail).c_str(),
