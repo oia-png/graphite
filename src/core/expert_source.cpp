@@ -677,11 +677,33 @@ bool FileExpertSource::plan_cache_complement(
     }
 
     const uint64_t spare_at = bytes;
-    if (bytes == 0 || bytes + spare_bytes > budget) {   // no room: an evicted expert has nowhere to go
+    if (bytes > 0 && !spare_sizes.empty() && bytes + spare_bytes > budget) {
+        // Fewer places rather than none: the experts took the budget but what is left of it still holds some places,
+        // each size its share (a swap that finds no place of its size is skipped, the others run). Without this a
+        // complement that just fits, the usual case with every expert in RAM, froze the GPU cache on its start profile.
+        const uint64_t left = budget > bytes ? budget - bytes : 0;
+        int64_t want = 0, have = 0;
+        uint64_t kept = 0;
+        for (auto& [b, n] : spare_sizes) {
+            want += n;
+            n = (int64_t) ((uint64_t) n * left / spare_bytes);
+            have += n;
+            kept += (uint64_t) n * stride(b);
+        }
+        spare_sizes.erase(std::remove_if(spare_sizes.begin(), spare_sizes.end(), [](const auto& x) { return x.second <= 0; }),
+                          spare_sizes.end());
+        if (!spare_sizes.empty())
+            basalt::log::warn("basalt", "FileExpertSource: the adaptive swaps get %lld of %lld free places (%.2f of %.2f GiB): "
+                                        "the %.2f GiB of experts leave no more room in the RAM budget",
+                              (long long) have, (long long) want, (double) kept / 1073741824.0,
+                              (double) spare_bytes / 1073741824.0, (double) bytes / 1073741824.0);
+        spare_bytes = kept;
+    }
+    if (bytes == 0 || spare_sizes.empty()) {   // no room: an evicted expert has nowhere to go
         if (spares_want_ > 0 && bytes > 0)
             basalt::log::warn("basalt", "FileExpertSource: the adaptive swaps have no free place: the %.2f GiB of experts "
-                                        "leave no room in the RAM budget for the %.2f GiB of places",
-                         (double) bytes / 1073741824.0, (double) spare_bytes / 1073741824.0);
+                                        "leave no room in the RAM budget for the places",
+                         (double) bytes / 1073741824.0);
         spare_sizes.clear();
     } else bytes += spare_bytes;
 
