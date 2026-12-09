@@ -66,13 +66,17 @@ public:
     /// state), at most prompt.size() - 1 tokens; tokens == 0 when there is none.
     Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, bool cvec) const;
 
-    /// Bytes `load` allocates for `m` (the RAM admission's figure).
-    uint64_t load_bytes(const Match& m) const;
+    /// Bytes `load` allocates for `m` (the RAM admission's figure); with `defer_kv`, without the K/V.
+    uint64_t load_bytes(const Match& m, bool defer_kv = false) const;
 
     /// The image of `m` cut at m.tokens: `out.live` is the state there, `out.kv` the K/V up to it, `out.checkpoints`
     /// the chain's root (its shortest checkpoint) and that state once more when it is a checkpoint.  A file that fails
     /// any check is deleted and false returned with `error`; the file stays otherwise (a later prompt may match it).
-    bool load(const Match& m, SavedConversation& out, std::string& error);
+    /// `defer_kv`: the K/V buffers stay in the files (ConversationBuffer::defer) and are read, checked block by block,
+    /// a piece at a time when the image is restored, so a conversation larger than the free RAM still comes back; a
+    /// file that changed or went in between fails that restore (the prompt is then read again).  A conversation still
+    /// in the write queue is copied out of RAM as without it.
+    bool load(const Match& m, SavedConversation& out, std::string& error, bool defer_kv = false);
 
     /// Queues `image` for writing; the writer thread owns it from here.  Files it supersedes (the same conversation
     /// a turn back) are dropped.  False when the queue is over its byte cap (nothing queued).

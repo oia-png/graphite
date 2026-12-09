@@ -55,8 +55,12 @@ public:
     basalt::model::Result running_restored(int64_t pos, const uint8_t* head) override;
     size_t cells_bytes(int64_t positions) const override;
     basalt::model::Result save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override;
+    basalt::model::Result save_cells_deferred(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override;
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override;
     int64_t disk_row_cells() const override { return basalt::kernels::qsa_real_shapes().idx_block; }
+    // A conversation of a few thousand tokens comes back from disk faster than it is read again only by a little, but a
+    // restart or a power cut should not lose any conversation worth a wait: keep them from 2048 tokens.
+    int64_t disk_min_tokens() const override { return 2048; }
     basalt::model::Result set_history(const int32_t* tokens, int64_t n) override;
 
     // pictures
@@ -114,6 +118,13 @@ private:
     bool solo_now() const { return e_.solo() || solo_win_; }
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
+    int64_t read_end_ = 0;   ///< the end of the last prompt part read (the age experiment's extent)
+    /// --kv-window with parts: the engine's position = the conversation's + off_ (the memory zone before it); seq_end_ is
+    /// the engine's end of the conversation (what becomes a part when the next one starts)
+    int64_t off_ = 0;
+    int64_t seq_end_ = 0;
+    basalt::model::Result begin_if_new(int64_t pos);
+    bool age_new_ = false;   ///< the read began at position 0 (the age experiment forgets the slot's earlier pages)
 };
 
 }  // namespace basalt::models::qwen4exp::serve

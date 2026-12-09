@@ -4,6 +4,7 @@
 #include "basalt/model/batch_check.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/decode/kv_archive.hpp"
 #include "../../../program/serve/session_engine.hpp"
 #include "qfn_session.hpp"
 
@@ -187,6 +188,15 @@ int QfnEngine::serve() {
     warm_solo_graphs();
     warm_batch_graphs();
     warm_prompt_path(static_cast<QfnSession&>(*started.sessions[0]));
+    // --kv-window with the codec: conversations become parts from here on, and the server's context leaves room for a
+    // memory zone before each conversation (the sessions keep their cells)
+    cells_cap_ = o.max_context;
+    if (const int64_t zone = basalt::core::kv_archive::zone_max(); zone > 0) {
+        basalt::core::kv_archive::enable_parts();
+        o.max_context -= zone;
+        basalt::log::info("basalt serve", "K/V archive: conversations of up to %lld positions, a memory zone of up to "
+                          "%lld before each", (long long) o.max_context, (long long) zone);
+    }
     const int code = basalt::program::serve::run_session(o, model_file, *adapter, started);
     at_exit();
     return code;

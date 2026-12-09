@@ -81,11 +81,13 @@ int resident_load(Context& context) {
             if (avail > 0 && file_bytes > 0) {
                 constexpr double kGiB = 1073741824.0;
                 if (o.resident_budget > 0 && o.resident_budget > room) {
-                    return fatal_start_error(
-                        "--resident-budget-gib " + gib_text(o.resident_budget) + " too high: " + gib_text(avail) +
-                        " GiB free, " + gib_text(resident_headroom) + " GiB reserve, file cache and the driver's page "
-                        "tracking; max " +
-                        gib_text(room));
+                    // fork: the budget is a ceiling. Free RAM differs between loads (other programs, an idle reload),
+                    // so a budget that fit at one start must not stop the next one: take what fits now.
+                    basalt::log::warn("basalt", "--resident-budget-gib %s above what fits now (%s GiB free, %s GiB reserve, "
+                                      "file cache and page tracking): %s GiB of experts in RAM",
+                                      gib_text(o.resident_budget).c_str(), gib_text(avail).c_str(),
+                                      gib_text(resident_headroom).c_str(), gib_text(room).c_str());
+                    o.resident_budget = room;
                 }
                 basalt::log::info("basalt generate", "RAM floor %.1f GiB (%.1f file cache) of %.1f GiB free, %.1f GiB "
                                      "experts on SSD, RAM copy <= %.1f GiB", (double) (avail - room) / kGiB,

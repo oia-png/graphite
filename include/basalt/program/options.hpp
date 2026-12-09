@@ -58,6 +58,13 @@ struct CommonOptions {
     /// --kv-resident N: K/V streaming, N cells of each attention layer in VRAM and the rest in page-locked RAM (0: all in
     /// VRAM), for the models that take it
     int64_t kv_resident = 0;
+    /// --kv-window N: the newest N cells of each attention layer stay in VRAM and older ones go to an archive on disk, from
+    /// which the magnifier brings back the blocks a prompt wants (0: off; qwen4exp, one slot)
+    int64_t kv_window = 0;
+    /// --kv-archive-dir PATH: where --kv-window keeps its archive (empty: the system's temporary folder)
+    std::string kv_archive_dir;
+    /// --kv-archive-codec FILE: the archive's pages coded with KVTC (a calibration file; empty: q4_0 pages as they are)
+    std::string kv_archive_codec;
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
     std::string ple_io = "direct";

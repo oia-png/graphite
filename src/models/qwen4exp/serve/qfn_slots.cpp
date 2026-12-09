@@ -3,6 +3,8 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
+#include "basalt/models/qwen4exp/decode/lupa_sim.hpp"
+#include "basalt/models/qwen4exp/decode/kv_archive.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
 #include "qfn_session.hpp"
@@ -34,6 +36,26 @@ void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
     v.ple_token = t.ple_token;
     v.ple.token = &v.ple_token;
     v.ple.prev = v.ple_prev;
+}
+
+void QfnEngine::set_slot_offset(int b, int64_t off) {
+    if (slot_off_.size() <= (size_t) b) slot_off_.resize((size_t) b + 1, 0);
+    slot_off_[(size_t) b] = off;
+}
+
+// --kv-window: a decode window's blocks get pages in the ring (a prompt's chunks prepare their own); `positions` is the
+// engine's own end of the window, not the backing's
+Result QfnEngine::archive_ensure(int b, int64_t positions) {
+    std::string ae;
+    if (basalt::core::kv_archive::on() &&
+        !basalt::core::kv_archive::ensure(slot_state(b), positions, [this](std::string& e) { return kv_drain(e); }, ae))
+        return {Status::Error, ae};
+    return {};
+}
+
+int64_t QfnEngine::archive_begin(int b, int64_t cells, std::string& e) {
+    return basalt::core::kv_archive::begin_conversation(slot_state(b), cells,
+                                                         [this](std::string& de) { return kv_drain(de); }, e);
 }
 
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
@@ -229,7 +251,8 @@ size_t QfnEngine::slot_cells_bytes(int b, int64_t positions) {
     return n;
 }
 
-bool QfnEngine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e) {
+bool QfnEngine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e,
+                                bool deferred) {
     solo_leave(e);
     basalt::core::SessionState& u = slot_state(b);
     if (!ver.wait_commit(e) || cudaDeviceSynchronize() != cudaSuccess) {
@@ -239,7 +262,9 @@ bool QfnEngine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>
     kv.clear();
     for (int64_t j = 0; j < u.qsa_alloc; ++j) {
         kv.emplace_back();
-        if (!basalt::core::conversation_kv_save(kv.back(), u.qsa_states[u.qsa_ord0 + j], g, positions, true, e)) return false;
+        const basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
+        if (deferred ? !basalt::core::conversation_kv_save_deferred(kv.back(), st, g, positions, true, e)
+                     : !basalt::core::conversation_kv_save(kv.back(), st, g, positions, true, e)) return false;
     }
     if (draft_cells()) {
         kv.emplace_back();
@@ -314,8 +339,12 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         make_view(sviews[k][(size_t) b], b, k + 1);
         stages[k]->sp.set_session(sviews[k][(size_t) b]);
     }
+    // the memory zone's positions (kv_archive.hpp) hold no token of this conversation: token 0 stands in for them
+    const int64_t zone = slot_offset(b);
     read_ids_.resize((size_t) last + 1);
-    for (size_t i = 0; i < read_ids_.size(); ++i) read_ids_[i] = ids32[i];
+    for (size_t i = 0; i < read_ids_.size(); ++i) read_ids_[i] = (int64_t) i < zone ? 0 : ids32[i];
+    std::vector<int32_t> ids_padded;
+    if (zone > 0) ids_padded.assign(read_ids_.begin(), read_ids_.end());
     const int64_t* ids = read_ids_.data();
     if (mtp_on) {
         mtp.set_ple_session(&view);
@@ -325,7 +354,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
             mtp.begin_request(ids, last + 1);
         }
     }
-    if (df_on && !reading_.count(b)) dflash2.note_prompt(ids32, last + 1);   // its words the draft list lacks
+    if (df_on && !reading_.count(b)) dflash2.note_prompt(zone > 0 ? ids_padded.data() : ids32, last + 1);   // its words the draft list lacks
     df_read_sess = b;
     reading_.insert(b);
     sp.should_stop = [&] { return r.stop && r.stop(); };
@@ -338,7 +367,9 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     // a short part (the new message of a chat that continues from a checkpoint, the assistant header) goes through the verify
     // windows, S tokens at a time: the batched path has a high fixed cost per run however few tokens it has, and lends slots it must
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
-    const bool window = self != nullptr && r.n_tokens <= o.short_read && read_windows_ok(r.pos, r.pos + r.n_tokens);
+    // (the magnifier probes in the batched path only: every part goes there while it or the K/V archive is on)
+    const bool window = self != nullptr && r.n_tokens <= o.short_read && read_windows_ok(r.pos, r.pos + r.n_tokens) &&
+                        !basalt::core::lupa_sim::config().on && !basalt::core::kv_archive::on();
     const auto read_window = [&] {
         // the windows read with the whole expert cache: an earlier part's loan (it stays out between the batched parts)
         // goes back first, as at the prompt's end - the solo windows' room is drained from a cache with no loan out

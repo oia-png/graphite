@@ -12,6 +12,9 @@
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
+#include "basalt/models/qwen4exp/kernels/lupa_mask.hpp"
+#include "basalt/models/qwen4exp/decode/lupa_sim.hpp"
+#include "basalt/models/qwen4exp/decode/kv_archive.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
@@ -163,6 +166,16 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             sel_stride = cols;
         }
     }
+    // the magnifier experiment (lupa_sim.hpp): blocks older than the window are archived, the probe picks which come back
+    std::string lupa_err;
+    const bool lupa = st.lupa_bias != nullptr &&
+                      core::lupa_sim::probe(st, (int) qsa_index, run.pos0, p0, T, m.q_idx, IDXQ, m.steps_dev,
+                                            m.steps_host.data(), m.sel_scores, m.sel_batch, m.max_blocks, m.cap, s,
+                                            m.cs, lupa_err);
+    if (!lupa_err.empty()) {
+        err = lupa_err;
+        return false;
+    }
     for (int64_t t0 = 0; t0 < T; t0 += sel_win) {
         const int64_t nb = std::min(sel_win, T - t0);
         const int32_t* steps0 = m.steps_dev + t0 * basalt::kernels::kStepCount;
@@ -189,6 +202,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                          m.cs, active))
             basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
                                               sel_stride, s, m.sel_scores, m.cs, active);
+        if (lupa)
+            basalt::kernels::lupa_mask_scores(m.sel_scores, steps0, nb, sel_stride, st.lupa_bias,
+                                              std::min(active, st.lupa_blocks), m.cs);
         // the partitioned radix select (NInfer's) where m.attn is free (not the two-pass scores' scratch); the same ids
         if (!(bf_call && basalt::kernels::qsa_block_topk_part(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
                                                               m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs, active)))

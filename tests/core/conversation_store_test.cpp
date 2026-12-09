@@ -12,6 +12,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
 #include <limits>
 #include <random>
 #include <string>
@@ -228,6 +232,103 @@ void compressed_rows(const std::string& dir) {
     SavedConversation got2;
     CHECK(st.load(m, got2, err));
     check_at(got2, 5000, src.checkpoints[1]);
+
+    // the same read with the K/V left in the files: nothing of them in RAM, the same bytes when read, the RAM figure
+    // without them
+    CHECK(st.load_bytes(m, true) < st.load_bytes(m) / 2);
+    SavedConversation lazy;
+    CHECK(st.load(m, lazy, err, true));
+    check_at(lazy, 5000, src.checkpoints[1]);
+    size_t kv_ram = 0;
+    bool all_deferred = true;
+    for (const ConversationKv& k : lazy.kv) {
+        kv_ram += k.bytes();
+        all_deferred = all_deferred && k.k.deferred() && k.v.deferred();
+    }
+    CHECK(all_deferred && kv_ram == 0);
+    for (size_t i = 0; i < lazy.kv.size(); ++i) {   // whole buffers and odd ranges read back as the eager load's bytes
+        CHECK(lazy.kv[i].k == got2.kv[i].k && lazy.kv[i].v == got2.kv[i].v);
+        std::vector<uint8_t> a(777), b(777);
+        const size_t at = lazy.kv[i].k.size() / 3 + 13;
+        CHECK(lazy.kv[i].k.read(a.data(), at, a.size()) && got2.kv[i].k.read(b.data(), at, b.size()) && a == b);
+    }
+    // writing to a deferred buffer is refused; a resize makes it an ordinary buffer that holds its bytes
+    {
+        ConversationBuffer w = lazy.kv[0].k;
+        CHECK(!w.visit(0, 1, [](uint8_t*, size_t, size_t) { return true; }));
+        w.resize(w.size() / 2);
+        CHECK(!w.deferred() && w.size() == lazy.kv[0].k.size() / 2 && prefix_of(w, got2.kv[0].k));
+        CHECK(w.visit(0, 1, [](uint8_t*, size_t, size_t) { return true; }));
+    }
+    // an image whose K/V are deferred (read from elsewhere when visited, as a save straight from the card is) writes the
+    // same files as one held in RAM: a restart reads back the bytes of the source
+    {
+        struct FromImage final : ConversationDeferred {
+            const SavedConversation* img = nullptr;
+            bool read(size_t which, size_t offset, size_t count,
+                      const std::function<bool(const uint8_t*, size_t, size_t)>& fn) const override {
+                const ConversationKv& k = img->kv[which / 5];
+                const ConversationBuffer* b[5] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+                std::vector<uint8_t> piece(std::min<size_t>(count, 300000));   // pieces that end where blocks do not
+                for (size_t done = 0; done < count;) {
+                    const size_t n = std::min(piece.size(), count - done);
+                    if (!b[which % 5]->read(piece.data(), offset + done, n) || !fn(piece.data(), n, offset + done)) return false;
+                    std::fill(piece.begin(), piece.end(), (uint8_t) 0xEE);   // a pointer kept past the call would see this
+                    done += n;
+                }
+                return true;
+            }
+        };
+        auto from = std::make_shared<FromImage>();
+        from->img = &src;
+        SavedConversation def = src;
+        for (size_t i = 0; i < def.kv.size(); ++i) {
+            ConversationKv& k = def.kv[i];
+            ConversationBuffer* b[5] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+            for (size_t j = 0; j < 5; ++j) b[j]->defer(from, i * 5 + j, b[j]->size());
+        }
+        const std::string dir2 = dir + "/deferred-put";
+        std::filesystem::create_directories(dir2);
+        {
+            ConversationStore w;
+            w.set_row_cells(1);
+            CHECK(w.open(dir2, 77, 1ull << 30, err));
+            CHECK(w.put(std::move(def), 1ull << 30));
+            w.flush();
+            CHECK(w.stats().written == 1);
+        }
+        ConversationStore r;
+        r.set_row_cells(1);
+        CHECK(r.open(dir2, 77, 1ull << 30, err));
+        std::vector<int32_t> q(ids.begin(), ids.begin() + 7000);
+        q.push_back(-5);
+        const auto m2 = r.best(q.data(), q.size(), {}, true);
+        SavedConversation back;
+        CHECK(m2.tokens == 5000 && r.load(m2, back, err));
+        check_at(back, 5000, src.checkpoints[1]);
+        std::error_code ec;
+        std::filesystem::remove_all(dir2, ec);
+    }
+    // a block file that changed after the load: the deferred read fails, it does not hand on wrong bytes
+    {
+        std::vector<std::string> blocks;
+        for (const auto& e : std::filesystem::directory_iterator(dir)) {
+            const std::string n = e.path().filename().string();
+            if (n.find("-b") != std::string::npos) blocks.push_back(e.path().string());
+        }
+        CHECK(!blocks.empty());
+        for (const std::string& path : blocks) {
+            std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp(-4096 * 2, std::ios::end);   // inside the payload of the file's last section
+            const char junk[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+            f.write(junk, sizeof junk);
+        }
+        bool any_failed = false;
+        for (const ConversationKv& k : lazy.kv)
+            for (const ConversationBuffer* b : {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled})
+                any_failed = any_failed || !b->visit(0, b->size(), [](const uint8_t*, size_t, size_t) { return true; });
+        CHECK(any_failed);
+    }
 }
 
 // Cell-major KV with fp16 pooled indexer rows (page_size = 1, row_cells = 4): both the queued-RAM load and a

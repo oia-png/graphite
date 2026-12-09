@@ -4,19 +4,40 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
+#include <memory>
 #include <utility>
 #include <vector>
 
 namespace basalt::core {
 
+/// Where the bytes of a deferred buffer are (a conversation read back from disk while RAM is short): `read` hands
+/// [offset, offset + count) of buffer `which` to `fn(pointer, n, absolute offset)` piece by piece, in order, each
+/// piece checked; false on a read or check that fails, or when `fn` returns false.
+struct ConversationDeferred {
+    virtual ~ConversationDeferred() = default;
+    virtual bool read(size_t which, size_t offset, size_t count,
+                      const std::function<bool(const uint8_t*, size_t, size_t)>& fn) const = 0;
+};
+
 // Snapshot-owned host storage. Appending never relocates existing payloads;
 // only the small segment directory can move. No sharing or copy-on-write is
 // needed because a parked image and its retained active buffers have one owner.
+// A deferred buffer holds no bytes: its reads go to its source (it takes no RAM until a visit, and then only the
+// source's read piece); writing to it is not possible, and a resize turns it into an ordinary, empty buffer first.
 class ConversationBuffer {
 public:
     static constexpr size_t segment_bytes = 16 * 1024 * 1024;
     ConversationBuffer() = default;
+    /// `n` bytes that stay in `source` (its buffer `which`) until read.
+    void defer(std::shared_ptr<const ConversationDeferred> source, size_t which, size_t n) {
+        segments_.clear();
+        deferred_ = std::move(source);
+        which_ = which;
+        size_ = n;
+    }
+    bool deferred() const { return deferred_ != nullptr; }
     ConversationBuffer(std::initializer_list<uint8_t> values) {
         resize(values.size());
         visit(0, size(), [&](uint8_t* p, size_t n, size_t at) {
@@ -27,11 +48,14 @@ public:
     ConversationBuffer(const ConversationBuffer&) = default;
     ConversationBuffer& operator=(const ConversationBuffer&) = default;
     ConversationBuffer(ConversationBuffer&& other) noexcept
-        : segments_(std::move(other.segments_)), size_(std::exchange(other.size_, 0)) {}
+        : segments_(std::move(other.segments_)), size_(std::exchange(other.size_, 0)),
+          deferred_(std::move(other.deferred_)), which_(other.which_) {}
     ConversationBuffer& operator=(ConversationBuffer&& other) noexcept {
         if (this == &other) return *this;
         segments_ = std::move(other.segments_);
         size_ = std::exchange(other.size_, 0);
+        deferred_ = std::move(other.deferred_);
+        which_ = other.which_;
         return *this;
     }
 
@@ -59,16 +83,22 @@ public:
             (count > SIZE_MAX / sizeof(Segment) || !add(total, count * sizeof(Segment)))) return SIZE_MAX;
         return total;
     }
-    void resize(size_t n, uint8_t value = 0) { grow_or_shrink(n, &value); }
+    void resize(size_t n, uint8_t value = 0) { undefer(); grow_or_shrink(n, &value); }
     /// The same without writing the new bytes: for a caller that overwrites every one of them (a read from a file).
-    void resize_for_overwrite(size_t n) { grow_or_shrink(n, nullptr); }
+    void resize_for_overwrite(size_t n) { undefer(); grow_or_shrink(n, nullptr); }
     void pop_back() { resize(size_ - 1); }
 
-    // fn(pointer, count, absolute_offset); false aborts a transfer immediately.
+    // fn(pointer, count, absolute_offset); false aborts a transfer immediately. (A deferred buffer cannot be written.)
     template<class Fn> bool visit(size_t offset, size_t count, Fn fn) {
+        if (deferred_) return false;
         return visit_impl(*this, offset, count, fn);
     }
     template<class Fn> bool visit(size_t offset, size_t count, Fn fn) const {
+        if (deferred_) {
+            if (offset > size_ || count > size_ - offset) return false;
+            if (!count) return true;
+            return deferred_->read(which_, offset, count, [&](const uint8_t* p, size_t n, size_t at) { return fn(p, n, at); });
+        }
         return visit_impl(*this, offset, count, fn);
     }
     bool read(void* target, size_t offset, size_t count) const {
@@ -79,6 +109,13 @@ public:
     }
     bool operator==(const ConversationBuffer& other) const {
         if (size_ != other.size_) return false;
+        if (deferred_ || other.deferred_) {   // compared through reads, a piece at a time
+            std::vector<uint8_t> theirs;
+            return visit(0, size_, [&](const uint8_t* p, size_t n, size_t at) {
+                theirs.resize(n);
+                return other.read(theirs.data(), at, n) && std::memcmp(p, theirs.data(), n) == 0;
+            });
+        }
         size_t a = 0, b = 0, x = 0, y = 0;
         while (a < segments_.size() && b < other.segments_.size()) {
             const auto& left = segments_[a];
@@ -103,6 +140,24 @@ private:
         template <class U, class... A> void construct(U* p, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A>(a)...); }
     };
     using Segment = std::vector<uint8_t, NoInit<uint8_t>>;
+    // A deferred buffer that is resized becomes an ordinary one holding its bytes: read through the source (a read
+    // that fails leaves zeros, as no path resizes a restored image today).
+    void undefer() {
+        if (!deferred_) return;
+        const auto source = std::move(deferred_);
+        const size_t which = which_, n = size_;
+        deferred_.reset();
+        segments_.clear();
+        size_ = 0;
+        grow_or_shrink(n, nullptr);
+        for (auto& segment : segments_) std::memset(segment.data(), 0, segment.size());
+        (void) source->read(which, 0, n, [&](const uint8_t* p, size_t c, size_t at) {
+            return visit_impl(*this, at, c, [&](uint8_t* q, size_t m, size_t at2) {
+                std::memcpy(q, p + (at2 - at), m);
+                return true;
+            });
+        });
+    }
     void grow_or_shrink(size_t n, const uint8_t* value) {
         if (n > size_) {
             const bool growing = size_ != 0;
@@ -163,6 +218,8 @@ private:
     }
     std::vector<Segment> segments_;
     size_t size_ = 0;
+    std::shared_ptr<const ConversationDeferred> deferred_;
+    size_t which_ = 0;
 };
 
 } // namespace basalt::core

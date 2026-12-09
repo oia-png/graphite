@@ -13,6 +13,9 @@
 #include "basalt/platform/file.hpp"
 #include "context.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
+#include "basalt/models/qwen4exp/decode/kv_archive.hpp"
+#include "basalt/models/qwen4exp/decode/lupa_sim.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "dense_i8.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
@@ -34,6 +37,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             return fatal_start_error("--model: " + merr);
         }
         basalt::core::model_sources(model_file, srcs);
+        // --draft-vocab: the drafters' token list from a file laid out as the pack's mtp/draft_vocab section
+        if (!o.draft_vocab.empty()) {
+            srcs.mtp_draft_vocab = basalt::core::FileRange(o.draft_vocab);
+            if (!srcs.mtp_draft_vocab.exists()) return fatal_start_error("--draft-vocab: cannot read " + o.draft_vocab);
+            basalt::log::info("basalt", "draft vocabulary from %s (%llu ids)", o.draft_vocab.c_str(),
+                              (unsigned long long) (srcs.mtp_draft_vocab.size() / 4));
+        }
         // the source tensors (embedding, PLE table, native projections, head) are served through the GGUF view of the file
         o.native_shards = {o.model};
         // a dense model (no qwen4exp.expert_count) has no experts section; the pack's metadata says which it is
@@ -234,6 +244,17 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     basalt::core::qsa_set_kv_resident(o.kv_resident);
+    if (o.kv_window > 0) {
+        // --kv-window: one slot on one card with the elastic K/V (kv_archive.hpp)
+        if (multi_gpu || split_mode || o.kv_resident > 0 || o.batch > 1 || !o.serve) {
+            basalt::log::error("basalt generate", "--kv-window needs --serve with one slot (--max-running 1) on one GPU "
+                               "and no --kv-resident");
+            return 2;
+        }
+        basalt::core::kv_archive::configure(o.kv_window, basalt::core::lupa_sim::config().pages,
+                                            basalt::kernels::qsa_real_shapes().page_size, o.kv_archive_dir,
+                                            o.kv_archive_codec);
+    }
     const bool no_spec = cli::normalize_speculation_options(o);
     basalt::core::layer_set_shared_early(true);
     {

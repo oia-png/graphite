@@ -3,6 +3,8 @@
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
+#include <cstdlib>
+
 namespace basalt::program::serve {
 
 // ---- where this request starts reading: the live session, or a checkpoint, whose tokens and pictures are
@@ -269,16 +271,29 @@ Flow Request::restore() {
         const auto t0 = Clock::now();
         basalt::core::SavedConversation image;
         std::string de;
-        if (basalt::core::Admission why; !runtime_.capture_admit(need, floor, &why)) {
+        // the whole image in RAM when it fits (the fastest read); else the K/V stay in the files and go to the card
+        // a piece at a time as they are restored, so only the running state needs RAM
+        bool defer = false;
+        basalt::core::Admission why;
+        // BASALT_CONV_DEFER=1 takes the piecewise path whatever the RAM (to test it)
+        static const bool force_defer = [] { const char* v = std::getenv("BASALT_CONV_DEFER"); return v && *v == '1'; }();
+        bool admitted = !force_defer && runtime_.capture_admit(need, floor, &why);
+        if (!admitted) {
+            basalt::core::Admission why2;
+            admitted = defer = runtime_.capture_admit(runtime_.disk.load_bytes(on_disk, true), floor, &why2);
+            if (!admitted) why = why2;
+        }
+        if (!admitted) {
             basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not read: %s",
                               (long long) on_disk.tokens, basalt::core::conversation_refusal(why).c_str());
-        } else if (!runtime_.disk.load(on_disk, image, de)) {
+        } else if (!runtime_.disk.load(on_disk, image, de, defer)) {
             basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s); the file is "
                               "dropped", de.c_str());
         } else {
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             basalt::log::info("basalt serve", "conversation cache: read %lld tokens from disk in %.1f ms "
-                              "(%.2f GB of state)", (long long) on_disk.tokens, ms, (double) image.bytes() / 1e9);
+                              "(%.2f GB of state%s)", (long long) on_disk.tokens, ms, (double) image.bytes() / 1e9,
+                              defer ? "; the K/V go from the files to the card as they are restored: RAM is short" : "");
             incoming.emplace(std::move(image));
             in_tokens = on_disk.tokens;
             in_live = true;

@@ -132,6 +132,7 @@ bool KvArena::map(int64_t cells, std::string& err) {
 }
 
 bool KvArena::unmap(int64_t cells, std::string& err) {
+    if (pinned_) return true;
     bool synced = false;
     for (Array& a : arrays_) {
         const uint64_t want = need(a, cells);

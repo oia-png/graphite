@@ -246,6 +246,57 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     return true;
 }
 
+namespace {
+// The cells of one layer read off the card when a deferred buffer is visited: buffer i is pool array i (K, V, their
+// scales, the pooled rows) in the image's layout, a piece at a time through one host buffer.
+class DeviceKv final : public ConversationDeferred {
+public:
+    std::array<void*, 5> pools{};
+    std::array<size_t, 5> page{}, stride{};
+    int device = 0;
+    bool read(size_t which, size_t offset, size_t count,
+              const std::function<bool(const uint8_t*, size_t, size_t)>& fn) const override {
+        if (which >= pools.size() || (count && !pools[which])) return false;
+        int cur = -1;
+        if (cudaGetDevice(&cur) != cudaSuccess || (cur != device && cudaSetDevice(device) != cudaSuccess)) return false;
+        constexpr size_t kPiece = 4u << 20;
+        std::vector<uint8_t> buf(std::min(kPiece, count));
+        std::string error;
+        for (size_t done = 0; done < count;) {
+            const size_t n = std::min(kPiece, count - done);
+            if (!paged_transfer(false, pools[which], page[which], stride[which], buf.data(), n, offset + done, error)) return false;
+            if (!fn(buf.data(), n, offset + done)) return false;
+            done += n;
+        }
+        return true;
+    }
+};
+}  // namespace
+
+bool conversation_kv_save_deferred(ConversationKv& image, const QsaState& st, const ModelGeometry& g,
+                                   int64_t upto, bool index, std::string& error) {
+    Layout l{};
+    if (!layout(st, g, upto, index, l, error)) return false;
+    if (!valid(st, l, upto, error) || !backed(st, l, error)) return false;
+    image.format = l.format;
+    image.cells = l.cells;
+    image.heads = g.n_head_kv;
+    image.head_dim = g.head_dim;
+    image.page_size = l.page_size;
+    image.pooled_rows = l.pooled_rows;
+    image.idx_dim = g.idx_key_dim;
+    auto src = std::make_shared<DeviceKv>();
+    src->pools = pools(st);
+    if (cudaGetDevice(&src->device) != cudaSuccess) { error = "conversation snapshot: no current device"; return false; }
+    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    for (size_t i = 0; i < dst.size(); ++i) {
+        page_span(st, l, sizes[i], i, src->page[i], src->stride[i]);
+        dst[i]->defer(src, i, sizes[i]);
+    }
+    return true;
+}
+
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                               int64_t upto, bool index, std::string& error) {
     Layout l{};

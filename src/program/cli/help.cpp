@@ -132,6 +132,8 @@ void usage() {
                  "                       one card; not with a layer split) or mtp (the default with several cards)\n"
                  "  --draft-experts N    a DSpark drafter keeps each stage's N most routed experts by the shipped ranking\n"
                  "                       (32, 64, 96 or 128; default 32; 0 = all)\n"
+                 "  --draft-vocab FILE   the drafters' token shortlist from FILE (Qwen4: int32 ids laid out as the pack's\n"
+                 "                       mtp/draft_vocab section, ascending base tier then the added tier)\n"
                  "  --relaxed-drafting [P]  sampled requests keep a draft the target gives probability >= P even when\n"
                  "                       the target's own draw differs: faster, but NOT the exact sampling distribution\n"
                  "                       (docs/precision/qwen38-flash-next.md#relaxed-drafting).\n"

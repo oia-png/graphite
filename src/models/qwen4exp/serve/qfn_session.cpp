@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/qfn_session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
+#include "basalt/models/qwen4exp/decode/kv_archive.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -88,15 +89,18 @@ const int32_t* QfnSession::batch_draw(const basalt::model::BatchView& v, int i, 
     return e_.win_out + r0_ + rows_ - v.head[i];
 }
 
-Result QfnSession::decode_window(const basalt::model::DecodeRequest& r) {
+Result QfnSession::decode_window(const basalt::model::DecodeRequest& r0) {
+    basalt::model::DecodeRequest r = r0;
+    r.pos += off_;   // the engine's position (the memory zone first)
+    seq_end_ = std::max<int64_t>(seq_end_, r.pos + r.n_tokens);
     QfnSession* self = this;
     std::string err;
     // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one
     solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
     if (solo_win_) return e_.solo_window(b_, r);
     if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
-    if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
-    if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
+    if (r0.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
+    if (r0.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
     if (!e_.slot_windows(&self, &r, 1, err)) return {Status::Error, err};
     if (r.row_tokens != nullptr) std::copy(e_.win_out, e_.win_out + r.n_tokens, r.row_tokens);
     if (r.next_token != nullptr) *r.next_token = e_.win_out[r.n_tokens - 1];
@@ -148,7 +152,7 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
 }
 
 Result QfnSession::draft_begin(int32_t anchor, int64_t pos, int n) {
-    if (solo_now()) return e_.solo_draft(anchor, pos, n);
+    if (solo_now()) return e_.solo_draft(anchor, pos + off_, n);
     basalt::model::ModelSession* self = this;
     return draft_batch(&self, &anchor, &pos, &n, 1);
 }
@@ -158,6 +162,9 @@ Result QfnSession::draft_begin(int32_t anchor, int64_t pos, int n) {
 // them draft and the others only advance their draft K/V.
 Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int*, int count) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
+    int64_t posi[MR];   // the engine's positions (each slot's memory zone first)
+    for (int i = 0; i < std::min(count, MR); ++i) posi[i] = pos[i] + static_cast<QfnSession*>(peers[i])->off_;
+    pos = posi;
     QfnEngine& rt = e_;
     if (count == 1 && static_cast<QfnSession*>(peers[0])->solo_now()) return rt.solo_draft(anchors[0], pos[0], 1);
     if (!rt.batch_spec) return {Status::NotImplemented, "qwen4exp: the slots draft nothing"};
@@ -332,15 +339,21 @@ Result QfnSession::set_logit_bias(const float* bias) {
 
 // ---- the cells and the running state
 
-Result QfnSession::kv_back(int64_t positions) { return e_.slot_kv_back(b_, positions); }
+// (backed with room for a memory zone: the server backs a request before its read starts a new conversation and its zone)
+Result QfnSession::kv_back(int64_t positions) {
+    if (Result r = e_.slot_kv_back(b_, positions + std::max(off_, basalt::core::kv_archive::zone_max())); !r.ok()) return r;
+    return e_.archive_ensure(b_, positions + off_);
+}
 
-void QfnSession::kv_trim(int64_t positions) { e_.slot_kv_trim(b_, positions); }
+void QfnSession::kv_trim(int64_t positions) { e_.slot_kv_trim(b_, positions > 0 ? positions + off_ : positions); }
 
 std::string QfnSession::kv_pool_line() const { return e_.kv_line(b_); }
 
 int64_t QfnSession::kv_bytes() const { return e_.slot_kv_bytes(b_); }
 
-uint64_t QfnSession::kv_room_wanted(int64_t positions) { return e_.slot_room_wanted(b_, positions); }
+uint64_t QfnSession::kv_room_wanted(int64_t positions) {
+    return e_.slot_room_wanted(b_, positions + std::max(off_, basalt::core::kv_archive::zone_max()));
+}
 
 uint64_t QfnSession::prompt_room_wanted(int64_t tokens) { return e_.read_room_wanted(tokens); }
 
@@ -352,25 +365,34 @@ size_t QfnSession::running_bytes() const { return e_.running_bytes(b_); }
 
 Result QfnSession::running_state(int64_t pos, bool save, basalt::core::RunningState& s) {
     std::string err;
-    if (!e_.slot_running_state(b_, pos, save, s, err)) return {Status::Error, err};
+    if (!e_.slot_running_state(b_, pos + off_, save, s, err)) return {Status::Error, err};
     return {};
 }
 
 Result QfnSession::running_restored(int64_t pos, const uint8_t* head) {
     std::string err;
-    if (!e_.slot_running_restored(b_, pos, head, err)) return {Status::Error, err};
+    if (!e_.slot_running_restored(b_, pos + off_, head, err)) return {Status::Error, err};
     return {};
 }
 
 size_t QfnSession::cells_bytes(int64_t positions) const { return e_.slot_cells_bytes(b_, positions); }
 
 Result QfnSession::save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
+    if (basalt::core::kv_archive::on()) return {Status::Error, "the K/V archive (--kv-window) keeps no conversation snapshots"};
     std::string err;
     if (!e_.slot_save_cells(b_, kv, positions, err)) return {Status::Error, err};
     return {};
 }
 
+Result QfnSession::save_cells_deferred(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
+    if (basalt::core::kv_archive::on()) return {Status::Error, "the K/V archive (--kv-window) keeps no conversation snapshots"};
+    std::string err;
+    if (!e_.slot_save_cells(b_, kv, positions, err, true)) return {Status::Error, err};
+    return {};
+}
+
 Result QfnSession::restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
+    if (basalt::core::kv_archive::on()) return {Status::Error, "the K/V archive (--kv-window) keeps no conversation snapshots"};
     std::string err;
     if (!e_.slot_restore_cells(b_, kv, positions, err)) return {Status::Error, err};
     return {};
@@ -385,11 +407,29 @@ Result QfnSession::set_history(const int32_t* tokens, int64_t n) {
 
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
-Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
+// A conversation from position 0 with the K/V archive: the one before becomes a part, the new one gets its memory zone.
+Result QfnSession::begin_if_new(int64_t pos) {
+    if (pos != 0 || !basalt::core::kv_archive::on()) return {};
     std::string err;
-    if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
+    const int64_t z = e_.archive_begin(b_, seq_end_, err);
+    if (z < 0) return {Status::Error, err};
+    off_ = z;
+    seq_end_ = 0;
+    e_.set_slot_offset(b_, off_);
+    return {};
+}
+
+Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r0) {
+    std::string err;
+    if (Result br = begin_if_new(r0.pos); !br.ok()) return br;
+    basalt::model::PrefillRequest r = r0;
+    r.pos += off_;   // the engine's position (the memory zone first)
+    if (r0.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
+    if (r0.pos == 0) age_new_ = true;   // a new conversation in this slot: the age experiment starts its pages afresh
+    read_end_ = r.pos + r.n_tokens;
+    seq_end_ = std::max(seq_end_, read_end_);
     const int64_t stopped = e_.slot_read(b_, r, err, this);
     if (stopped == 0) return {};
     if (r.stop && r.stop()) return {};   // the engine ends a cancelled read
@@ -401,6 +441,8 @@ void QfnSession::end_prompt() {
     reading_ = false;
     std::string err;
     if (!e_.read_finish(b_, err)) basalt::log::warn("basalt serve", "the prompt path's buffers: %s", err.c_str());
+    if (!e_.age_sim(b_, read_end_, err, age_new_)) basalt::log::warn("basalt serve", "%s", err.c_str());
+    age_new_ = false;
     // the prompt's pictures are read: the slot's text cells rotate by the shifted identity rows, and its range of the
     // image position table is the next picture read's
     if (!e_.mrope_host.empty()) (void) e_.vis_set(b_, e_.vis_slot[(size_t) b_].imgs, false, err);

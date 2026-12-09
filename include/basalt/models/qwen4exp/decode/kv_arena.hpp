@@ -40,6 +40,8 @@ public:
     /// the arena covers any number of cells. `margin_cells` cells past what `map` is asked for are backed too (the writes
     /// that run ahead of a sequence's end).
     void set_ring(int64_t margin_cells) { ring_ = true; margin_ = std::max<int64_t>(margin_cells, 0); }
+    /// What is backed stays backed (`unmap` gives nothing back): the page tables of --kv-window point anywhere in it.
+    void set_pinned() { pinned_ = true; }
     void close();
     bool valid() const { return !arrays_.empty(); }
 
@@ -81,6 +83,7 @@ private:
     int64_t cells_ = 0;
     int64_t extent_cells_ = 0;
     bool ring_ = false;
+    bool pinned_ = false;
     int64_t margin_ = 0;
     uint64_t gran_ = 0;
 };

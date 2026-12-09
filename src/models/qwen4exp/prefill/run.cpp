@@ -5,6 +5,8 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/decode/kv_archive.hpp"
 #include <algorithm>
 #include <string>
 
@@ -77,6 +79,15 @@ bool Prefill::Run::finish() {
 bool Prefill::Run::Chunk::execute() {
     core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);
     ++owner.stats_.chunks;
+    // --kv-window: the chunk's blocks get pages in the ring (older ones go to disk) before any layer writes them
+    // (pages move only after this stream's work: the earlier chunks' reads of them)
+    if (core::kv_archive::on() &&
+        !core::kv_archive::prepare(ss, p0, p0 + T, [this](std::string& e) {
+            if (cudaStreamSynchronize((cudaStream_t) m.cs) == cudaSuccess) return true;
+            e = std::string("K/V archive: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }, err))
+        return false;
     if (!inputs()) return false;
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;

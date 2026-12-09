@@ -129,9 +129,10 @@ std::vector<QfnEngine::VisImg> QfnEngine::vis_head_imgs(int b, int64_t pos) cons
 Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) {
     if (mrope_host.empty()) return {Status::NotImplemented, "qwen4exp: started without --vision"};
     if (n_rows <= 0) return {};
-    if (pos < 0 || pos + n_rows > o.max_context) return {Status::Error, "qwen4exp: the picture passes the context"};
+    if (pos < 0 || pos + n_rows > (cells_cap_ > 0 ? cells_cap_ : o.max_context))
+        return {Status::Error, "qwen4exp: the picture passes the context"};
     std::string e;
-    if (pos == 0 && !zero_slot(b, e)) return {Status::Error, e};
+    if (pos == slot_offset(b) && !zero_slot(b, e)) return {Status::Error, e};
     std::vector<VisImg> imgs = vis_slot[(size_t) b].imgs;
     imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start >= pos; }), imgs.end());
     const std::vector<VisImg> previous_imgs = imgs;
@@ -283,8 +284,10 @@ Result QfnSession::encode_patches(const std::vector<float>& patches, int w, int 
 void QfnSession::images_done() { e_.vis_detach(); }
 
 Result QfnSession::prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) {
+    if (Result br = begin_if_new(pos); !br.ok()) return br;
     reading_ = true;
-    return e_.slot_embeddings(b_, rows, n_rows, pos, grid);
+    seq_end_ = std::max<int64_t>(seq_end_, pos + off_ + n_rows);
+    return e_.slot_embeddings(b_, rows, n_rows, pos + off_, grid);
 }
 
 }  // namespace basalt::models::qwen4exp::serve

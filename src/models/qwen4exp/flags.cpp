@@ -34,6 +34,9 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(args.next("--ple-delay-us"));
     else if (a == "--kv") o.kv = args.next("--kv");
     else if (a == "--kv-resident") o.kv_resident = std::atoll(args.next("--kv-resident"));
+    else if (a == "--kv-window") o.kv_window = std::max(0LL, std::atoll(args.next("--kv-window")));
+    else if (a == "--kv-archive-dir") o.kv_archive_dir = args.next("--kv-archive-dir");
+    else if (a == "--kv-archive-codec") o.kv_archive_codec = args.next("--kv-archive-codec");
     else if (a == "--no-capture") o.no_capture = true;
     else if (a == "--no-pool") o.no_pool = true;
     else if (a == "--diag-main-card-bits") basalt::core::diagnostics().main_card_bits = true;
@@ -79,6 +82,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     }
     else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(args.next("--short-read")));
     else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
+    else if (a == "--draft-vocab") o.draft_vocab = args.next("--draft-vocab");
     else if (a == "--drafter") {
         o.drafter = args.next("--drafter");
         if (o.drafter != "mtp" && o.drafter != "dflash2") { basalt::log::error("basalt", "--drafter: mtp or dflash2"); { code = 2; return true; } }

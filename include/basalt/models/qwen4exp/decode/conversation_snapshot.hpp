@@ -19,6 +19,11 @@ size_t conversation_kv_bytes(const QsaState& state, const ModelGeometry& g, int6
 bool conversation_kv_save(ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                           int64_t upto, bool include_index, std::string& error,
                           int64_t unchanged_tokens = 0, size_t* reused_bytes = nullptr);
+// conversation_kv_save without the copy: the image's buffers are deferred and read the cells off the card a piece at a
+// time when visited, from any thread (the device the call ran on is set first).  The image is valid only while the
+// state's cells below `upto` stay as they are.  The caller synchronizes the device before.
+bool conversation_kv_save_deferred(ConversationKv& image, const QsaState& state, const ModelGeometry& g,
+                                   int64_t upto, bool include_index, std::string& error);
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                                    int64_t upto, bool include_index, size_t& bytes, std::string& error);
 // No CUDA calls or destination writes. Used for whole-session prevalidation.

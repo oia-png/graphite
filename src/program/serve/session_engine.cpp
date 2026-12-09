@@ -72,6 +72,8 @@ public:
             const auto t0 = Clock::now();
             std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
             if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
+            // the K/V bytes depend on their format: a conversation stored under another --kv is not this one's
+            if (!o.kv.empty()) text += " kv " + o.kv;
             const uint64_t identity = basalt::core::conversation_store_hash_file(
                 o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
             std::string de;
@@ -250,14 +252,30 @@ public:
             const int64_t positions = (int64_t) ids.size();
             if (!disk.fits(session().running_bytes() + session().cells_bytes(positions))) return;   // no copy the writer drops
             const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions);
-            if (!admit_parking(snapshot, floor, "disk write", ids.size(), snapshot)) return;
+            // RAM for a copy of the whole conversation: written from the copy, in the background. Else, when the running
+            // state alone fits, the K/V go from the card to the files as they are written, and the engine waits for the
+            // write (the cells must not change before it ends): a power cut then loses nothing that was idle.
+            bool in_place = false;
+            if (!capture_admit(snapshot, floor)) {
+                if (capture_admit(session().running_bytes() + (uint64_t) ids.size() * 16, floor)) in_place = true;
+                else if (!admit_parking(snapshot, floor, "disk write", ids.size(), snapshot)) return;
+            }
             basalt::core::SavedConversation image;
             std::string se;
-            if (!capture(image, ids, imgs, cks, cvec, se)) {
+            if (!capture(image, ids, imgs, cks, cvec, se, in_place)) {
                 basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", se.c_str());
                 return;
             }
-            if (disk.put(std::move(image), kDiskQueueCap)) ++written;
+            const auto w0 = Clock::now();
+            if (disk.put(std::move(image), kDiskQueueCap)) {
+                ++written;
+                if (in_place) {
+                    disk.flush();
+                    basalt::log::info("basalt serve", "conversation cache: %zu tokens written to disk straight from the "
+                                      "card in %.0f ms (RAM is short for a copy)", ids.size(),
+                                      std::chrono::duration<double, std::milli>(Clock::now() - w0).count());
+                }
+            }
         };
         const int active = active_;
         const bool slot0_cached = o.batch > 0 && !bs.empty() && bs[0].cached;
@@ -458,15 +476,17 @@ public:
         return out;
     }
     /// The session's conversation as an image: its running state and its positional state by layer.
+    /// `in_place`: the K/V stay on the card and are read when the image is written (save_cells_deferred); the caller
+    /// writes the image out before the session runs again.
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                 const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e) {
+                 const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool in_place = false) {
         const int64_t positions = (int64_t) ids.size();
         image.live.ids = ids;
         image.live.imgs = imgs;
         state_refused = false;
         basalt::model::Result r = save_running_now(image.live.state_a, positions);
         if (!r.ok()) state_refused = true;   // a model that keeps no running state, or none at this position
-        if (r.ok()) r = session().save_cells(image.kv, positions);
+        if (r.ok()) r = in_place ? session().save_cells_deferred(image.kv, positions) : session().save_cells(image.kv, positions);
         if (!r.ok() && r.status == basalt::model::Status::NotImplemented) state_refused = true;
         if (!r.ok()) { e = r.message; return false; }
         image.checkpoints = cks;

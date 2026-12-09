@@ -197,6 +197,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/prompt_split.cpp
   src/models/qwen4exp/serve/qfn_session.cpp
   src/models/qwen4exp/serve/qfn_slots.cpp
+  src/models/qwen4exp/serve/age_sim.cpp
   src/models/qwen4exp/serve/qfn_read.cpp
   src/models/qwen4exp/serve/qfn_serve.cpp
   src/models/qwen4exp/serve/qfn_solo.cpp
@@ -786,7 +787,8 @@ endif()
 
 # ---- core (GPU runtime) ---------------------------------------------
 add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
-                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
+                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp
+                             src/core/far/kitty.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
 # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
@@ -1000,6 +1002,11 @@ if(BUILD_TESTING)
   target_include_directories(conversation_memory_test PRIVATE include)
   target_link_libraries(conversation_memory_test PRIVATE platform)
   basalt_cpu_test(NAME conversation_memory_test COMMAND conversation_memory_test)
+  # the Kitty page codec of the far cache tier against its reference implementation's bytes (CPU, no file)
+  add_executable(far_kitty_test tests/core/far/kitty_test.cpp src/core/far/kitty.cpp)
+  target_include_directories(far_kitty_test PRIVATE include)
+  target_link_libraries(far_kitty_test PRIVATE warnings)
+  basalt_cpu_test(NAME far_kitty_test COMMAND far_kitty_test)
   add_executable(checkpoint_transfer_test tests/core/checkpoint_transfer_test.cpp)
   target_link_libraries(checkpoint_transfer_test PRIVATE core)
   basalt_gpu_test(NAME checkpoint_transfer_test COMMAND checkpoint_transfer_test)

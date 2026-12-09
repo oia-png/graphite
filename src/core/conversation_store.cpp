@@ -199,10 +199,12 @@ Section& add(Srcs& v, uint32_t kind, uint32_t index, uint64_t n, std::function<v
     return v.back().s;
 }
 
-// a K/V buffer's bytes from `base` on
+// a K/V buffer's bytes from `base` on (a deferred buffer has no bytes in place: its pieces live only during a read,
+// so it is always copied)
 Section& add_kv(Srcs& v, uint32_t kind, uint32_t index, uint64_t n, const ConversationBuffer* buf, uint64_t base) {
     return add(v, kind, index, n, [buf, base](uint64_t o, uint8_t* d, uint64_t c) { buf->read(d, base + o, c); },
                [buf, base](uint64_t o, uint64_t c) -> const uint8_t* {
+                   if (buf->deferred()) return nullptr;
                    const uint8_t* r = nullptr;
                    buf->visit(base + o, c, [&](const uint8_t* p, size_t got, size_t) {
                        if (got == c) r = p;
@@ -506,6 +508,57 @@ bool read_parts(const std::vector<Source>& files, const std::vector<Part>& parts
     return !failed;
 }
 
+// The K/V of a load with defer_kv: where each buffer's bytes are in the files. A read opens the files it needs for its
+// length of time only (the writer may replace or remove them meanwhile: the block hashes then fail the read), reads
+// whole hashed blocks of a section a piece at a time into one aligned buffer and hands on the bytes asked for.
+class DeferredKv final : public ConversationDeferred {
+public:
+    struct Extent {
+        uint64_t dst = 0, n = 0;        // bytes [dst, dst + n) of the buffer
+        size_t file = 0;                // index into files
+        uint64_t sec_offset = 0, sec_bytes = 0, first_hash = 0, src = 0;   // the section, and where in it the bytes start
+        uint64_t salt = 0;              // the section's hash seed
+    };
+    struct File {
+        std::string path;
+        std::vector<uint64_t> hashes;
+    };
+    std::vector<File> files;
+    std::vector<std::vector<Extent>> buffers;   // by buffer index, each in order of dst
+
+    bool read(size_t which, size_t offset, size_t count,
+              const std::function<bool(const uint8_t*, size_t, size_t)>& fn) const override {
+        if (which >= buffers.size()) return false;
+        Aligned buf(kPiece);
+        if (!buf.p) return false;
+        std::vector<std::unique_ptr<ReadFd>> fds(files.size());
+        const uint64_t end = (uint64_t) offset + count;
+        for (const Extent& x : buffers[which]) {
+            const uint64_t lo = std::max<uint64_t>(x.dst, offset), hi = std::min<uint64_t>(x.dst + x.n, end);
+            if (lo >= hi) continue;
+            if (!fds[x.file]) fds[x.file] = std::make_unique<ReadFd>(files[x.file].path);
+            const int fd = fds[x.file]->fd;
+            if (fd < 0) return false;
+            // section bytes [a, b) hold the buffer's [lo, hi); read them in whole blocks, kPiece at a time
+            const uint64_t a = x.src + (lo - x.dst), b = x.src + (hi - x.dst);
+            for (uint64_t from = a / kBlock * kBlock; from < b; from += kPiece) {
+                const uint64_t to = std::min({from + kPiece, x.sec_bytes, (b + kBlock - 1) / kBlock * kBlock});
+                const uint64_t n = to - from;
+                if (!read_exact(fd, buf.data(), align_up(n, kAlign), x.sec_offset + from)) return false;
+                for (uint64_t k = 0; k < n; k += kBlock) {
+                    const uint64_t bn = std::min(kBlock, n - k);
+                    const uint64_t idx = x.first_hash + (from + k) / kBlock;
+                    if (idx >= files[x.file].hashes.size() ||
+                        conversation_store_hash(buf.data() + k, bn, x.salt) != files[x.file].hashes[idx]) return false;
+                }
+                const uint64_t s0 = std::max(from, a), s1 = std::min(to, b);
+                if (s1 > s0 && !fn(buf.data() + (s0 - from), (size_t) (s1 - s0), (size_t) (x.dst + (s0 - x.src)))) return false;
+            }
+        }
+        return true;
+    }
+};
+
 // the K/V shapes a conversation file records: a layer's bytes per cell (k, v and their scales) and per pooled row
 struct Rate {
     uint64_t cell[4] = {0, 0, 0, 0};
@@ -750,7 +803,7 @@ ConversationStore::Entry* ConversationStore::find_entry_locked(const Match& m) c
     return nullptr;
 }
 
-uint64_t ConversationStore::load_bytes(const Match& m) const {
+uint64_t ConversationStore::load_bytes(const Match& m, bool defer_kv) const {
     if (m.tokens <= 0) return 0;
     std::lock_guard<std::mutex> lk(mu_);
     const Entry* ep = find_entry_locked(m);
@@ -760,7 +813,7 @@ uint64_t ConversationStore::load_bytes(const Match& m) const {
     uint64_t n = (uint64_t) m.tokens * 4 * 3, state = 0;
     for (const Section& s : e.table) {
         if (s.kind >= kGdn && s.kind <= kBlockPos && s.index == kLive) state += s.bytes;
-        if (s.kind == kKvRate) {   // the cells up to the match, at most the stored ones
+        if (s.kind == kKvRate && !defer_kv) {   // the cells up to the match, at most the stored ones
             if (s.meta[0] < 0 || s.meta[1] < 0 || s.meta[2] < 0 || s.meta[3] < 0 || s.meta[4] < 0 || s.meta[5] < 0)
                 continue;
             const int64_t limit = m.tokens <= std::numeric_limits<int64_t>::max() - 4
@@ -780,7 +833,7 @@ uint64_t ConversationStore::load_bytes(const Match& m) const {
     return n + state * 3;   // the state at the match, once more as its checkpoint, and the root
 }
 
-bool ConversationStore::load(const Match& m, SavedConversation& out, std::string& error) {
+bool ConversationStore::load(const Match& m, SavedConversation& out, std::string& error, bool defer_kv) {
     std::shared_ptr<Job> job;
     std::string name;
     Header head{};
@@ -1049,6 +1102,9 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         if (!mul_u64(r.row, (uint64_t) k.pooled_rows, want_bytes[(size_t) i][4]))
             return fail("K/V size overflows", SIZE_MAX);
     }
+    // with defer_kv the K/V parts are recorded here instead of read (the files by their index in `opened`)
+    std::shared_ptr<DeferredKv> deferred = defer_kv ? std::make_shared<DeferredKv>() : nullptr;
+    if (deferred) deferred->buffers.resize((size_t) h.n_kv * 5);
     // `kind`'s bytes of layer `i` in [from_unit, to_unit) (cells, or pooled rows) of the destination: the start of a
     // section of `file` that begins at unit `from_unit`
     auto take = [&](size_t file, const Section& s, int64_t i, int kind, int64_t from_unit, int64_t to_unit) -> bool {
@@ -1065,6 +1121,14 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         uint64_t next_covered = 0;
         if (!add_u64(covered_bytes[(size_t) i][(size_t) kind], need, next_covered) || next_covered > total) return false;
         covered_bytes[(size_t) i][(size_t) kind] = next_covered;
+        if (deferred) {
+            DeferredKv::Extent x;
+            x.dst = base; x.n = need; x.file = file;
+            x.sec_offset = s.offset; x.sec_bytes = s.bytes; x.first_hash = s.first_hash; x.src = 0;
+            x.salt = (uint64_t) s.kind * 131 + s.index;
+            deferred->buffers[(size_t) i * 5 + (size_t) kind].push_back(x);
+            return true;
+        }
         ConversationBuffer* d = dsts[(size_t) i][(size_t) kind];
         parts.push_back({file, &s, need, [d, base](uint64_t o, const uint8_t* p, uint64_t c) {
                              d->visit(base + o, c, [&](uint8_t* q, size_t m2, size_t at) {
@@ -1123,9 +1187,16 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         for (int kind = 0; kind < 5; ++kind)
             if (covered_bytes[(size_t) i][(size_t) kind] != want_bytes[(size_t) i][(size_t) kind])
                 return fail("K/V sections do not cover the match", SIZE_MAX);
+    if (deferred) {   // the files by path and hashes; each buffer's extents in order of its bytes
+        for (const auto& f : opened) deferred->files.push_back({dir_ + "/" + f.name, f.hashes});
+        for (auto& list : deferred->buffers)
+            std::sort(list.begin(), list.end(), [](const DeferredKv::Extent& a, const DeferredKv::Extent& b) { return a.dst < b.dst; });
+    }
     for (int64_t i = 0; i < h.n_kv; ++i)
-        for (int kind = 0; kind < 5; ++kind)
-            dsts[(size_t) i][(size_t) kind]->resize_for_overwrite(want_bytes[(size_t) i][(size_t) kind]);
+        for (int kind = 0; kind < 5; ++kind) {
+            if (deferred) dsts[(size_t) i][(size_t) kind]->defer(deferred, (size_t) i * 5 + (size_t) kind, want_bytes[(size_t) i][(size_t) kind]);
+            else dsts[(size_t) i][(size_t) kind]->resize_for_overwrite(want_bytes[(size_t) i][(size_t) kind]);
+        }
     uint64_t read = 0;
     size_t bad = SIZE_MAX;
     std::vector<Source> sources;

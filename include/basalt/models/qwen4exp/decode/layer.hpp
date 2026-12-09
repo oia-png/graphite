@@ -275,6 +275,9 @@ struct QsaState {
     int32_t* host_step = nullptr;    ///< (kStepCount,) pinned
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
     void* host_pinned = nullptr;     ///< pinned backing for `host` pools (kv_mode != 0)
+    /// BASALT_LUPA_SIM (lupa_sim.hpp): (lupa_blocks,) added to the block scores before the top-k; null: off
+    float* lupa_bias = nullptr;
+    int64_t lupa_blocks = 0;
 };
 
 /// The RoPE cos/sin table (max_cells x n_rot/2 x 2 floats) is identical in every QSA layer.  `with_rope = false` sizes a

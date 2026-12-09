@@ -528,6 +528,13 @@ private:
     // ---- what a slot's session asks of the engine (qfn_slots.cpp)
     basalt::core::SessionState& slot_state(int b);
     bool zero_slot(int b, std::string& e);
+    /// --kv-window: slot b's memory zone (its positions start there), the cells the sessions hold, a new conversation
+    void set_slot_offset(int b, int64_t off);
+    int64_t slot_offset(int b) const { return (size_t) b < slot_off_.size() ? slot_off_[(size_t) b] : 0; }
+    int64_t archive_begin(int b, int64_t cells, std::string& e);
+    basalt::model::Result archive_ensure(int b, int64_t positions);
+    std::vector<int64_t> slot_off_;
+    int64_t cells_cap_ = 0;
     basalt::model::Result slot_kv_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
     void room_take();
@@ -540,8 +547,13 @@ private:
     bool slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e);
     bool slot_running_restored(int b, int64_t pos, const uint8_t* head, std::string& e);
     size_t slot_cells_bytes(int b, int64_t positions);
-    bool slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e);
+    /// `deferred`: the buffers read the cells off the card when visited (conversation_kv_save_deferred); the draft
+    /// layer, when there is one, is copied as before.
+    bool slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e,
+                         bool deferred = false);
     bool slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e);
+    /// A quality experiment (age_sim.cpp, BASALT_AGE_SIM): the slot's cells below `positions` rounded by age in place.
+    bool age_sim(int b, int64_t positions, std::string& e, bool fresh);
     void slot_set_history(int b, const int32_t* tokens, int64_t n);
     /// `self`: the slot's session (a short part is read through its windows: solo when the slot runs alone, else a one-segment batch window); null: the prompt path only
     int64_t slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self = nullptr);

@@ -1,0 +1,61 @@
+// include/basalt/models/qwen4exp/kernels/kvtc.hpp - the KVTC transform coder's kernels for the K/V archive
+// (decode/kvtc_codec.hpp; arXiv 2511.01815): the keys (RoPE undone) or values of every layer and head of a position
+// concatenated, projected on a PCA basis, each component quantized with its own bit width, packed; and back. The pages
+// they read and write are q4_0 (kv_q4.hpp: Hadamard-rotated, 144 B per head and cell, [page][head][cell][144]).
+#pragma once
+
+#include "basalt/models/qwen4exp/kernels/lupa_mask.hpp"
+
+#include <cstdint>
+
+namespace basalt::kernels {
+
+inline constexpr int kKvtcMaxLayers = 16;
+
+/// The q4_0 K or V pools of every layer: page p of layer l at base[l] + p * mul[l] * page_bytes.
+struct KvtcPools {
+    uint8_t* base[kKvtcMaxLayers] = {};
+    uint64_t mul[kKvtcMaxLayers] = {};
+    int layers = 0;
+};
+
+/// One table's quantizers (device arrays of `kept` entries).
+struct KvtcQuant {
+    const uint8_t* bits = nullptr;
+    const float* lo = nullptr;
+    const float* step = nullptr;
+    int kept = 0;
+    int payload_bits = 0;   ///< sum of bits: one position's symbols
+};
+
+/// X [n_pos][layers * 2 * 256] (n_pos = 4 * n_blocks) <- the q4_0 rows of the given blocks, Hadamard undone, keys
+/// rotated back by -RoPE at their position (4 * block + cell, cos/sin tables [pos][32]), the mean subtracted.
+/// phys [n_blocks][layers]: each block's physical page in each layer.
+void kvtc_gather(const KvtcPools& pools, const int32_t* blocks, const int32_t* phys, int64_t n_blocks, bool keys,
+                 const float* cos_tab, const float* sin_tab, const float* mean, float* X, void* stream);
+
+/// C [M][N] = A [M][K] * B^T, B [N][K] half (the basis rows).
+void kvtc_gemm_nt(const float* A, const uint16_t* B, float* C, int64_t M, int64_t N, int64_t K, void* stream);
+/// C [M][N] = A [M][K] * B [K][col0 .. col0 + N) (row stride ldb, half) + mean[col0 + n].
+void kvtc_gemm_nn(const float* A, const uint16_t* B, int64_t ldb, int64_t col0, const float* mean, float* C, int64_t M,
+                  int64_t N, int64_t K, void* stream);
+
+/// Records [n_blocks][rec_bytes] <- the symbols of Yk / Yv [4 * n_blocks][kept]: per position K's then V's components,
+/// LSB first, a block's 4 positions back to back.
+void kvtc_pack(const float* Yk, const float* Yv, const KvtcQuant& qk, const KvtcQuant& qv, int64_t n_blocks,
+               int64_t rec_bytes, uint8_t* out, void* stream);
+/// Yk / Yv <- the components the records hold (each symbol at the middle of its step).
+void kvtc_unpack(const uint8_t* in, const KvtcQuant& qk, const KvtcQuant& qv, int64_t n_blocks, int64_t rec_bytes,
+                 float* Yk, float* Yv, void* stream);
+
+/// One layer's K or V pages <- Xl [4 * n_blocks][2 * 256] (that layer's slice): keys rotated by RoPE at their position,
+/// Hadamard applied, quantized to q4_0, written to page phys[i] (layer `layer` of `pools`).
+void kvtc_scatter(const KvtcPools& pools, int layer, const int32_t* blocks, const int32_t* phys, int64_t n_blocks,
+                  bool keys, const float* cos_tab, const float* sin_tab, const float* Xl, void* stream);
+
+/// out [n][dim] fp32 <- in [n][dim] half (indexer keys with RoPE removed), rotated by RoPE at pos0 + i * pos_step (NEOX
+/// pairs over the first n_rot dimensions, tables [pos][n_rot / 2]).
+void kvtc_pooled_rope(const uint16_t* in, int64_t n, int dim, int n_rot, const float* cos_tab, const float* sin_tab,
+                      int64_t pos0, int64_t pos_step, float* out, void* stream);
+
+}  // namespace basalt::kernels
