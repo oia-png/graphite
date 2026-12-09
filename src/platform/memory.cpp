@@ -49,6 +49,42 @@ void enable_privilege(LPCWSTR name) {
     }
     CloseHandle(tok);
 }
+
+/// The working-set minimum the locks need: the process's own minimum before its first lock, plus every byte locked
+/// through lock_resident and not unlocked, plus one margin for the rest of the process. Kept in one place so that
+/// locks do not stack a margin each and an unlock gives its bytes back.
+struct LockQuota {
+    std::mutex mu;
+    bool have_base = false;
+    SIZE_T base_min = 0;
+    uint64_t locked = 0;
+};
+LockQuota& lock_quota() {
+    static LockQuota q;
+    return q;
+}
+constexpr SIZE_T kLockMargin = (SIZE_T) 512 << 20;
+
+/// Sets the hard minimum to base + locked + margin (the maximum stays soft); an empty string when it took.
+std::string apply_lock_quota(LockQuota& q, uint64_t locked) {
+    HANDLE self = GetCurrentProcess();
+    SIZE_T min_ws = 0, max_ws = 0;
+    DWORD flags = 0;
+    if (!GetProcessWorkingSetSizeEx(self, &min_ws, &max_ws, &flags))
+        return "GetProcessWorkingSetSizeEx failed (error " + std::to_string(GetLastError()) + ")";
+    if (!q.have_base) {
+        q.base_min = min_ws;
+        q.have_base = true;
+    }
+    const SIZE_T new_min = q.base_min + (SIZE_T) locked + kLockMargin;
+    const SIZE_T new_max = max_ws > new_min + kLockMargin ? max_ws : new_min + kLockMargin;
+    // The minimum goes in as the hard limit: only a hard minimum keeps the locked pages from being trimmed back out.
+    // The maximum stays soft, so the process can still grow past it.
+    if (!SetProcessWorkingSetSizeEx(self, new_min, new_max, QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE))
+        return "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (new_min >> 20)) + " MiB) failed (error " +
+               std::to_string(GetLastError()) + ")";
+    return {};
+}
 }  // namespace
 #endif
 
@@ -58,26 +94,12 @@ LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) 
 #if defined(_WIN32)
     enable_privilege(L"SeIncreaseWorkingSetPrivilege");   // to raise this process's working set
     enable_privilege(L"SeLockMemoryPrivilege");          // and to lock pages in it
-    HANDLE self = GetCurrentProcess();
-    SIZE_T min_ws = 0, max_ws = 0;
-    DWORD flags = 0;
-    // Locked pages count against the minimum working set, so it has to grow by the region plus room for the rest of
-    // the process first: VirtualLock can lock no more pages than that minimum holds. A quota that cannot be raised
-    // is reported and the lock tried anyway: whatever the existing quota covers is still worth having.
-    std::string quota_note;
-    if (!GetProcessWorkingSetSizeEx(self, &min_ws, &max_ws, &flags)) {
-        quota_note = "GetProcessWorkingSetSizeEx failed (error " + std::to_string(GetLastError()) + ")";
-    } else {
-        const SIZE_T margin = (SIZE_T) 512 << 20;
-        const SIZE_T new_min = min_ws + (SIZE_T) bytes + margin;
-        const SIZE_T new_max = max_ws > new_min + margin ? max_ws : new_min + margin;
-        // The minimum goes in as the hard limit: only a hard minimum keeps the locked pages from being trimmed back
-        // out. The maximum stays soft, so the process can still grow past it.
-        if (!SetProcessWorkingSetSizeEx(self, new_min, new_max,
-                                        QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE))
-            quota_note = "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (new_min >> 20)) +
-                         " MiB) failed (error " + std::to_string(GetLastError()) + ")";
-    }
+    // Locked pages count against the minimum working set, so it has to grow by the region first: VirtualLock can lock
+    // no more pages than that minimum holds. A quota that cannot be raised is reported and the lock tried anyway:
+    // whatever the existing quota covers is still worth having.
+    LockQuota& q = lock_quota();
+    std::lock_guard<std::mutex> lk(q.mu);
+    const std::string quota_note = apply_lock_quota(q, q.locked + bytes);
     // Chunked, because one call over the whole region loses everything past the first page that does not fit.
     const uint64_t chunk = progress ? 256ull << 20 : 1ull << 30;
     uint8_t* base = (uint8_t*) p;
@@ -89,11 +111,14 @@ LockResult lock_resident(void* p, uint64_t bytes, const LockProgress& progress) 
                      std::to_string((unsigned long long) (bytes >> 20)) + " MiB (error " +
                      std::to_string(GetLastError()) + ")";
             r.ok = off > 0;   // what it did lock stays locked; the rest of the region is merely pageable
+            q.locked += off;
+            (void) apply_lock_quota(q, q.locked);   // the minimum back to what is locked
             return r;
         }
         r.locked_bytes = off + n;
         if (progress) progress(r.locked_bytes);
     }
+    q.locked += bytes;
     r.ok = true;
     const std::string locked = std::to_string((unsigned long long) (bytes >> 20)) + " MiB";
     r.note = quota_note.empty() ? "locked " + locked + " via working-set minimum + VirtualLock"
@@ -130,6 +155,12 @@ void unlock_resident(void* p, uint64_t bytes) {
     const uint64_t chunk = 1ull << 30;
     for (uint64_t off = 0; off < bytes; off += chunk)
         VirtualUnlock((uint8_t*) p + off, (SIZE_T) (bytes - off < chunk ? bytes - off : chunk));
+    // the minimum gives the bytes back (a region locked only in part counts as unlocked in full: the minimum then
+    // errs low, never high)
+    LockQuota& q = lock_quota();
+    std::lock_guard<std::mutex> lk(q.mu);
+    q.locked -= std::min(q.locked, bytes);
+    if (q.have_base) (void) apply_lock_quota(q, q.locked);
 #else
     munlock(p, bytes);
 #endif
