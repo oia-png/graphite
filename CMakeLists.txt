@@ -786,7 +786,8 @@ endif()
 
 # ---- core (GPU runtime) ---------------------------------------------
 add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
-                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
+                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp
+                             src/core/kv_archive/part_store.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
 # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
@@ -1000,6 +1001,11 @@ if(BUILD_TESTING)
   target_include_directories(conversation_memory_test PRIVATE include)
   target_link_libraries(conversation_memory_test PRIVATE platform)
   basalt_cpu_test(NAME conversation_memory_test COMMAND conversation_memory_test)
+  # the parts folder of the K/V archive: keep, read back, both formats, layouts, cut parts, ids, budget (CPU, temp folder)
+  add_executable(kv_archive_part_store_test tests/core/kv_archive/part_store_test.cpp src/core/kv_archive/part_store.cpp)
+  target_include_directories(kv_archive_part_store_test PRIVATE include)
+  target_link_libraries(kv_archive_part_store_test PRIVATE platform warnings)
+  basalt_cpu_test(NAME kv_archive_part_store_test COMMAND kv_archive_part_store_test)
   add_executable(checkpoint_transfer_test tests/core/checkpoint_transfer_test.cpp)
   target_link_libraries(checkpoint_transfer_test PRIVATE core)
   basalt_gpu_test(NAME checkpoint_transfer_test COMMAND checkpoint_transfer_test)
