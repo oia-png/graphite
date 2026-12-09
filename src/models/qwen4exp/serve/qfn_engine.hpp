@@ -552,8 +552,6 @@ private:
     bool slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e,
                          bool deferred = false);
     bool slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e);
-    /// A quality experiment (age_sim.cpp, BASALT_AGE_SIM): the slot's cells below `positions` rounded by age in place.
-    bool age_sim(int b, int64_t positions, std::string& e, bool fresh);
     void slot_set_history(int b, const int32_t* tokens, int64_t n);
     /// `self`: the slot's session (a short part is read through its windows: solo when the slot runs alone, else a one-segment batch window); null: the prompt path only
     int64_t slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self = nullptr);

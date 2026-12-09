@@ -906,16 +906,6 @@ int64_t begin_conversation(SessionState& s, int64_t cells, const Drain& drain, s
     if (keep && a.coded && a.parts_on && (end_b - first) * a.page >= kMinPartCells) {
         // the conversation that ends becomes a part: its window to the records, its indexer keys (RoPE removed) beside
         const auto t0 = std::chrono::steady_clock::now();
-        if (std::getenv("BASALT_KVTC_DEBUG")) {
-            int32_t lo = INT32_MAX, hi = -1;
-            for (Layer* L : a.order)
-                for (int64_t b = a.arch_hi; b < end_b; ++b) {
-                    lo = std::min(lo, L->phys_of[(size_t) b]);
-                    hi = std::max(hi, L->phys_of[(size_t) b]);
-                }
-            basalt::log::info("basalt", "K/V archive: part from %lld cells: blocks [%lld, %lld) to code, pages %d..%d of %lld",
-                              (long long) cells, (long long) a.arch_hi, (long long) end_b, lo, hi, (long long) a.ring);
-        }
         if (!drain(err)) return -1;
         // keeping the old conversation is best effort: when it fails the new one still starts, without that part
         std::string why;

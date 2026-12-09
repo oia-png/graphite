@@ -143,24 +143,11 @@ bool Codec::compress(const basalt::kernels::KvtcPools& kp, const basalt::kernels
             cudaMemcpyAsync(d_phys_, phys + at * layers_, (size_t) (m * layers_) * 4, cudaMemcpyHostToDevice, cs) !=
                 cudaSuccess)
             break;
-        static const bool dbg = std::getenv("BASALT_KVTC_DEBUG") != nullptr;
-        const auto step = [&](const char* what) {
-            if (!dbg) return true;
-            const cudaError_t e = cudaStreamSynchronize(cs);
-            if (e == cudaSuccess) return true;
-            err = std::string("KVTC: ") + what + " failed: " + cudaGetErrorString(e) + " (blocks " +
-                  std::to_string(blocks[at]) + ".." + std::to_string(blocks[at + m - 1]) + ")";
-            return false;
-        };
-        if (!step("staging")) return false;
         for (int t = 0; t < 2; ++t) {
             k::kvtc_gather(t == 0 ? kp : vp, d_blocks_, d_phys_, m, t == 0, cos_tab, sin_tab, t_[t].mean, X_, cs);
-            if (!step(t == 0 ? "gather K" : "gather V")) return false;
             k::kvtc_gemm_nt(X_, t_[t].basis, t == 0 ? Yk_ : Yv_, rows, t_[t].kept, t_[t].dims, cs);
-            if (!step("projection")) return false;
         }
         k::kvtc_pack(Yk_, Yv_, t_[0].quant(), t_[1].quant(), m, rec_, d_rec_, cs);
-        if (!step("pack")) return false;
         if (cudaMemcpyAsync(h_rec_, d_rec_, (size_t) (m * rec_), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
             cudaStreamSynchronize(cs) != cudaSuccess)
             break;

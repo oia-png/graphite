@@ -429,7 +429,6 @@ Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r0) {
     if (r0.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
-    if (r0.pos == 0) age_new_ = true;   // a new conversation in this slot: the age experiment starts its pages afresh
     read_end_ = r.pos + r.n_tokens;
     seq_end_ = read_end_;   // a read from an earlier position (a rewind) ends the conversation there
     const int64_t stopped = e_.slot_read(b_, r, err, this);
@@ -443,8 +442,6 @@ void QfnSession::end_prompt() {
     reading_ = false;
     std::string err;
     if (!e_.read_finish(b_, err)) basalt::log::warn("basalt serve", "the prompt path's buffers: %s", err.c_str());
-    if (!e_.age_sim(b_, read_end_, err, age_new_)) basalt::log::warn("basalt serve", "%s", err.c_str());
-    age_new_ = false;
     // the prompt's pictures are read: the slot's text cells rotate by the shifted identity rows, and its range of the
     // image position table is the next picture read's
     if (!e_.mrope_host.empty()) (void) e_.vis_set(b_, e_.vis_slot[(size_t) b_].imgs, false, err);

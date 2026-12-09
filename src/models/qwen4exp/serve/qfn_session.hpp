@@ -118,13 +118,12 @@ private:
     bool solo_now() const { return e_.solo() || solo_win_; }
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
-    int64_t read_end_ = 0;   ///< the end of the last prompt part read (the age experiment's extent)
+    int64_t read_end_ = 0;   ///< the end of the last prompt part read (where the conversation ends after a read)
     /// --kv-window with parts: the engine's position = the conversation's + off_ (the memory zone before it); seq_end_ is
     /// the engine's end of the conversation (what becomes a part when the next one starts)
     int64_t off_ = 0;
     int64_t seq_end_ = 0;
     basalt::model::Result begin_if_new(int64_t pos);
-    bool age_new_ = false;   ///< the read began at position 0 (the age experiment forgets the slot's earlier pages)
 };
 
 }  // namespace basalt::models::qwen4exp::serve

@@ -275,9 +275,7 @@ Flow Request::restore() {
         // a piece at a time as they are restored, so only the running state needs RAM
         bool defer = false;
         basalt::core::Admission why;
-        // BASALT_CONV_DEFER=1 takes the piecewise path whatever the RAM (to test it)
-        static const bool force_defer = [] { const char* v = std::getenv("BASALT_CONV_DEFER"); return v && *v == '1'; }();
-        bool admitted = !force_defer && runtime_.capture_admit(need, floor, &why);
+        bool admitted = runtime_.capture_admit(need, floor, &why);
         if (!admitted) {
             basalt::core::Admission why2;
             admitted = defer = runtime_.capture_admit(runtime_.disk.load_bytes(on_disk, true), floor, &why2);
