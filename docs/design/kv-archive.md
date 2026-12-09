@@ -1,0 +1,87 @@
+# K/V archive, magnifier and conversation memory: design
+
+Status: design of the end state. Today the code lives in the Qwen4 model only (`src/models/qwen4exp/decode/kv_archive.*`,
+`kvtc_codec.*`, `lupa_sim.*`); this page says what it becomes so that every model family can use it.
+
+## What it does
+
+A long conversation does not fit the card. The archive keeps the newest **window** of K/V cells in VRAM and moves older
+blocks to RAM and disk, coded smaller. Before each prompt chunk the **magnifier** scores the archived blocks against the
+chunk's queries and brings the most wanted ones back into VRAM, so attention sees them again. When a conversation ends
+it is kept on disk as a **part**; a later conversation searches the parts the same way (memory across conversations).
+
+```
+            VRAM                                RAM / disk
+  +--------------------------+        +------------------------------+
+  | window (newest cells)    |        | archived blocks, coded       |
+  | magnifier pages ---------+<-------+ (records + pooled keys)      |
+  +--------------------------+        | parts: earlier conversations |
+                                      +------------------------------+
+```
+
+## Today (Qwen4 only)
+
+| Piece | Where | Model-specific? |
+| --- | --- | --- |
+| Page table of the window, free pages, ring | `kv_archive.cpp` (`Layer`, `upload`, `give_up`, `take`) | no |
+| Writing and reading coded blocks | `kv_archive.cpp` (`archive_to`, `read_blocks`) | no (the codec is) |
+| KVTC codec (PCA basis per layer, bit packing) | `kvtc_codec.*`, `kernels/kvtc.cu` | yes: calibrated per model, head shape fixed |
+| Block scoring for the magnifier | `lupa_sim.cpp` (`probe`, heat) and `zone_probe` | yes: uses the QSA indexer of Qwen4 |
+| Parts on disk (files, budget, search set) | `kv_archive.cpp` (`scan_parts`, `keep_part`) | no |
+| Conversation boundaries (a read from position 0) | `serve/qfn_session.cpp` | no |
+| Settings | flags `--kv-window`, `--kv-archive-dir`, `--kv-archive-codec`; the magnifier size from `BASALT_LUPA_SIM` | no |
+
+## End state
+
+Engine code under `src/core/kv_archive/` (headers in `include/basalt/core/kv_archive/`), one object owned by the engine
+per model instance (not a global), and a small interface each model family implements.
+
+### Shared components
+
+- **PartStore** - the parts folder. One exclusive lock file per folder (a second engine on the same folder refuses to
+  start). Files written through the platform layer (`pwrite_all`, `sync_fd`, `rename_replace`); the meta is written last,
+  through a temporary file and a rename, and holds the lengths and a hash of the other files. Records sit at offsets
+  relative to the part's first block (format 2; format 1 parts, with the zero-filled lead, are still read). The budget
+  counts every `part-*` file; leftovers without a meta are deleted; an unreadable part is skipped, never an error of a
+  request. Files are opened when a part is read, not kept open.
+- **BlockRing** - per attention layer: which blocks of the conversation are resident, the free VRAM pages, the window
+  and the magnifier's share. Pure host logic, testable on the CPU.
+- **Magnifier** - heat per archived block from the scores the model gives, decay between chunks, the hottest blocks
+  chosen within the magnifier's pages. Host logic, testable on the CPU.
+- **Conversation boundaries** - decided once in the shared serving loop (`src/program/serve`), not inside a model: a new
+  conversation keeps the old one as a part (best effort, at idle or shutdown too, not only at the next request).
+
+### What a model family provides (`ArchiveModel`)
+
+| Hook | Qwen4 (QSA + indexer) | Standard attention (GQA) | MLA (DeepSeek family) |
+| --- | --- | --- | --- |
+| Block codec | KVTC, calibrated | lossless copy of the cells first (fp16/q8), KVTC after a calibration | the compressed latent row is already small: copy |
+| Block scores for a query | indexer keys, pooled per block | a per-block key summary (min/max per channel, as in Quest) | the latent keys, pooled per block |
+| Reading K/V through a page table | the QSA kernels do | a paged variant of the attention kernel | a paged variant of the latent attention |
+| Positions of stored keys | RoPE removed on store, applied on load (one exact angle function) | the same | the rope part of the key, the same |
+
+### Settings (flags only, no environment variables)
+
+`--kv-window N` (cells in VRAM), `--kv-archive-dir DIR`, `--kv-archive-codec FILE` (or `none`: lossless copy),
+`--kv-magnifier-cells N`, `--kv-parts on|off`, `--kv-parts-gib N` (disk budget). Without `--kv-archive-dir` parts are off.
+
+## Known problems to fix on the way (from the reviews of 2026-12-09)
+
+- Fewer visible cells than the selection's width: non-resident blocks must point at an empty page, and a window smaller
+  than the selection width plus a margin is refused.
+- RoPE: the decode path computes angles with fast math, the prompt path exactly; stored keys are un-rotated
+  analytically and re-rotated through a table. One exact angle function for every path; the codec refuses RoPE scaling
+  until it is handled.
+- A deep rewind restores window blocks from the coded records; they must stay marked as archived so they are not coded
+  a second time.
+- `max_context` is lowered after loading for the memory zone, which moves the vision position table: the zone must be
+  part of the context plan from the start.
+- KVTC is lossy: its precision page (`docs/precision/`) and a parity test of every kernel.
+
+## Order of work
+
+1. PartStore and BlockRing as engine components with CPU tests; Qwen4 switched to them, behaviour unchanged.
+2. Magnifier settings from flags (`BASALT_LUPA_SIM` removed), the experiment code gone.
+3. Conversation boundaries in the shared serving loop.
+4. A second family: standard-attention MoE (Qwen3.6-35B-A3B) with the lossless codec and key summaries.
+5. Dense standard attention, then MLA.
