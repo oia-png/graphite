@@ -92,7 +92,9 @@ const int32_t* QfnSession::batch_draw(const basalt::model::BatchView& v, int i, 
 Result QfnSession::decode_window(const basalt::model::DecodeRequest& r0) {
     basalt::model::DecodeRequest r = r0;
     r.pos += off_;   // the engine's position (the memory zone first)
-    seq_end_ = std::max<int64_t>(seq_end_, r.pos + r.n_tokens);
+    // the conversation ends where its last write ends: a rewind or rejected drafts move the end back (a high-water mark
+    // would make the next conversation's part reach blocks the rewind gave up)
+    seq_end_ = r.pos + r.n_tokens;
     QfnSession* self = this;
     std::string err;
     // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one
@@ -429,7 +431,7 @@ Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r0) {
     reading_ = true;
     if (r0.pos == 0) age_new_ = true;   // a new conversation in this slot: the age experiment starts its pages afresh
     read_end_ = r.pos + r.n_tokens;
-    seq_end_ = std::max(seq_end_, read_end_);
+    seq_end_ = read_end_;   // a read from an earlier position (a rewind) ends the conversation there
     const int64_t stopped = e_.slot_read(b_, r, err, this);
     if (stopped == 0) return {};
     if (r.stop && r.stop()) return {};   // the engine ends a cancelled read
