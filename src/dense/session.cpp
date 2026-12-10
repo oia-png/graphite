@@ -272,6 +272,18 @@ public:
     bool init(std::string& err) {
         drafter_ = m_.o.drafter == Drafter::Mtp;
         block_ = m_.o.drafter == Drafter::Block;
+        if (m_.o.draft_model) {
+            // the draft model reads prompts only to catch up with what this session accepted: its smallest chunk, placed
+            // now, before the pool is sized from what is left
+            Model& dm = *m_.o.draft_model;
+            if (!dm.chunk_ready) {
+                dm.chunk_keep = ~0ull >> 1;
+                const core::OnDevice on(dm.dev);
+                if (!dm.ensure_chunk(err)) return false;
+            }
+            dsess_ = make_session(dm, err);
+            if (!dsess_) return false;
+        }
         if (!init_state(m_, st_, err)) return false;
         if (m_.split && !split_session(m_, st_, err)) return false;
         if (cudaHostAlloc((void**) &h_picks_, kWindow * sizeof(int32_t), cudaHostAllocPortable) != cudaSuccess) {
@@ -283,10 +295,11 @@ public:
     }
 
     int max_window() const override {
-        return block_ || drafter_ ? std::clamp(m_.o.spec, 1, kWindow) : 1;
+        return block_ || drafter_ || dsess_ || m_.o.lookup ? std::clamp(m_.o.spec, 1, kWindow) : 1;
     }
 
     bool copy_drafts() const override { return max_window() > 1; }
+    bool drafts_cost_passes() const override { return dsess_ != nullptr; }
     MtpHist* hist_out_ = nullptr;   // set by a batched settle: the drafter's history is collected here, not run
 
     // The block drafter's width for n drafts: its own block, or wider (up to the window) right after a window that kept
@@ -300,6 +313,11 @@ public:
     // the anchor, each later step its own output with the draft before it; all on the stream, read by draft_end.
     Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         n_draft_ = 0;
+        if (dsess_) {
+            Result r = draft_model_begin(anchor, pos, n);
+            if (launch_hook_) (*launch_hook_)();   // the drafts are made: the window's tokens may go out
+            return r;
+        }
         // drafts need cells past the next window's: a pool too short for them leaves this window undrafted
         if (Result b = kv_back(std::min<int64_t>(pos + n + 1, m_.o.max_context)); !b.ok())
             return b.status == Status::Refused ? Result{} : b;
@@ -516,7 +534,69 @@ public:
         return {};
     }
 
+    void set_draft_launch_hook(const std::function<void()>* hook) override { launch_hook_ = hook; }
+
+    // The draft model's chain after `anchor` (the token at `pos`): its session is first fed what it lacks of the tokens this
+    // session accepted (from where what it was fed stops matching; a long stretch read as a prompt), then the anchor, then
+    // each of its greedy picks in turn; each pick's chance is its probability under the draft model.
+    Result draft_model_begin(int32_t anchor, int64_t pos, int n) {
+        n = std::clamp(n, 1, max_window() - 1);
+        n = (int) std::min<int64_t>(n, m_.o.max_context - pos - 1);
+        if (n < 1 || (int64_t) hist_.size() < pos) return {};   // the end of the context, or tokens it never saw
+        hist_.resize((size_t) pos);
+        hist_.push_back(anchor);
+        int64_t v = 0;
+        const int64_t lim = std::min<int64_t>((int64_t) fed_.size(), pos + 1);
+        while (v < lim && fed_[(size_t) v] == hist_[(size_t) v]) ++v;
+        if (v > pos) v = pos;   // it holds the anchor already (a window shorter than the drafts): the anchor again
+        if (std::find(hist_.begin() + v, hist_.end(), -1) != hist_.end()) return {};   // rows it cannot be fed (images)
+        fed_.resize((size_t) v);
+        if (pos - v + 1 > kWindow) {   // a long stretch: read as a prompt, all but the anchor
+            model::PrefillRequest pr;
+            pr.tokens = hist_.data() + v;
+            pr.n_tokens = (int) (pos - v);
+            pr.pos = v;
+            pr.total_tokens = pr.n_tokens;
+            if (Result r = dsess_->prefill_chunk(pr); !r.ok()) return r;
+            dsess_->end_prompt();
+            fed_.insert(fed_.end(), hist_.begin() + v, hist_.begin() + pos);
+            v = pos;
+        }
+        draft_ids_.clear();
+        draft_conf_.clear();
+        int32_t tok = 0;
+        float lp[kernels::kLogprobStride];
+        for (int k = 0; k < n; ++k) {
+            model::DecodeRequest dr;
+            dr.tokens = k == 0 ? hist_.data() + v : &tok;
+            dr.n_tokens = k == 0 ? (int) (pos - v + 1) : 1;
+            dr.pos = k == 0 ? v : pos + k;
+            int32_t next = -1;
+            dr.next_token = &next;
+            if (Result r = dsess_->decode_window(dr); !r.ok()) return r;
+            fed_.insert(fed_.end(), dr.tokens, dr.tokens + dr.n_tokens);
+            if (Result r = dsess_->row_logprobs(dr.n_tokens - 1, 1, &next, 0, lp); !r.ok()) return r;
+            draft_ids_.push_back(next);
+            draft_conf_.push_back(std::exp(lp[0]));
+            tok = next;
+            // a draft the draft model itself doubts ends the chain: the drafts after it are seldom kept, and each costs a
+            // pass of the draft model
+            if (draft_conf_.back() < kDraftStop) break;
+        }
+        n_draft_ = (int) draft_ids_.size();
+        return {};
+    }
+
     Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
+        if (dsess_) {
+            n = std::min(n_draft_, max_n);
+            for (int i = 0; i < n; ++i) {
+                ids[i] = draft_ids_[(size_t) i];
+                conf[i] = draft_conf_[(size_t) i];
+            }
+            n_draft_ = 0;
+            return {};
+        }
         if (block_) {
             if (m_.w.dflash.sel_u_scale != nullptr && st_.dtree != nullptr && st_.dgreedy) {
                 if (n_draft_ <= 0) {
@@ -592,6 +672,7 @@ public:
 
     Result decode_window(const model::DecodeRequest& r) override {
         if (r.n_tokens < 1 || r.n_tokens > kWindow) return fail(m_.o.arch + ": a decode window of " + std::to_string(r.n_tokens) + " rows");
+        note_tokens(r.tokens, r.n_tokens, r.pos);
         if (r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the window passes the context");
         if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
         if (Result s = settle(r.pos); !s.ok()) return s;
@@ -962,6 +1043,7 @@ public:
 
     Result prefill_chunk(const model::PrefillRequest& r) override {
         if (r.n_tokens == 0) return {};
+        note_tokens(r.tokens, r.n_tokens, r.pos);
         const core::OnDevice on(m_.dev);   // the read may run on a worker thread (beside other sessions' windows)
         if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
         if (r.n_tokens < 0 || r.pos < 0 || r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the prompt passes the context");
@@ -1041,6 +1123,7 @@ public:
 
     Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid) override {
         if (n_rows == 0) return {};
+        note_tokens(nullptr, n_rows, pos);   // rows the draft model cannot be fed
         if (n_rows < 0 || pos < 0 || pos + n_rows > m_.o.max_context) return fail(m_.o.arch + ": the image passes the context");
         if (Result b = kv_back(pos + n_rows); !b.ok()) return b;
         if (Result s = settle(pos); !s.ok()) return s;
@@ -1176,6 +1259,20 @@ public:
         return *s;
     }
     // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp): the caches' first `positions` cells backed from the model's pool
+    // The tokens this session holds at their positions, for the draft model (Options::draft_model): a write at pos drops
+    // what was held past it; null tokens are rows it cannot be fed (-1).
+    void note_tokens(const int32_t* t, int n, int64_t pos) {
+        if (!dsess_ || n <= 0 || pos < 0) return;
+        hist_.resize((size_t) pos, -1);
+        if (t) hist_.insert(hist_.end(), t, t + n);
+        else hist_.insert(hist_.end(), (size_t) n, -1);
+    }
+    Result set_history(const int32_t* tokens, int64_t n) override {
+        if (dsess_) hist_.assign(tokens, tokens + n);   // a restored conversation: the draft model reads it again
+        if (dsess_) fed_.clear();
+        return {};
+    }
+
     Result kv_back(int64_t positions) override {
         if (st_.pooled.empty()) return {};
         const core::OnDevice on(m_.dev);
@@ -1444,6 +1541,14 @@ private:
         pend_T_ = std::max(pend_T_, 0);
         const int T = pend_T_;
         pend_T_ = 0;
+        // A model with no recurrent state and no drafter of its own (attention alone: the decoder family, a draft model) goes
+        // back to any earlier position: its cells from there on are written again. The others keep a prefix of the last
+        // window only, the state of which the window left.
+        if (n < 0 && m_.n_gdn == 0 && !drafter_ && !block_ && !m_.split) {
+            st_.alt_ready = false;
+            st_.state_written = false;
+            return {};
+        }
         if (n < 0 || n > T) return fail(m_.o.arch + ": position " + std::to_string((long long) pos) + " is not reachable from the last window");
         wide_ = n >= std::max(2, m_.w.dflash.block - 2);
         // a one-row window wrote the state after the row into the other buffer; keeping the row swaps it in
@@ -1595,6 +1700,7 @@ private:
     };
 
     static constexpr int kHistoryCap = 4096;
+    static constexpr float kDraftStop = 0.4f;   // a draft model's chain ends after a draft below this chance
     static constexpr int kOneRowSlots = 16;
     static constexpr int kRoundRows = 64;   // the rows a round of few slots fills (one window gemm group)
     Model& m_;
@@ -1603,6 +1709,13 @@ private:
     int32_t* h_picks_ = nullptr;
     bool drafter_ = false, block_ = false;
     int n_draft_ = 0;
+    std::unique_ptr<model::ModelSession> dsess_;   // the draft model's session (Options::draft_model), or null
+    std::vector<int32_t> hist_;                    // the tokens at their positions, as this session holds them (-1: a row
+                                                   // the draft model cannot be fed)
+    std::vector<int32_t> fed_;                     // what the draft model's session holds at its positions
+    std::vector<int32_t> draft_ids_;               // the last chain's picks and their chances
+    std::vector<float> draft_conf_;
+    const std::function<void()>* launch_hook_ = nullptr;
     kernels::DraftTree h_dtree_{};
     bool has_tree_ = false;
     bool batch_use_tree_ = false;

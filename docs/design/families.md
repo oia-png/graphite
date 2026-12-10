@@ -84,6 +84,37 @@ double); the engine's top-5 next-token log-probabilities against `tools/family_r
 The existing `gqa_attn_parity` fails its frozen decode hashes on this card before and after these changes alike (the
 same four hashes): the kernel splits its work by the card's SMs, so its bits are the card's.
 
+### Drafts and batches (2026-12-10)
+
+- **Prompt lookup.** A decoder model has no drafter of its own; its windows hold the server's suffix-drafter proposals
+  (`dense::Options::lookup`, `--suffix-draft`, on by default: windows of up to 8 rows, 1 row when nothing matches).
+  Qwen2.5-1.5B, greedy: copying a paragraph 514 tok/s (162 without), renaming a variable in code 488 (162), a free story
+  168 (162); the three answers are the same with and without, to the character.
+- **Batches.** The batch kernels take 128-wide and ungated heads (`attn_qk_prepare_segs_dev` and
+  `gqa_decode_attn_segs_dev` take the width and the gate), so a decoder model runs up to 16 slots from the KV pool.
+  Qwen2.5-1.5B, eight 200-token stories: 149 tok/s one by one, 881 tok/s all at once (5.9x); each answer the same.
+- **A draft model** (`--draft-model PACK`): a smaller model of the same vocabulary drafts with its greedy picks. Each
+  session holds a session of it (`dense::Options::draft_model`, its own cells, no pool), fed the tokens the target
+  accepted before it drafts; a draft's chance is its probability under the draft model. One slot while drafting. An
+  attention-only session may go back to any earlier position (`settle`), which the draft session needs after rejected
+  drafts. Checked with Qwen3-0.6B drafting for itself: 92-100% of the drafts kept, the answers the same as without.
+  The chain ends at a draft the draft model gives less than 0.4 (`kDraftStop`), and a session whose drafts cost
+  another model's passes (`ModelSession::drafts_cost_passes`) takes a prompt-lookup match of 8 tokens instead of
+  drafting (the solo and the slot loops).
+- **Memory on a small card.** The prompt chunk shrinks until the KV pool keeps one conversation of the whole context
+  (`Model::chunk_keep`), and one slot keeps 256 MiB for its graphs instead of the batch windows' 1 GiB.
+
+Qwen3-8B Q4_K_M with Qwen3-0.6B Q8_0 drafting, context 4096, an RTX 5070 Laptop (8 GB), greedy; every answer the same
+as without drafts, to the character:
+
+| Task | No drafts | Prompt lookup | Draft model + lookup |
+| --- | --- | --- | --- |
+| Copy a paragraph | 61 tok/s | 352 | 314-335 |
+| Rename a variable in code | 62 | 220 | 235-244 |
+| A free story (300 tokens) | 61 | 61 | 77-78 |
+
+Llama-3.2-3B with prompt lookup: copy 717 tok/s, code 408, story 125 (107, 122, 124 without).
+
 ## Order of work
 
 1. The converter's `Arch` entry for these architectures: tensors stored as they are, the tokenizer from the GGUF, the

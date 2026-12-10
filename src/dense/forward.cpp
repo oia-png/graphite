@@ -963,15 +963,16 @@ void batch_attn(Model& m, const Layer& L, int ai, int rows, int total_tiles, cud
     const bool mtp = ai < 0;
     const kernels::AttnSegKv* kv = mtp ? b.attn_kv : (b.attn_kv + ai);
     const int kv_stride = mtp ? 1 : m.n_attn;
+    qkv_bias(L, b.qfull, b.k, b.v, rows, s);
     kernels::attn_qk_prepare_segs_dev(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, rows, g.n_head, g.n_kv,
-                                      b.qo, meta, kv, kv_stride, s);
+                                      b.qo, meta, kv, kv_stride, s, g.head_dim, g.attn_gated);
     const bool k5 = !mtp && m.o.kv_k8v5;   // the MTP drafter's own cache is fp16
     const bool i8 = !mtp && m.o.kv_quantized();
     const bool f4 = i8 && m.o.kv_fp4;
-    const bool gated = on_wg(L.o.type) && !k5;
+    const bool gated = g.attn_gated && on_wg(L.o.type) && !k5;
     kernels::gqa_decode_attn_segs_dev(b.qo, g.n_head, g.n_kv, rows, total_tiles, meta, kv, kv_stride, i8, f4, b.attn,
                                       m.o.max_context, gated ? nullptr : b.ao, s, gated ? b.qfull : nullptr,
-                                      gated ? (uint16_t*) b.xq : nullptr);
+                                      gated ? (uint16_t*) b.xq : nullptr, g.head_dim);
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) rows * g.n_head, s);
     win_attn_out(m, L, rows, s, k5);
 }

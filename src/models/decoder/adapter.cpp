@@ -9,6 +9,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/dense/model.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/log.hpp"
@@ -34,7 +35,9 @@ namespace basalt::models::decoder {
 namespace {
 
 constexpr int kTypeF32 = 0, kTypeBf16 = 30;
-constexpr int kMaxRunning = 1;   // one slot: the batch windows take gated 256-wide heads only (Geometry::batch_windows)
+constexpr int kMaxRunning = 16;  // slots: their windows run as one batch, their cells come from the KV pool
+constexpr int kMaxWindow = 32;   // dense::kWindow: the rows a decode window holds
+constexpr int kLookupWindow = 8; // the default window for prompt-lookup drafts and a draft model's
 
 const MetaValue* key(const GgufFile& g, const std::string& arch, const char* suffix) { return g.get(arch + "." + suffix); }
 uint64_t key_u(const GgufFile& g, const std::string& arch, const char* suffix) {
@@ -145,23 +148,75 @@ public:
         std::string err;
         if (req.paths.empty()) return {model::Status::Error, "decoder: no model path"};
         if (req.gpus.cards.size() > 1) return {model::Status::Error, "decoder: one card only for now"};
+        if (!req.draft_model.empty() && !plan_draft(req, reads, err)) return {model::Status::Error, err};
         if (!plan_load(req, reads, err)) return {model::Status::Error, err};
         return {};
     }
 
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override {
         std::string err;
+        if (draft_) {   // the draft model's weights ready before the target's sessions make its sessions
+            if (!draft_->finish_weights(err) || !dense::attach_drafter(*draft_->model_, err)) return {model::Status::Error, err};
+        }
         if (!finish_weights(err)) return {model::Status::Error, err};
         if (!dense::attach_drafter(*model_, err)) return {model::Status::Error, err};
-        std::unique_ptr<model::ModelSession> s = dense::make_session(*model_, err);
-        if (!s) return {model::Status::Error, err};
-        sessions.push_back(std::move(s));
         const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 0) << 20;
+        const int slots = draft_ ? 1 : std::max(req.sessions, 1);   // a draft model: one slot (its sessions keep their own cells)
+        for (int i = 0; i < slots; ++i) {
+            // with the KV pool a slot costs nothing idle: the slots past the first are made while the pool still holds
+            // one conversation of the whole context (running slots are admitted by its pages)
+            if (i > 0 && !dense::room_for_session(*model_, reserve)) {
+                basalt::log::info("basalt decoder", "%d slots of %d: the next would leave the KV pool short of one conversation "
+                                  "of the whole context", i, req.sessions);
+                break;
+            }
+            std::unique_ptr<model::ModelSession> s = dense::make_session(*model_, err);
+            if (!s) return {model::Status::Error, err};
+            sessions.push_back(std::move(s));
+        }
         if (!dense::size_kv_pool(*model_, reserve, err)) return {model::Status::Error, err};
         return {};
     }
 
 private:
+    // The draft model (--draft-model): its pack registered as a GGUF view, loaded by a Loaded of its own as one session's
+    // model without drafts and without a pool, its vocabulary checked against the target's.
+    bool plan_draft(const model::LoadRequest& req, core::LoadPlan& reads, std::string& err) {
+        const std::string& dpath = req.draft_model;
+        core::ModelFile file;
+        if (!file.open(dpath, err) || !file.load_meta(err) || !file.register_gguf_view(err)) {
+            err = "decoder: --draft-model " + dpath + ": " + err;
+            return false;
+        }
+        const GgufFile dg(dpath), tg(req.paths.front());
+        if (const std::string why = validate_meta(dg); !why.empty()) {
+            err = "decoder: --draft-model " + dpath + ": " + why;
+            return false;
+        }
+        const MetaValue* dt = dg.get("tokenizer.ggml.tokens");
+        const MetaValue* tt = tg.get("tokenizer.ggml.tokens");
+        bool same = dt && tt && dt->items.size() <= tt->items.size();
+        for (size_t i = 0; same && i < dt->items.size(); ++i) same = dt->items[i].s == tt->items[i].s;
+        if (!same) {
+            err = "decoder: --draft-model " + dpath + " has another vocabulary than the model";
+            return false;
+        }
+        model::LoadRequest dreq = req;
+        dreq.paths = {dpath};
+        dreq.sessions = 1;
+        dreq.spec = 0;
+        dreq.draft = false;
+        dreq.draft_model.clear();
+        dreq.kv_pool = false;
+        dreq.vram_reserve_mib = 0;
+        draft_ = std::make_unique<Loaded>();
+        draft_->as_draft_ = true;
+        if (!draft_->plan_load(dreq, reads, err)) return false;
+        basalt::log::info("basalt decoder", "draft model %s: its greedy picks are the drafts, windows of up to %d rows", dpath.c_str(),
+                          req.spec);
+        return true;
+    }
+
     bool plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std::string& err) {
         const std::string& path = req.paths.front();
         const GgufFile gg(path);
@@ -199,9 +254,14 @@ private:
         }
         dense::Options o;
         o.max_context = req.max_context;
-        o.sessions = 1;
+        o.sessions = std::max(req.sessions, 1);
+        // no drafter of its own: windows of several rows verify the server's prompt-lookup drafts
+        o.spec = req.spec;
+        o.lookup = req.spec >= 2;
+        o.draft_model = draft_ ? draft_->model_.get() : nullptr;
+        if (draft_) o.sessions = 1;
         o.arch = arch_;
-        o.kv_pool = req.kv_pool;
+        o.kv_pool = req.kv_pool && !as_draft_;   // a draft model's sessions keep their own cells
         if (!req.kv.empty() && req.kv != "fp16") {
             err = "decoder: --kv " + req.kv + ": the fp16 cache only for now";
             return false;
@@ -442,6 +502,8 @@ private:
     model::ModelDesc desc_;
     std::string arch_;
     dense::ModelPtr model_;
+    std::unique_ptr<Loaded> draft_;     // the draft model (--draft-model), or null
+    bool as_draft_ = false;             // this is a draft model: its sessions keep their own cells
     std::map<std::string, TensorInfo> tensors_;
     core::LoadPlan reads_;
     int file_ = 0;
@@ -495,12 +557,16 @@ public:
     }
     int max_slots() const override { return kMaxRunning; }
     int quality_window() const override { return 0; }
-    int pool_slots(const program::CommonOptions&) const override { return 1; }
+    // the slots cost their buffers alone while every cell backs from the KV pool
+    int pool_slots(const program::CommonOptions& o) const override { return o.kv_pool ? kMaxRunning : 1; }
     program::GpuModes gpu_modes() const override { return {}; }
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         (void) code;
         if (model::parse_rope_flag(a, args, o.rope)) {}
         else if (a == "--kv") o.kv = args.next("--kv");
+        else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
+        else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
+        else if (a == "--draft-model") o.draft_model = args.next("--draft-model");
         else return false;
         return true;
     }
@@ -510,10 +576,19 @@ public:
             return 2;
         }
         if (const auto code = model::check_rope_flags(o.rope, "basalt decoder")) return code;
-        o.spec = 0;   // no drafter
+        if (o.spec_given && (o.spec < 0 || o.spec > kMaxWindow)) {
+            basalt::log::error("basalt decoder", "--spec %d: 0 (off) to %d", o.spec, kMaxWindow);
+            return 2;
+        }
+        o.spec = planned_spec(o);
         return std::nullopt;
     }
-    int planned_spec(const program::CommonOptions&) const override { return 0; }
+    // no drafter of its own: the windows hold a draft model's picks (--draft-model) and the server's prompt-lookup drafts
+    // (--suffix-draft, on by default)
+    int planned_spec(const program::CommonOptions& o) const override {
+        if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
+        return o.suffix_draft > 0 || !o.draft_model.empty() ? kLookupWindow : 0;
+    }
 
 private:
     bool llama() const { return std::string(arch_) == "llama"; }

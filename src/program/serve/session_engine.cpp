@@ -1051,8 +1051,12 @@ public:
         if (rt_.sfx && ppl == nullptr && a >= e0) {
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
-            if (pre_match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && pre_k >= basalt::spec::SuffixDrafter::LONG_ORDER &&
-                rt_.policy->lookup_rate(pre_match) >= 0.90) {
+            const bool long_match = pre_match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER &&
+                                    pre_k >= basalt::spec::SuffixDrafter::LONG_ORDER && rt_.policy->lookup_rate(pre_match) >= 0.90;
+            // a draft model's chain costs its passes: a match of LONG_ORDER tokens is taken instead
+            const bool costly = rt_.session().drafts_cost_passes() && pre_match >= basalt::spec::SuffixDrafter::LONG_ORDER &&
+                                pre_k >= basalt::spec::SuffixDrafter::LONG_ORDER / 2;
+            if (long_match || costly) {
                 after_launch();
                 return true;
             }

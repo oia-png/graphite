@@ -643,13 +643,17 @@ bool Model::ensure_chunk(std::string& err) {
     if (chunk_ready) return true;
     const Geometry& gg = g;
     // The full chunk, or on one card short of memory a smaller one, halved while its workspaces do not fit or leave less
-    // than kChunkHeadroom for the decode windows' graphs. The layer and prompt splits size their hand-offs by kChunk.
+    // than kChunkHeadroom for the decode windows' graphs, or less than chunk_keep (with the KV pool: the room for one
+    // conversation of the whole context, which a small card would otherwise give to a full chunk). The layer and prompt
+    // splits size their hand-offs by kChunk.
     int rows = kChunk;
     for (;;) {
         const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
         const bool fixed = split || prompt_split || rows <= kMinChunk;
         size_t free_b = 0, total_b = 0;
-        if (fits && (fixed || (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
+        if (fits && (fixed || (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                               free_b >= std::max<uint64_t>(kChunkHeadroom, chunk_keep))))
+            break;
         if (fixed) {
             err = o.arch + ": out of device memory for the prompt workspaces";
             return false;
@@ -766,10 +770,15 @@ namespace {
 uint64_t pool_position_bytes(const Model& m) {
     return (uint64_t) m.n_attn * cell_bytes(m.g, m.o.kv_format()) + (m.o.drafter == Drafter::Mtp ? cell_bytes(m.g, 0) : 0);
 }
+// The device memory the batch windows' graphs and the image encoder take besides the pool: one slot runs no batch window
+uint64_t graph_spare(const Model& m) {
+    if (m.o.sessions <= 1) return m.o.vision ? (3ull << 28) : (1ull << 28);
+    return m.o.vision ? (3ull << 29) : (1ull << 30);
+}
 uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
-    const uint64_t spare = reserve + (m.o.vision ? (3ull << 29) : (1ull << 30)) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
+    const uint64_t spare = reserve + graph_spare(m) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace
@@ -783,10 +792,13 @@ bool room_for_session(Model& m, uint64_t reserve) {
 bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
     if (!m.o.kv_pool) return true;
     const core::OnDevice on(m.dev);
-    if (!m.ensure_chunk(err)) return false;   // the prompt workspaces before the pool takes what is left
-    const uint64_t budget = pool_room(m, reserve);
     const uint64_t pos_bytes = pool_position_bytes(m);
     const uint64_t full = m.last_fixed + pos_bytes * (uint64_t) m.o.max_context;
+    // the prompt workspaces before the pool takes what is left, smaller when the full ones would leave it short of one
+    // conversation (pool_room's spare once the chunk is placed: the reserve and the graphs' room)
+    m.chunk_keep = full + reserve + graph_spare(m);
+    if (!m.ensure_chunk(err)) return false;
+    const uint64_t budget = pool_room(m, reserve);
     if (budget < full) {
         err = m.o.arch + ": the KV pool's " + std::to_string(budget >> 20) + " MiB do not hold one conversation of the whole context (" +
               std::to_string(full >> 20) + " MiB); lower --max-context or --max-running";

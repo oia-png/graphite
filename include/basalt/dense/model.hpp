@@ -101,8 +101,8 @@ struct Geometry {
     /// The attention output is gated by the query's second half (Qwen3.5); false: plain attention (Llama, Qwen2, Qwen3),
     /// whose q product gives the queries alone.
     bool attn_gated = true;
-    /// Several sessions' windows as one batch (the batch kernels take gated 256-wide heads only).
-    bool batch_windows() const { return attn_gated && head_dim == 256; }
+    /// Several sessions' windows as one batch (the batch kernels take 128- and 256-wide heads, gated or plain).
+    bool batch_windows() const { return head_dim == 256 || head_dim == 128; }
     float eps = 1e-6f;
     std::vector<Mixer> kinds;
     int64_t context_length = 0;          ///< the longest context the model supports
@@ -126,12 +126,20 @@ struct Weights {
 /// Which drafter a model's sessions run.
 enum class Drafter { None, Mtp, Block };
 
+class Model;
+
 struct Options {
     int64_t max_context = 0;            ///< cells each session holds
     int sessions = 1;
     int spec = 0;                       ///< rows a decode window may hold (0 or 1: one)
     bool draft = false;                 ///< run the pack's drafter
     Drafter drafter = Drafter::None;    ///< which one
+    /// Windows of up to `spec` rows for drafts the server proposes by prompt lookup (its suffix drafter), with or without
+    /// a drafter of the model's own.
+    bool lookup = false;
+    /// A smaller model of the same vocabulary whose greedy picks are the drafts: each session holds a session of it, fed the
+    /// tokens this one accepts before it drafts (its own cells, not the pool's).
+    Model* draft_model = nullptr;
     uint64_t host_embedding_bytes = 0;  ///< the token embedding the adapter keeps in page-locked RAM (a row lookup per token)
     uint64_t gpu_weight_bytes = 0;      ///< the weights the adapter put on the main card (its "GiB on the GPU" load figure, no KV cache)
     bool vision = false;                ///< requests may carry images

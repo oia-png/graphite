@@ -176,6 +176,7 @@ public:
     WindowScratch ws;
     ChunkScratch cs;
     bool chunk_ready = false;
+    uint64_t chunk_keep = 0;   // device memory the prompt workspaces leave free besides their headroom (the KV pool's room)
     int chunk = kChunk;                          // rows a prompt chunk reads at once, set by ensure_chunk
     // K/V streaming: the VRAM copy of one attention layer's far cells a prompt chunk reads (at = the resident cells; at
     // INT64_MAX without streaming), filled on stage_side from stage_free (the stage's last reader done) to stage_ready
