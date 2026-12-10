@@ -1,5 +1,5 @@
-// src/models/qwen4exp/decode/lupa_sim.cpp - see include/basalt/models/qwen4exp/decode/lupa_sim.hpp.
-#include "basalt/models/qwen4exp/decode/lupa_sim.hpp"
+// src/models/qwen4exp/decode/magnifier.cpp - the K/V archive's magnifier (magnifier.hpp).
+#include "basalt/models/qwen4exp/decode/magnifier.hpp"
 #include "basalt/models/qwen4exp/decode/kv_archive.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
@@ -14,39 +14,8 @@
 #include <unordered_map>
 #include <vector>
 
-namespace basalt::core::lupa_sim {
+namespace basalt::core::magnifier {
 namespace {
-
-constexpr float kHidden = -1e30f;
-
-Config read_env() {
-    Config c;
-    const char* v = std::getenv("BASALT_LUPA_SIM");
-    if (!v || !*v) return c;
-    c.on = true;
-    std::string t(v);
-    size_t at = 0;
-    while (at < t.size()) {
-        const size_t end = t.find(',', at);
-        const std::string kv = t.substr(at, end == std::string::npos ? std::string::npos : end - at);
-        const size_t eq = kv.find('=');
-        if (eq != std::string::npos) {
-            const std::string k = kv.substr(0, eq);
-            const int64_t n = std::atoll(kv.c_str() + eq + 1);
-            if (k == "decay") c.decay = std::min(1.0, std::max(0.0, std::atof(kv.c_str() + eq + 1)));
-            else if (k == "win") c.win = std::max<int64_t>(n, 0);
-            else if (k == "pages") c.pages = std::max<int64_t>(n, 0);
-            else if (k == "rows") c.rows = std::max<int64_t>(n, 1);
-            else if (k == "from") c.from = std::max<int64_t>(n, 0);
-        }
-        if (end == std::string::npos) break;
-        at = end + 1;
-    }
-    basalt::log::info("basalt", "magnifier experiment: window %lld cells, %lld cells back per layer, %lld probe rows, "
-                      "prompts from %lld, heat decay %.2f", (long long) c.win, (long long) c.pages, (long long) c.rows,
-                      (long long) c.from, c.decay);
-    return c;
-}
 
 // per layer (keyed by its bias buffer): the archived blocks' heat, the share of probe rows that wanted each block,
 // decayed at every probe, so the blocks a question wanted stay while the turn's later parts (the assistant header, a
@@ -105,59 +74,50 @@ bool probe_alloc(int64_t rows, int64_t idxq, int64_t cap) {
 
 }  // namespace
 
-const Config& config() {
-    static const Config c = read_env();
-    return c;
-}
-
 const std::vector<float>* heat(const float* key) {
     auto it = heats().find(key);
     return it == heats().end() || it->second.heat.empty() ? nullptr : &it->second.heat;
 }
 
 bool attach(QsaState& st, int64_t max_blocks) {
-    if ((!config().on && !kv_archive::on()) || max_blocks <= 0) return true;
-    if (cudaMalloc((void**) &st.lupa_bias, (size_t) max_blocks * sizeof(float)) != cudaSuccess) {
-        st.lupa_bias = nullptr;
+    if (!kv_archive::on() || max_blocks <= 0) return true;
+    if (cudaMalloc((void**) &st.archive_bias, (size_t) max_blocks * sizeof(float)) != cudaSuccess) {
+        st.archive_bias = nullptr;
         return false;
     }
-    st.lupa_blocks = max_blocks;
+    st.archive_bias_blocks = max_blocks;
     // generous: an indexer query row is at most 4096 floats, a selection at most 8192 cells
-    if (!probe_alloc(std::max<int64_t>(config().rows, 64), 4096, 8192)) return false;
-    return cudaMemset(st.lupa_bias, 0, (size_t) max_blocks * sizeof(float)) == cudaSuccess;
+    if (!probe_alloc(kProbeRows, 4096, 8192)) return false;
+    return cudaMemset(st.archive_bias, 0, (size_t) max_blocks * sizeof(float)) == cudaSuccess;
 }
 
 void release(QsaState& st) {
-    if (st.lupa_bias != nullptr) {
-        heats().erase(st.lupa_bias);
-        cudaFree(st.lupa_bias);
+    if (st.archive_bias != nullptr) {
+        heats().erase(st.archive_bias);
+        cudaFree(st.archive_bias);
     }
-    st.lupa_bias = nullptr;
-    st.lupa_blocks = 0;
+    st.archive_bias = nullptr;
+    st.archive_bias_blocks = 0;
 }
 
 bool probe(const QsaState& st, int qsa_index, int64_t pos0, int64_t p0, int64_t T, const float* q_idx, int64_t idxq,
            const int32_t* steps_dev, const int32_t* steps_host, float* scratch, int64_t scratch_rows,
            int64_t max_blocks, int64_t cap, const basalt::kernels::QsaShapes& s, void* stream, std::string& err) {
     namespace k = basalt::kernels;
-    const Config& c = config();
-    const bool arch = kv_archive::on();
-    if (st.lupa_bias == nullptr || T <= 0) return false;
+    if (st.archive_bias == nullptr || T <= 0 || !kv_archive::on()) return false;
     const cudaStream_t cs = (cudaStream_t) stream;
-    const int64_t nb = std::min(max_blocks, st.lupa_blocks);
-    // the archive: blocks on disk (kv_archive.hpp); the experiment: blocks older than the window
-    const int64_t archive = arch ? kv_archive::archived(st)
-                                 : pos0 >= c.from ? std::max<int64_t>(0, p0 - c.win) / s.idx_block : 0;
-    const int64_t zone = arch ? kv_archive::zone_blocks() : 0;   // memory zone: blocks of earlier conversations
-    Heat& H = heat_of(st.lupa_bias);
+    const int64_t nb = std::min(max_blocks, st.archive_bias_blocks);
+    (void) pos0;
+    const int64_t archive = kv_archive::archived(st);   // the conversation's blocks on disk, below the window
+    const int64_t zone = kv_archive::zone_blocks();      // memory zone: blocks of earlier conversations
+    Heat& H = heat_of(st.archive_bias);
     if (archive <= zone && zone == 0) {
-        if (!arch) cudaMemsetAsync(st.lupa_bias, 0, (size_t) st.lupa_blocks * sizeof(float), cs);
         H.heat.assign(H.heat.size(), 0.0f);
         return false;
     }
-    if ((int64_t) H.heat.size() != st.lupa_blocks) H.heat.assign((size_t) st.lupa_blocks, 0.0f);
+    if ((int64_t) H.heat.size() != st.archive_bias_blocks) H.heat.assign((size_t) st.archive_bias_blocks, 0.0f);
     // the probe rows: R rows `step` apart, ending at the chunk's last row
-    const int64_t R = std::max<int64_t>(1, std::min({c.rows, T, scratch_rows}));
+    const int64_t R = std::max<int64_t>(1, std::min({kProbeRows, T, scratch_rows}));
     const int64_t step = R > 1 ? std::max<int64_t>(1, (T - 1) / (R - 1)) : 1;
     const int64_t t0 = (T - 1) - (R - 1) * step;
     Probe& P = probe_buf();
@@ -218,13 +178,12 @@ bool probe(const QsaState& st, int qsa_index, int64_t pos0, int64_t p0, int64_t 
         }
     }
     // heat: the earlier probes' share decayed, this probe's share of rows added
-    const float decay = (float) c.decay;
-    for (float& h : H.heat) h *= decay;
+    for (float& h : H.heat) h *= kDecay;
     if (probed > 0)
         for (int64_t b = 0; b < A; ++b)
             if (P.votes[(size_t) b] > 0) H.heat[(size_t) b] += (float) P.votes[(size_t) b] / (float) probed;
     const int64_t own = std::max<int64_t>(0, A - zone);
-    const int64_t keep = std::min<int64_t>(own, arch ? kv_archive::magnifier_blocks() : c.pages / s.idx_block);
+    const int64_t keep = std::min<int64_t>(own, kv_archive::magnifier_blocks());
     P.order.resize((size_t) own);
     std::iota(P.order.begin(), P.order.end(), (int32_t) zone);
     const auto hotter = [&](int32_t a, int32_t b) {
@@ -235,20 +194,9 @@ bool probe(const QsaState& st, int qsa_index, int64_t pos0, int64_t p0, int64_t 
     else std::sort(P.order.begin(), P.order.end(), hotter);
     int64_t kept_votes = 0;
     for (int64_t j = 0; j < keep; ++j) kept_votes += P.votes[(size_t) P.order[(size_t) j]];
-    if (arch) {
-        if (!kv_archive::magnify(st, P.order.data(), keep, err)) return false;
-    } else {
-        P.bias.assign((size_t) st.lupa_blocks, 0.0f);
-        std::fill(P.bias.begin(), P.bias.begin() + std::min(archive, st.lupa_blocks), kHidden);
-        for (int64_t j = 0; j < keep; ++j) P.bias[(size_t) P.order[(size_t) j]] = 0.0f;
-        if (cudaMemcpyAsync(st.lupa_bias, P.bias.data(), P.bias.size() * sizeof(float), cudaMemcpyHostToDevice, cs) !=
-                cudaSuccess ||
-            cudaStreamSynchronize(cs) != cudaSuccess) {
-            err = "magnifier: the bias could not be written";
-            return false;
-        }
-    }
-    basalt::log::info("basalt", "magnifier: layer %d chunk @%lld+%lld: archive %lld blocks, %lld probe rows wanted "
+    if (!kv_archive::magnify(st, P.order.data(), keep, err)) return false;
+    if (qsa_index == 0)   // one line per chunk: the first attention layer's numbers
+        basalt::log::info("basalt", "magnifier: layer %d chunk @%lld+%lld: archive %lld blocks, %lld probe rows wanted "
                       "%.1f%% of their picks from it, %lld blocks back hold %.1f%% of those",
                       qsa_index, (long long) p0, (long long) T, (long long) archive, (long long) probed,
                       picks > 0 ? 100.0 * (double) wanted / (double) picks : 0.0, (long long) keep,
@@ -256,4 +204,4 @@ bool probe(const QsaState& st, int qsa_index, int64_t pos0, int64_t p0, int64_t 
     return true;
 }
 
-}  // namespace basalt::core::lupa_sim
+}  // namespace basalt::core::magnifier

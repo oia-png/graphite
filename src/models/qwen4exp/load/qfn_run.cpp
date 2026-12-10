@@ -14,7 +14,7 @@
 #include "context.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "basalt/models/qwen4exp/decode/kv_archive.hpp"
-#include "basalt/models/qwen4exp/decode/lupa_sim.hpp"
+#include "basalt/models/qwen4exp/decode/magnifier.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "dense_i8.hpp"
 #include "../../../program/generate/run.hpp"
@@ -251,7 +251,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                                "and no --kv-resident");
             return 2;
         }
-        basalt::core::kv_archive::configure(o.kv_window, basalt::core::lupa_sim::config().pages,
+        basalt::core::kv_archive::configure(o.kv_window, o.kv_magnifier,
                                             basalt::kernels::qsa_real_shapes().page_size, o.kv_archive_dir,
                                             o.kv_archive_codec);
     }

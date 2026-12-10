@@ -1,10 +1,11 @@
 // src/models/qwen4exp/decode/kv_archive.cpp - see include/basalt/models/qwen4exp/decode/kv_archive.hpp.
 #include "basalt/models/qwen4exp/decode/kv_archive.hpp"
+#include "basalt/core/kv_archive/part_store.hpp"
 #include "basalt/models/qwen4exp/decode/kvtc_codec.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
-#include "basalt/models/qwen4exp/decode/lupa_sim.hpp"
+#include "basalt/models/qwen4exp/decode/magnifier.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
-#include "basalt/models/qwen4exp/kernels/lupa_mask.hpp"
+#include "basalt/models/qwen4exp/kernels/archive_mask.hpp"
 #include "basalt/models/qwen4exp/kernels/kvtc.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -63,14 +64,6 @@ struct Layer {
     std::vector<float> part_heat;      // per searched part block
 };
 
-// one conversation kept on disk: KVTC records of blocks [first, end) (by block index) and their indexer keys
-struct Part {
-    int64_t id = 0, first = 0, end = 0;
-    std::string rec_path, pool_path;
-    std::FILE* rf = nullptr;
-    uint64_t bytes = 0;
-};
-
 // The blocks [0, arch_hi) of every layer are on disk: one boundary for all layers, since the codec codes a block's
 // layers together.
 struct Archive {
@@ -98,10 +91,9 @@ struct Archive {
     bool parts_on = false;
     bool skip_part = false;                 // the conversation in the slot is the start's warm-up, not a part
     int64_t zone = 0;                       // the current conversation's zone, blocks
-    std::vector<Part> parts;                // oldest first
-    int64_t next_id = 1;                    // above every part-<id> file in the folder, readable or not
+    PartStore store;                        // the parts folder: earlier conversations
     std::vector<std::vector<uint16_t>> pool;   // searched blocks' pooled keys per layer [n][idx_dim] (RoPE removed)
-    std::vector<int32_t> src_part, src_block;  // each searched block's part (index into parts) and block
+    std::vector<int32_t> src_part, src_block;  // each searched block's part (index into store.parts()) and block
     uint16_t* d_half = nullptr;             // device scratch of the parts' scoring
     float* d_pooled = nullptr;
     float* d_scores = nullptr;
@@ -265,7 +257,7 @@ bool archive_to(int64_t b1, std::string& err) {
                                   a.recs.data(), a.stream, err))
                 return false;
             const size_t bytes = (size_t) (n * rec);
-            if (seek(a.cf, at * rec) != 0 || std::fwrite(a.recs.data(), 1, bytes, a.cf) != bytes) {
+            if (seek(a.cf, (at - a.zone) * rec) != 0 || std::fwrite(a.recs.data(), 1, bytes, a.cf) != bytes) {
                 err = "K/V archive: writing " + a.cpath + " failed";
                 return false;
             }
@@ -292,7 +284,8 @@ bool read_blocks(Layer& L, const std::vector<int32_t>& blocks, const std::vector
             size_t j = i + 1;
             while (j < n && blocks[at + j] == blocks[at + j - 1] + 1) ++j;
             const size_t bytes = (j - i) * (size_t) rec;
-            if (seek(f, (int64_t) blocks[at + i] * (int64_t) rec) != 0 || std::fread(buf + i * rec, 1, bytes, f) != bytes) {
+            const int64_t first = coded ? a.zone : 0;   // the live records sit from the conversation's first own block
+            if (seek(f, ((int64_t) blocks[at + i] - first) * (int64_t) rec) != 0 || std::fread(buf + i * rec, 1, bytes, f) != bytes) {
                 err = "K/V archive: reading block " + std::to_string(blocks[at + i]) + " failed";
                 return false;
             }
@@ -346,7 +339,7 @@ int64_t count_clean(const Layer& L) {
 }
 
 std::vector<int32_t> clean_candidates(const Layer& L, const std::vector<uint8_t>* keep, int64_t k) {
-    const std::vector<float>* heat = lupa_sim::heat(L.heat_key);
+    const std::vector<float>* heat = magnifier::heat(L.heat_key);
     std::vector<int32_t> cand;
     for (int64_t b = std::max<int64_t>(1, A().zone); b < A().arch_hi; ++b)
         if (L.phys_of[(size_t) b] >= 0 && !(keep && (*keep)[(size_t) b])) cand.push_back((int32_t) b);
@@ -391,7 +384,7 @@ std::vector<Layer*> layers_of(SessionState& s) {
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
         const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
         if (Layer* L = find(st)) {
-            if (L->bias == nullptr) L->bias = st.lupa_bias;
+            if (L->bias == nullptr) L->bias = st.archive_bias;
             out.push_back(L);
         }
     }
@@ -446,8 +439,6 @@ constexpr int64_t kScoreRows = 32768;          // part blocks a scoring pass tak
 constexpr int64_t kProbeRows = 64;
 constexpr int64_t kRowTop = 512;               // blocks a probe row picks among the parts (as its own selection does)
 
-std::string parts_dir() { return (std::filesystem::path(A().dir) / "parts").string(); }
-
 // an indexer key's RoPE at `pos` removed, in place (NEOX pairs over the first n_rot dimensions)
 void unrope_row(float* x, int64_t pos, int n_rot) {
     const int half = n_rot / 2;
@@ -461,43 +452,32 @@ void unrope_row(float* x, int64_t pos, int n_rot) {
     }
 }
 
-uint64_t file_size(const std::string& p) {
-    std::error_code ec;
-    const uintmax_t n = std::filesystem::file_size(p, ec);
-    return ec ? 0 : (uint64_t) n;
-}
-
-// the searched set: the newest parts whose blocks fit kPartsSearched (their indexer keys read into RAM)
+// the searched set: the newest parts whose blocks fit kPartsSearched (their indexer keys read into RAM); a part whose keys
+// cannot be read is left out
 bool search_parts(std::string& err) {
+    (void) err;
     Archive& a = A();
     const size_t nl = a.order.size();
+    const std::vector<PartInfo>& parts = a.store.parts();
     a.pool.assign(nl, {});
     a.src_part.clear();
     a.src_block.clear();
     int64_t total = 0;
-    size_t from = a.parts.size();
-    while (from > 0 && total + (a.parts[from - 1].end - a.parts[from - 1].first) <= kPartsSearched) {
+    size_t from = parts.size();
+    while (from > 0 && total + (parts[from - 1].end - parts[from - 1].first) <= kPartsSearched) {
         --from;
-        total += a.parts[from].end - a.parts[from].first;
+        total += parts[from].end - parts[from].first;
     }
-    for (size_t pi = from; pi < a.parts.size(); ++pi) {
-        const Part& p = a.parts[pi];
+    std::vector<uint16_t> keys;
+    for (size_t pi = from; pi < parts.size(); ++pi) {
+        const PartInfo& p = parts[pi];
         const int64_t n = p.end - p.first;
-        // a part that cannot be read (a power cut, a full disk) is left out of the search, not an error of the request
-        std::FILE* f = std::fopen(p.pool_path.c_str(), "rb");
-        std::vector<std::vector<uint16_t>> rows(nl);
-        bool ok = f != nullptr;
-        for (size_t l = 0; l < nl && ok; ++l) {
-            rows[l].resize((size_t) (n * a.idx_dim));
-            ok = std::fread(rows[l].data(), 2, rows[l].size(), f) == rows[l].size();
-        }
-        if (f) std::fclose(f);
-        if (!ok) {
-            basalt::log::warn("basalt", "K/V archive: %s cannot be read in full: part %lld left out", p.pool_path.c_str(),
-                              (long long) p.id);
+        if (!a.store.read_keys(p, keys)) {
+            basalt::log::warn("basalt", "K/V archive: the keys of part %lld cannot be read: left out", (long long) p.id);
             continue;
         }
-        for (size_t l = 0; l < nl; ++l) a.pool[l].insert(a.pool[l].end(), rows[l].begin(), rows[l].end());
+        const size_t per = (size_t) (n * a.idx_dim);
+        for (size_t l = 0; l < nl; ++l) a.pool[l].insert(a.pool[l].end(), keys.begin() + l * per, keys.begin() + (l + 1) * per);
         for (int64_t b = p.first; b < p.end; ++b) {
             a.src_part.push_back((int32_t) pi);
             a.src_block.push_back((int32_t) b);
@@ -507,95 +487,6 @@ bool search_parts(std::string& err) {
     return true;
 }
 
-// the parts on disk (part-<id>.meta: "first end rec_bytes layers idx_dim"); the oldest go past the disk budget
-bool scan_parts(std::string& err) {
-    Archive& a = A();
-    std::error_code ec;
-    std::filesystem::create_directories(parts_dir(), ec);
-    // the open record files first: Windows does not delete a file that is open
-    for (Part& p : a.parts)
-        if (p.rf) {
-            std::fclose(p.rf);
-            p.rf = nullptr;
-        }
-    // every part-<id>.* file counts against the disk budget, also those this run cannot read (another calibration,
-    // a .kvtc or .pool whose .meta is missing): those are kept out of the search and go first
-    struct Stem {
-        int64_t id = 0;
-        uint64_t bytes = 0;
-        bool has_meta = false;   // without one the files are leftovers of a write that did not finish: deleted
-        bool usable = false;     // this run's calibration and complete files: searched
-        Part part;
-    };
-    std::map<int64_t, Stem> stems;
-    for (const auto& e : std::filesystem::directory_iterator(parts_dir(), ec)) {
-        const std::string name = e.path().filename().string();
-        if (name.rfind("part-", 0) != 0) continue;
-        const int64_t id = std::atoll(name.c_str() + 5);
-        if (id <= 0) continue;
-        Stem& s = stems[id];
-        s.id = id;
-        s.bytes += file_size(e.path().string());
-    }
-    for (auto& [id, s] : stems) {
-        a.next_id = std::max(a.next_id, id + 1);
-        const std::filesystem::path stem = std::filesystem::path(parts_dir()) / ("part-" + std::to_string(id));
-        long long first = 0, end = 0, rec = 0, layers = 0, dim = 0;
-        std::FILE* f = std::fopen((stem.string() + ".meta").c_str(), "r");
-        s.has_meta = f != nullptr;
-        const bool ok = f && std::fscanf(f, "%lld %lld %lld %lld %lld", &first, &end, &rec, &layers, &dim) == 5;
-        if (f) std::fclose(f);
-        if (!ok || rec != a.codec.record_bytes() || layers != (long long) a.order.size() || dim != a.idx_dim || end <= first)
-            continue;
-        Part& p = s.part;
-        p.id = id;
-        p.first = first;
-        p.end = end;
-        p.rec_path = stem.string() + ".kvtc";
-        p.pool_path = stem.string() + ".pool";
-        p.bytes = s.bytes;
-        // the records sit at their blocks' own offsets: a shorter file was cut by a power cut or a full disk
-        s.usable = file_size(p.rec_path) >= (uint64_t) end * (uint64_t) rec &&
-                   file_size(p.pool_path) >= (uint64_t) (end - first) * (uint64_t) dim * 2 * (uint64_t) layers;
-    }
-    uint64_t bytes = 0;
-    for (const auto& [id, s] : stems) bytes += s.bytes;
-    auto remove_stem = [&](const Stem& s) {
-        bool gone = true;
-        for (const char* ext : {".kvtc", ".pool", ".meta"}) {
-            const std::filesystem::path f = std::filesystem::path(parts_dir()) / ("part-" + std::to_string(s.id) + ext);
-            if (std::filesystem::exists(f, ec) && !std::filesystem::remove(f, ec)) gone = false;
-        }
-        if (gone) bytes -= std::min(bytes, s.bytes);
-        else basalt::log::warn("basalt", "K/V archive: part %lld could not be deleted (%s)", (long long) s.id, ec.message().c_str());
-    };
-    // over the budget, in id order: first what this run cannot search (another calibration, cut files), then the oldest
-    std::vector<const Stem*> order;
-    for (const auto& [id, s] : stems)
-        if (!s.has_meta) remove_stem(s);
-        else if (!s.usable) order.push_back(&s);
-    for (const auto& [id, s] : stems)
-        if (s.usable) order.push_back(&s);
-    std::vector<Part> found;
-    for (const Stem* s : order) {
-        if (bytes > kPartsDiskBytes) {
-            remove_stem(*s);
-            continue;
-        }
-        if (s->usable) found.push_back(s->part);
-    }
-    a.parts.clear();
-    for (Part& p : found) {
-        p.rf = std::fopen(p.rec_path.c_str(), "rb");
-        if (p.rf == nullptr) {
-            basalt::log::warn("basalt", "K/V archive: %s cannot be opened: part %lld left out", p.rec_path.c_str(),
-                              (long long) p.id);
-            continue;
-        }
-        a.parts.push_back(p);
-    }
-    return search_parts(err);
-}
 
 }  // namespace
 
@@ -651,7 +542,7 @@ bool add_layer(const QsaState& st, const std::vector<std::pair<uint8_t*, uint64_
             err = "K/V archive: no room for the parts' scratch";
             return false;
         }
-        a.cpath = (std::filesystem::path(a.dir) / "kv-archive.kvtc").string();
+        a.cpath = live_records_path(a.dir);
         a.cf = std::fopen(a.cpath.c_str(), "w+b");
         if (a.cf == nullptr) {
             err = "K/V archive: cannot create " + a.cpath;
@@ -676,8 +567,8 @@ bool add_layer(const QsaState& st, const std::vector<std::pair<uint8_t*, uint64_
     if (!staging(L.pages.rec, n_pages, err)) return false;
     L.n_pages = n_pages;
     L.table = st.page_table;
-    L.bias = st.lupa_bias;
-    L.heat_key = st.lupa_bias;
+    L.bias = st.archive_bias;
+    L.heat_key = st.archive_bias;
     L.cos_tab = st.cos_tab;
     L.sin_tab = st.sin_tab;
     L.pooled = st.idx_pooled;
@@ -788,7 +679,7 @@ int64_t archived(const QsaState& st) { return find(st) ? A().arch_hi : 0; }
 bool magnify(const QsaState& st, const int32_t* blocks, int64_t n, std::string& err) {
     Layer* L = find(st);
     if (L == nullptr || n <= 0) return true;
-    if (L->bias == nullptr) L->bias = st.lupa_bias;
+    if (L->bias == nullptr) L->bias = st.archive_bias;
     std::vector<uint8_t> want((size_t) L->n_pages, 0);
     std::vector<int32_t> miss;
     for (int64_t i = 0; i < n; ++i) {
@@ -825,73 +716,55 @@ void enable_parts() {
     Archive& a = A();
     if (!a.coded || a.parts_on) return;
     std::string err;
-    if (!scan_parts(err)) {
+    const PartLayout layout{(uint64_t) a.codec.record_bytes(), (int64_t) a.order.size(), (int64_t) a.idx_dim};
+    if (!a.store.open(a.dir, layout, kPartsDiskBytes, err) || !search_parts(err)) {
         basalt::log::warn("basalt", "%s: no parts", err.c_str());
-        a.parts.clear();
         return;
     }
     a.parts_on = true;
     a.skip_part = true;
     int64_t blocks = 0;
-    for (const Part& p : a.parts) blocks += p.end - p.first;
+    for (const PartInfo& p : a.store.parts()) blocks += p.end - p.first;
     basalt::log::info("basalt", "K/V archive: %zu parts of earlier conversations on disk (%lld positions), %zu blocks "
-                      "searched", a.parts.size(), (long long) (blocks * a.page), a.src_part.size());
+                      "searched", a.store.parts().size(), (long long) (blocks * a.page), a.src_part.size());
 }
 
-// The conversation that ends as part-<id>: its window coded to the records (renamed from the live archive file), its
-// indexer keys with RoPE removed beside it, then the meta that makes the part visible (written last). False with `why`
-// when any step fails; the live archive file is open again either way.
+// The conversation that ends as a part: its window coded to the live records (blocks from `first`), its indexer
+// keys with RoPE removed, both handed to the parts folder (meta last). False with `why` when any step fails; the live
+// records file is open again either way.
 static bool keep_part(int64_t first, int64_t end_b, int64_t& id, std::string& why) {
     Archive& a = A();
     if (!archive_to(end_b, why)) return false;
     const int64_t n = end_b - first;
-    id = a.next_id++;
-    const std::filesystem::path stem = std::filesystem::path(parts_dir()) / ("part-" + std::to_string(id));
-    const std::string rec_path = stem.string() + ".kvtc", pool_path = stem.string() + ".pool";
-    std::FILE* pf = std::fopen(pool_path.c_str(), "wb");
-    if (pf == nullptr) {
-        why = "cannot create " + pool_path;
-        return false;
-    }
+    std::vector<uint16_t> keys((size_t) (n * a.idx_dim) * a.order.size());   // layer-major, as the parts folder keeps them
     std::vector<float> rows((size_t) (n * a.idx_dim));
-    std::vector<uint16_t> half(rows.size());
     bool ok = true;
-    for (Layer* L : a.order) {
+    for (size_t l = 0; l < a.order.size() && ok; ++l) {
+        Layer* L = a.order[l];
         ok = cudaMemcpyAsync(rows.data(), L->pooled + first * a.idx_dim, rows.size() * 4, cudaMemcpyDeviceToHost,
                              a.stream) == cudaSuccess &&
              cudaStreamSynchronize(a.stream) == cudaSuccess;
-        if (!ok) break;
-        for (int64_t i = 0; i < n; ++i) {
+        for (int64_t i = 0; i < n && ok; ++i) {
             float* r = rows.data() + i * a.idx_dim;
             unrope_row(r, (first + i) * a.page, a.n_rot);
-            for (int d = 0; d < a.idx_dim; ++d) half[(size_t) (i * a.idx_dim + d)] = basalt::kernels::f16_from_f32(r[d]);
+            for (int d = 0; d < a.idx_dim; ++d)
+                keys[l * rows.size() + (size_t) (i * a.idx_dim + d)] = basalt::kernels::f16_from_f32(r[d]);
         }
-        ok = std::fwrite(half.data(), 2, half.size(), pf) == half.size();
-        if (!ok) break;
     }
-    ok = (std::fclose(pf) == 0) && ok;
     if (!ok) {
-        why = "writing " + pool_path + " failed";
+        why = "reading the indexer keys from the card failed";
         return false;
     }
     std::fclose(a.cf);
     a.cf = nullptr;
-    std::error_code ec;
-    std::filesystem::rename(a.cpath, rec_path, ec);
-    a.cf = std::fopen(a.cpath.c_str(), "w+b");   // a fresh live file in both cases: the records were moved or kept
-    if (ec || a.cf == nullptr) {
-        why = "keeping the conversation as " + rec_path + " failed" + (ec ? " (" + ec.message() + ")" : "");
+    ok = a.store.keep(first, end_b, keys, id, why);
+    a.cf = std::fopen(a.cpath.c_str(), "w+b");   // a fresh live file in both cases: the records were moved or dropped
+    if (a.cf == nullptr) {
+        why = "cannot create " + a.cpath;
         return false;
     }
-    std::FILE* mf = std::fopen((stem.string() + ".meta").c_str(), "w");
-    ok = mf != nullptr && std::fprintf(mf, "%lld %lld %lld %zu %d\n", (long long) first, (long long) end_b,
-                                       (long long) a.codec.record_bytes(), a.order.size(), a.idx_dim) > 0;
-    ok = (mf == nullptr || std::fclose(mf) == 0) && ok;
-    if (!ok) {
-        why = "writing the meta of part " + std::to_string(id) + " failed";
-        return false;
-    }
-    return scan_parts(why);
+    if (ok) ok = search_parts(why);
+    return ok;
 }
 
 int64_t begin_conversation(SessionState& s, int64_t cells, const Drain& drain, std::string& err) {
@@ -915,7 +788,7 @@ int64_t begin_conversation(SessionState& s, int64_t cells, const Drain& drain, s
             basalt::log::info("basalt", "K/V archive: the conversation of %lld positions became part %lld (%.0f ms); "
                               "%zu parts, %zu blocks searched", (long long) ((end_b - first) * a.page), (long long) id,
                               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
-                              a.parts.size(), a.src_part.size());
+                              a.store.parts().size(), a.src_part.size());
         } else {
             basalt::log::warn("basalt", "K/V archive: the conversation was not kept as a part: %s", why.c_str());
         }
@@ -1010,14 +883,23 @@ bool zone_probe(const QsaState& st, const float* q, int64_t R, const basalt::ker
     for (size_t at = 0; at < incoming.size(); at += (size_t) kvtc::Codec::kBatch) {
         const size_t m = std::min<size_t>((size_t) kvtc::Codec::kBatch, incoming.size() - at);
         std::vector<int32_t> slots(m), phys(m);
-        for (size_t i = 0; i < m; ++i) {
-            const int32_t g = incoming[at + i];
-            const Part& p = a.parts[(size_t) a.src_part[(size_t) g]];
-            if (p.rf == nullptr || seek(p.rf, (int64_t) a.src_block[(size_t) g] * rec) != 0 ||
-                std::fread(a.zrecs.data() + i * rec, 1, (size_t) rec, p.rf) != (size_t) rec) {
-                err = "K/V archive: reading " + p.rec_path + " failed";
+        // the batch's records, one read pass per part
+        std::map<int32_t, std::vector<size_t>> by_part;
+        for (size_t i = 0; i < m; ++i) by_part[a.src_part[(size_t) incoming[at + i]]].push_back(i);
+        for (const auto& [pi, idx] : by_part) {
+            const PartInfo& p = a.store.parts()[(size_t) pi];
+            std::vector<int64_t> blocks(idx.size());
+            std::vector<uint8_t> got(idx.size() * (size_t) rec);
+            for (size_t k = 0; k < idx.size(); ++k) blocks[k] = a.src_block[(size_t) incoming[at + idx[k]]];
+            if (!a.store.read_records(p, blocks.data(), (int64_t) blocks.size(), got.data())) {
+                err = "K/V archive: reading the records of part " + std::to_string(p.id) + " failed";
                 return false;
             }
+            for (size_t k = 0; k < idx.size(); ++k)
+                std::copy(got.begin() + k * rec, got.begin() + (k + 1) * rec, a.zrecs.begin() + idx[k] * rec);
+        }
+        for (size_t i = 0; i < m; ++i) {
+            const int32_t g = incoming[at + i];
             slots[i] = free_slots[at + i];
             phys[i] = L->phys_of[(size_t) slots[i]];
             L->zone_src[(size_t) slots[i]] = g;

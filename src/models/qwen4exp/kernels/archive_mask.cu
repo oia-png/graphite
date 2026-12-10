@@ -1,5 +1,5 @@
-// src/models/qwen4exp/kernels/lupa_mask.cu - see include/basalt/models/qwen4exp/kernels/lupa_mask.hpp.
-#include "basalt/models/qwen4exp/kernels/lupa_mask.hpp"
+// src/models/qwen4exp/kernels/archive_mask.cu - see include/basalt/models/qwen4exp/kernels/archive_mask.hpp.
+#include "basalt/models/qwen4exp/kernels/archive_mask.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 
 #include <cuda_runtime.h>
@@ -7,7 +7,7 @@
 namespace basalt::kernels {
 namespace {
 
-__global__ void lupa_mask_kernel(float* __restrict__ scores, const int32_t* __restrict__ steps, int64_t stride,
+__global__ void archive_mask_kernel(float* __restrict__ scores, const int32_t* __restrict__ steps, int64_t stride,
                                  const float* __restrict__ bias, int64_t n_cap) {
     const int64_t q = blockIdx.y;
     int64_t n = steps[q * kStepCount + kStepNBid];
@@ -37,12 +37,12 @@ __global__ void kv_pages_kernel(KvPages a, const int32_t* __restrict__ phys, uin
 
 }  // namespace
 
-void lupa_mask_scores(float* scores, const int32_t* steps, int64_t nq, int64_t stride, const float* bias,
+void archive_mask_scores(float* scores, const int32_t* steps, int64_t nq, int64_t stride, const float* bias,
                       int64_t n_cap, void* stream) {
     if (nq <= 0 || n_cap <= 0 || bias == nullptr) return;
     int64_t gx = (n_cap + 255) / 256;
     if (gx > 512) gx = 512;
-    lupa_mask_kernel<<<dim3((unsigned) gx, (unsigned) nq), 256, 0, (cudaStream_t) stream>>>(scores, steps, stride,
+    archive_mask_kernel<<<dim3((unsigned) gx, (unsigned) nq), 256, 0, (cudaStream_t) stream>>>(scores, steps, stride,
                                                                                          bias, n_cap);
 }
 

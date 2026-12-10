@@ -32,8 +32,8 @@
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gdn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
-#include "basalt/models/qwen4exp/kernels/lupa_mask.hpp"
-#include "basalt/models/qwen4exp/decode/lupa_sim.hpp"
+#include "basalt/models/qwen4exp/kernels/archive_mask.hpp"
+#include "basalt/models/qwen4exp/decode/magnifier.hpp"
 #include "basalt/models/qwen4exp/decode/kv_archive.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -823,9 +823,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     } else {
         basalt::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
-    // the magnifier experiment's per-block bias (a ring has no indexer)
-    if (p.mode != 2 && !lupa_sim::attach(st, max_cells / s.idx_block + 2)) {
-        basalt::log::error("basalt", "magnifier experiment: no room for a layer's block bias");
+    // the K/V archive's per-block bias (a ring has no indexer)
+    if (p.mode != 2 && !magnifier::attach(st, max_cells / s.idx_block + 2)) {
+        basalt::log::error("basalt", "K/V archive: no room for a layer's block bias");
         qsa_state_release(st);
         return 0;
     }
@@ -847,7 +847,7 @@ void qsa_set_kv_lazy(bool lazy) { g_kv_lazy = lazy; }
 void qsa_set_kv_group(QsaKvGroup* group) { g_kv_group = group; }
 
 void qsa_state_release(QsaState& st) {
-    lupa_sim::release(st);
+    magnifier::release(st);
     delete st.kv_arena;
     st.kv_arena = nullptr;
     if (st.host_step != nullptr) { cudaFreeHost(st.host_step); st.host_step = nullptr; }
@@ -1268,10 +1268,10 @@ if (!normalize_rotate(b.q_idx, w_iqn, (int) g.idx_q_heads, (int) g.idx_key_dim))
 int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     // block-level FP32 scores and a radix selection over blocks (qsa_select.hpp).
     qsa_block_scores(st.idx_pooled, st.idx_dead, b.q_idx, st.step, 1, max_blocks, s, b.cell_scores, stream);
-    // the magnifier experiment: archived blocks it did not bring back are hidden (lupa_sim.hpp)
-    if (st.lupa_bias != nullptr)
-        basalt::kernels::lupa_mask_scores(b.cell_scores, st.step, 1, max_blocks, st.lupa_bias,
-                                          std::min(max_blocks, st.lupa_blocks), stream);
+    // the K/V archive: archived blocks the magnifier did not bring back are hidden (magnifier.hpp)
+    if (st.archive_bias != nullptr)
+        basalt::kernels::archive_mask_scores(b.cell_scores, st.step, 1, max_blocks, st.archive_bias,
+                                          std::min(max_blocks, st.archive_bias_blocks), stream);
     qsa_block_topk(b.cell_scores, st.step, 1, max_blocks, cap, s, b.ids, stream);
     // KV streaming: every block the selection names is made resident before anything reads it
     qsa_kv_resolve(st, g, b.ids, st.step, 1, cap, stream);

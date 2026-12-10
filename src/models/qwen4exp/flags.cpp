@@ -34,6 +34,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(args.next("--ple-delay-us"));
     else if (a == "--kv") o.kv = args.next("--kv");
     else if (a == "--kv-resident") o.kv_resident = std::atoll(args.next("--kv-resident"));
+    else if (a == "--kv-magnifier-cells") o.kv_magnifier = std::max(0LL, std::atoll(args.next("--kv-magnifier-cells")));
     else if (a == "--kv-window") o.kv_window = std::max(0LL, std::atoll(args.next("--kv-window")));
     else if (a == "--kv-archive-dir") o.kv_archive_dir = args.next("--kv-archive-dir");
     else if (a == "--kv-archive-codec") o.kv_archive_codec = args.next("--kv-archive-codec");

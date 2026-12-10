@@ -1,5 +1,5 @@
-// include/basalt/models/qwen4exp/kernels/lupa_mask.hpp - the magnifier's kernels: a per-block bias added to the
-// indexer's block scores before the top-k (decode/lupa_sim.hpp; 0 keeps a block selectable, -1e30 hides it), and the
+// include/basalt/models/qwen4exp/kernels/archive_mask.hpp - the magnifier's kernels: a per-block bias added to the
+// indexer's block scores before the top-k (decode/magnifier.hpp; 0 keeps a block selectable, -1e30 hides it), and the
 // copies of whole K/V pages between a layer's pools and a contiguous staging buffer (decode/kv_archive.hpp).
 #pragma once
 
@@ -9,7 +9,7 @@ namespace basalt::kernels {
 
 /// scores [nq, stride] += bias[b] for each query's completed blocks b < min(n_bid, n_cap) (steps [nq, kStepCount]);
 /// the tail block n_bid is left alone. Capturable: the counts come from device memory.
-void lupa_mask_scores(float* scores, const int32_t* steps, int64_t nq, int64_t stride, const float* bias,
+void archive_mask_scores(float* scores, const int32_t* steps, int64_t nq, int64_t stride, const float* bias,
                       int64_t n_cap, void* stream);
 
 /// A layer's pool arrays: array a's physical page p starts at base[a] + p * mul * pb[a] (pb a multiple of 16 bytes).

@@ -26,6 +26,9 @@ struct PartLayout {
     int64_t key_dim = 0;         ///< a pooled key's width, fp16 values
 };
 
+/// The live records file of this process in the archive folder `dir` (the conversation in progress).
+std::string live_records_path(const std::string& dir);
+
 /// One searchable part: the conversation's blocks [first, end).
 struct PartInfo {
     int64_t id = 0;

@@ -4,7 +4,7 @@
 // they read and write are q4_0 (kv_q4.hpp: Hadamard-rotated, 144 B per head and cell, [page][head][cell][144]).
 #pragma once
 
-#include "basalt/models/qwen4exp/kernels/lupa_mask.hpp"
+#include "basalt/models/qwen4exp/kernels/archive_mask.hpp"
 
 #include <cstdint>
 

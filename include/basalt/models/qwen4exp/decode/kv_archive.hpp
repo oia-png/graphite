@@ -1,7 +1,7 @@
 // include/basalt/models/qwen4exp/decode/kv_archive.hpp - the K/V archive behind --kv-window: each QSA layer keeps a
 // ring of physical pages in VRAM (the newest `window` cells, the magnifier's blocks and a margin for the writes ahead);
 // the page table maps every logical block that is resident to its page. Blocks that leave the window are written to one
-// file per layer and give their page up when the ring needs it; the magnifier (lupa_sim.cpp) brings back the archived
+// file per layer and give their page up when the ring needs it; the magnifier (magnifier.cpp) brings back the archived
 // blocks a prompt chunk wants. A block that is not resident has the score bias -1e30, so no query selects it.
 //
 // Invariants per layer: blocks [0, archived) are on disk (resident or not: a resident one is a clean copy); blocks from
@@ -35,7 +35,7 @@ int64_t ring_pages();
 int64_t magnifier_blocks();
 
 /// qsa_state_init, for a layer whose pools live in the ring: the pool arrays (base, bytes per page), the page table's
-/// multiplier and length. The layer's score bias must be allocated (st.lupa_bias).
+/// multiplier and length. The layer's score bias must be allocated (st.archive_bias).
 bool add_layer(const QsaState& st, const std::vector<std::pair<uint8_t*, uint64_t>>& arrays, int64_t mul,
                int64_t n_pages, int idx_dim, int n_rot, std::string& err);
 

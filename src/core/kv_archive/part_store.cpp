@@ -53,6 +53,10 @@ bool write_all(const std::string& path, const void* data, uint64_t n) {
 
 }  // namespace
 
+std::string live_records_path(const std::string& dir) {
+    return dir + "/live-" + std::to_string(basalt::platform::process_id()) + ".kvtc";
+}
+
 std::string PartStore::path(int64_t id, const char* ext) const {
     return parts_dir_ + "/part-" + std::to_string(id) + ext;
 }
@@ -71,7 +75,7 @@ bool PartStore::open(const std::string& dir, const PartLayout& layout, uint64_t 
     }
     dir_ = dir;
     parts_dir_ = dir + "/parts";
-    live_ = dir + "/live-" + std::to_string(basalt::platform::process_id()) + ".kvtc";
+    live_ = live_records_path(dir);
     layout_ = layout;
     budget_ = budget_bytes;
     // live files of processes that ended (and the single live file of earlier builds) are scratch

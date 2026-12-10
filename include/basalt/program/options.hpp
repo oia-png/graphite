@@ -61,6 +61,7 @@ struct CommonOptions {
     /// --kv-window N: the newest N cells of each attention layer stay in VRAM and older ones go to an archive on disk, from
     /// which the magnifier brings back the blocks a prompt wants (0: off; qwen4exp, one slot)
     int64_t kv_window = 0;
+    int64_t kv_magnifier = 8192;   ///< --kv-magnifier-cells: cells per layer the magnifier brings back
     /// --kv-archive-dir PATH: where --kv-window keeps its archive (empty: the system's temporary folder)
     std::string kv_archive_dir;
     /// --kv-archive-codec FILE: the archive's pages coded with KVTC (a calibration file; empty: q4_0 pages as they are)
