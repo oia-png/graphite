@@ -3,8 +3,9 @@
 // The splitting rules are those of llama.cpp's unicode_regex_split_custom_qwen35 (src/unicode.cpp at commit f5027fb21,
 // MIT licence, written by Kabir Potdar for llama.cpp pull request 22110; see THIRD_PARTY_LICENSES). They implement
 //   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-// by hand, without backtracking. Here the code points are decoded once, with their flags, and the pieces come back as
-// byte offsets into the UTF-8 text.
+// by hand, without backtracking. Without the \p{M} classes the same rules are the qwen2 regex (Qwen2, Qwen2.5, Qwen3:
+// llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN2), pretok_qwen2 below. Here the code points are decoded once, with their flags,
+// and the pieces come back as byte offsets into the UTF-8 text.
 #include "basalt/program/qwen_forms.hpp"
 #include "unicode_flags.hpp"
 
@@ -53,14 +54,19 @@ inline uint32_t ascii_lower(uint32_t c) { return (c >= 'A' && c <= 'Z') ? c + 32
 
 }  // namespace
 
-void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends) {
+namespace {
+
+// kMarks: a mark (\p{M}) counts as a letter, in the letter runs and against the punctuation runs (qwen35); without it a
+// mark is punctuation, as in the qwen2 regex
+template <bool kMarks>
+void split_qwen(const char* text, size_t size, std::vector<size_t>& ends) {
     ends.clear();
     if (size == 0) return;
     if (ends.capacity() < size / 4 + 16) ends.reserve(size / 4 + 16);
     const uint8_t* s = (const uint8_t*) text;
     const uint16_t* table = cpt_flag_table();
-    constexpr uint16_t kLetterOrMark = kLetter | kMark;
-    constexpr uint16_t kNotPunct = kWhitespace | kLetter | kMark | kNumber;
+    constexpr uint16_t kLetterOrMark = kMarks ? (uint16_t) (kLetter | kMark) : (uint16_t) kLetter;
+    constexpr uint16_t kNotPunct = (uint16_t) (kWhitespace | kLetter | kNumber | (kMarks ? kMark : 0));
 
     size_t prev_end = 0;
     auto add = [&](size_t end) {
@@ -185,5 +191,10 @@ void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends) {
         add(pos);
     }
 }
+
+}  // namespace
+
+void pretok_qwen35(const char* text, size_t size, std::vector<size_t>& ends) { split_qwen<true>(text, size, ends); }
+void pretok_qwen2(const char* text, size_t size, std::vector<size_t>& ends) { split_qwen<false>(text, size, ends); }
 
 }  // namespace basalt::program::tokenizer

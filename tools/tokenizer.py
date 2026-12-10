@@ -75,12 +75,25 @@ GLM4_PATTERNS = [
     r"|\s+(?!\S)"
     r"|\s+",
 ]
+# `qwen2` (Qwen2, Qwen2.5, Qwen3): the qwen35 regex without its `\p{M}` classes (llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN2).
+QWEN2_PATTERNS = [
+    "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])"
+    r"|[^\r\n\p{L}\p{N}]?\p{L}+"
+    r"|\p{N}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+",
+]
+# `llama-bpe` (Llama 3.x): the same regex as glm4, digit runs of up to three (llama.cpp LLAMA_VOCAB_PRE_TYPE_LLAMA3, which
+# also gives it ignore_merges).
 PRE_PATTERNS = {"joyai-llm": JOYAI_PATTERNS, "hy_v4": JOYAI_PATTERNS, "inkling2": INKLING2_PATTERNS,
-                "glm4": GLM4_PATTERNS, "glm5": GLM4_PATTERNS}
-PRE_SOURCES = {"joyai-llm": "JOYAI_LLM", "hy_v4": "HY_V4", "inkling2": "GPT4O", "glm4": "CHATGLM4", "glm5": "CHATGLM4"}
+                "glm4": GLM4_PATTERNS, "glm5": GLM4_PATTERNS, "qwen2": QWEN2_PATTERNS, "llama-bpe": GLM4_PATTERNS}
+PRE_SOURCES = {"joyai-llm": "JOYAI_LLM", "hy_v4": "HY_V4", "inkling2": "GPT4O", "glm4": "CHATGLM4", "glm5": "CHATGLM4",
+               "qwen2": "QWEN2", "llama-bpe": "LLAMA3"}
 # pre-tokenizers whose checkpoint sets Hugging Face BPE's ignore_merges: a piece that is a vocabulary entry is that token
 # (llama.cpp sets ignore_merges for the same pre-types)
-IGNORE_MERGES = {"inkling2", "glm4", "glm5", "qwen4"}   # qwen4: the qwen35 split, tiktoken-encoded
+IGNORE_MERGES = {"inkling2", "glm4", "glm5", "qwen4", "llama-bpe"}   # qwen4: the qwen35 split, tiktoken-encoded
 # SentencePiece-style BPE (its normalizer turns a space into U+2581, with byte fallback), as the engine's tokenizer runs it
 # for these models: a span between special tokens is one piece; a piece starts from its characters, each a one-character
 # entry or else its bytes' fallback tokens (<0xNN>, GGUF type 6), U+2581 read as a space; then the merges by rank
