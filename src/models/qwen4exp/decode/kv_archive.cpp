@@ -69,6 +69,8 @@ struct Archive {
     int64_t window = 0, magnifier = 0, ring = 0, page = 4;
     std::string dir, codec_path;
     int64_t end = 0, arch_hi = 0, written = 0;
+    int64_t disk_hi = 0;   // the records on disk are valid below this block (>= arch_hi): a deep rewind brings blocks back
+                           // from them without making them stale, and they are not coded a second time
     std::unordered_map<const QsaState*, Layer> layers;
     std::vector<Layer*> order;   // by QSA ordinal
     kvtc::Codec codec;
@@ -217,11 +219,14 @@ bool write_raw(Layer& L, int64_t b0, int64_t b1, std::string& err) {
     return true;
 }
 
-// blocks [arch_hi, b1) of every layer to disk (they stay resident, now clean copies); arch_hi moves to b1
+// blocks [arch_hi, b1) of every layer to disk (they stay resident, now clean copies); arch_hi moves to b1. Blocks whose
+// records are valid already (below disk_hi, after a deep rewind) are not coded again: a lossy codec would code its own
+// output a second time.
 bool archive_to(int64_t b1, std::string& err) {
     Archive& a = A();
     const int64_t b0 = a.arch_hi;
     if (b1 <= b0) return true;
+    const int64_t c0 = std::max(b0, std::min(a.disk_hi, b1));   // [b0, c0) are on disk
     for (Layer* L : a.order)
         for (int64_t b = b0; b < b1; ++b)
             if (!L->ring.resident(b)) {
@@ -229,14 +234,16 @@ bool archive_to(int64_t b1, std::string& err) {
                       std::to_string(b) + ")";
                 return false;
             }
-    if (!a.coded) {
+    if (c0 >= b1) {
+        // all of them on disk already
+    } else if (!a.coded) {
         for (Layer* L : a.order)
-            if (!write_raw(*L, b0, b1, err)) return false;
+            if (!write_raw(*L, c0, b1, err)) return false;
     } else {
         const int64_t rec = a.codec.record_bytes(), nl = (int64_t) a.order.size();
         const basalt::kernels::KvtcPools kp = pools_of(0), vp = pools_of(1);
         std::vector<int32_t> blocks, phys;
-        for (int64_t at = b0; at < b1; at += kvtc::Codec::kBatch) {
+        for (int64_t at = c0; at < b1; at += kvtc::Codec::kBatch) {
             const int64_t n = std::min(kvtc::Codec::kBatch, b1 - at);
             blocks.resize((size_t) n);
             phys.resize((size_t) (n * nl));
@@ -255,7 +262,8 @@ bool archive_to(int64_t b1, std::string& err) {
         }
         std::fflush(a.cf);
     }
-    a.written += b1 - b0;
+    a.written += b1 - c0;
+    a.disk_hi = std::max(a.disk_hi, b1);
     a.arch_hi = b1;
     return true;
 }
@@ -559,6 +567,7 @@ bool prepare(SessionState& s, int64_t lo, int64_t hi, const Drain& drain, std::s
         for (Layer* L : Ls) L->ring.reset();
         a.zone = 0;
         a.arch_hi = 0;
+        a.disk_hi = 0;
     } else if (lo < a.end && b_lo < a.arch_hi) {
         // the sequence goes on from lo, inside the archive: what is on disk from lo's block on is stale, and the window
         // below lo comes back from disk (lo's own block keeps its first cells)
@@ -588,6 +597,9 @@ bool prepare(SessionState& s, int64_t lo, int64_t hi, const Drain& drain, std::s
         }
         a.arch_hi = new_arch;
     }
+    // a sequence that goes on from lo (a rewind): the records from lo's block on are stale (that block's first cells
+    // came back above, its later ones change)
+    if (lo != 0 && lo < a.end) a.disk_hi = std::max(a.arch_hi, std::min(a.disk_hi, b_lo));
     if (!place(Ls, lo, b_lo, b_hi, drain, synced, err)) return false;
     for (Layer* L : Ls)
         if (!upload(*L, err)) return false;
@@ -741,6 +753,7 @@ int64_t begin_conversation(SessionState& s, int64_t cells, const Drain& drain, s
     a.end = 0;
     a.zone = a.coded && a.parts_on ? std::min<int64_t>(kZoneCells / a.page, (int64_t) a.src_part.size()) : 0;
     a.arch_hi = a.zone;
+    a.disk_hi = a.zone;
     for (Layer* L : Ls) {
         L->ring.reset();
         L->zone_src.assign((size_t) a.zone, -1);

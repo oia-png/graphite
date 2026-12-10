@@ -77,8 +77,8 @@ per model instance (not a global), and a small interface each model family imple
 - RoPE: the stored keys are un-rotated with the rope table's own angles (the configured base, float64, the table's
   order) and the codec refuses RoPE scaling (done). Still open: the decode path computes angles with fast math, the
   prompt path exactly; one exact angle function for every path.
-- A deep rewind restores window blocks from the coded records; they must stay marked as archived so they are not coded
-  a second time.
+- A deep rewind restores window blocks from the coded records; they are not coded a second time: the archive keeps
+  the boundary of valid records (`disk_hi`) apart from the boundary of evictable blocks (`arch_hi`) (done).
 - `max_context` is lowered after loading for the memory zone, which moves the vision position table: the zone must be
   part of the context plan from the start.
 - KVTC is lossy: its precision page (`docs/precision/`) and a parity test of every kernel.
