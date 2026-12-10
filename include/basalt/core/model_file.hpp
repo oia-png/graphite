@@ -103,6 +103,13 @@ public:
 
     /// After load_meta: makes `GgufFile(path())` serve meta.gguf_kv and the tensors of the `gguf` section.
     bool register_gguf_view(std::string& err) const;
+    /// After load_meta: the GGUF whose weights a companion pack leaves in place (meta.gguf_source, tools/convert/convert.py
+    /// --companion), checked against the size it was made from; empty for an ordinary pack. False when the GGUF is
+    /// missing or changed.
+    bool gguf_source(std::string& path, std::string& err) const;
+    /// The GGUF the engine reads the model's tensors from: the companion's source, else this pack (its gguf section
+    /// registered as a GGUF view).
+    bool tensor_source(std::string& path, std::string& err) const;
 
 private:
     std::string path_;

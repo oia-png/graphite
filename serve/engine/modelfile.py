@@ -2,9 +2,11 @@
 its sections into memory, and the vision programs open the projector inside the file themselves."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import struct
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +27,48 @@ GGUF_SAMPLING = {"general.sampling.temp": "temperature", "general.sampling.top_p
 
 def cache_root() -> Path:
     return Path.home() / ".cache" / "basalt"
+
+
+def is_gguf(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"GGUF"
+    except OSError:
+        return False
+
+
+def companion_pack(gguf: str) -> str:
+    """A GGUF given as the model: its companion pack (tools/convert/convert.py --companion: the tokenizer, chat template
+    and metadata), made once in the cache and named by the GGUF's path, size and time; the engine reads the weights from
+    the GGUF itself."""
+    src = Path(gguf).resolve()
+    st = src.stat()
+    key = hashlib.sha256(f"{src}|{st.st_size}|{st.st_mtime_ns}".encode("utf-8")).hexdigest()[:12]
+    out = cache_root() / "gguf" / f"{src.stem}-{key}.basalt"
+    if not out.is_file():
+        out.parent.mkdir(parents=True, exist_ok=True)
+        run = subprocess.run([sys.executable, str(ROOT / "tools" / "convert" / "convert.py"), "--gguf", str(src), "--companion",
+                              "--out", str(out), "--force"], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if run.returncode != 0 or not out.is_file():
+            why = (run.stderr or run.stdout).strip().splitlines()
+            raise ValueError(f"{src.name}: no companion pack ({why[-1] if why else 'the converter failed'})")
+        print(f"[server] {src.name}: companion pack {out} (the weights stay in the GGUF)", flush=True)
+    return str(out)
+
+
+def packs_for_ggufs(words: list[str]) -> list[str]:
+    """The engine words with a GGUF given to --draft-model replaced by its companion pack."""
+    out = list(words)
+    for i, w in enumerate(out[:-1]):
+        if w == "--draft-model" and is_gguf(out[i + 1]):
+            out[i + 1] = companion_pack(out[i + 1])
+    return out
+
+
+def engine_paths(path: str, words: list[str]) -> tuple[str, list[str]]:
+    """The model path and engine words as the engine reads them: a GGUF (the model, or a --draft-model) stands for its
+    companion pack."""
+    return (companion_pack(path) if is_gguf(path) else path), packs_for_ggufs(list(words))
 
 
 def cache_dir(mf: ModelFile) -> Path:
@@ -97,11 +141,13 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     a later flag win), its `vision` adds the sidecar or, "dynamic", the in-engine encoder (ValueError if it cannot be
     set up)."""
     path, vision = spec.path, spec.vision
+    if is_gguf(path):   # a GGUF as it is: its companion pack carries what the server and the engine read besides weights
+        path = companion_pack(path)
     mf = ModelFile(path)
     meta = json.loads(mf.read("meta"))
     path = os.path.abspath(path)
     cdir = cache_dir(mf)
-    words = with_conversation_dir(list(spec.engine_words), cdir)
+    words = with_conversation_dir(packs_for_ggufs(list(spec.engine_words)), cdir)
     args = ["--model", path]   # settings come from the engine defaults and the server
     args += words
     cdir.mkdir(parents=True, exist_ok=True)

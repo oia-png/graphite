@@ -50,6 +50,8 @@ def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, s
     cards, main first, as "devices" (their CUDA_VISIBLE_DEVICES spelling) and "cards", the "mode" and the "shares", plus the
     lines to print once. The engine parses the flags by the model's own rules first and loads nothing. ValueError with the
     engine's reason."""
+    from serve.engine.modelfile import engine_paths
+    path, words = engine_paths(path, words)   # a GGUF stands for its companion pack
     text, mode_text, share_text = gpu_text(value), gpu_text(mode), gpu_text(share)
     cmd = [engine_bin, "--model", path, *words, "--gpu-plan"] + (["--gpu", text] if text else []) + \
         (["--gpu-mode", mode_text] if mode_text else []) + (["--gpu-share", share_text] if share_text else [])
@@ -71,6 +73,8 @@ def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, s
 
 def flag_refused(engine_bin: str, path: str, group: list[str]) -> bool:
     """Whether the model in the file `path` has no such flag; `group` is the flag and its values."""
+    from serve.engine.modelfile import engine_paths
+    path, group = engine_paths(path, group)
     try:
         run = subprocess.run([engine_bin, "--model", path, *group, "--gpu-plan"], capture_output=True, text=True,
                              encoding="utf-8", errors="replace", timeout=60)

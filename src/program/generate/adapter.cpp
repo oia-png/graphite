@@ -393,12 +393,13 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
 int run_session_model(basalt::program::CommonOptions& o, const basalt::model::ModelAdapter& model_adapter) {
     const basalt::model::ModelAdapter* adapter = &model_adapter;
     basalt::core::ModelFile model_file;
+    std::string tensors_from;   // the pack, or the GGUF a companion pack leaves the weights in
     {
         std::string merr;
-        if (!model_file.open(o.model, merr) || !model_file.load_meta(merr) || !model_file.register_gguf_view(merr))
+        if (!model_file.open(o.model, merr) || !model_file.load_meta(merr) || !model_file.tensor_source(tensors_from, merr))
             return fatal_start_error("--model: " + merr);
     }
-    o.native_shards = {o.model};
+    o.native_shards = {tensors_from};
     g_diag_serial_prompt = o.diag_serial_prompt;
     struct DiagLogitsGuard {
         ~DiagLogitsGuard() {

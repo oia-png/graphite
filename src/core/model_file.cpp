@@ -396,6 +396,38 @@ MetaValue meta_value(const Json& j) {
 
 }  // namespace
 
+bool ModelFile::gguf_source(std::string& path, std::string& err) const {
+    path.clear();
+    const Json* src = meta_.get("gguf_source");
+    if (src == nullptr) return true;
+    const Json* p = src->get("path");
+    const Json* size = src->get("size");
+    if (p == nullptr || !p->is_string() || p->s.empty()) {
+        err = path_ + ": meta.gguf_source has no path";
+        return false;
+    }
+    uint64_t bytes = 0;
+    if (!platform::file_size(p->s, bytes)) {
+        err = path_ + ": its GGUF " + p->s + " is missing (the companion pack reads the weights from it)";
+        return false;
+    }
+    if (size != nullptr && size->is_number() && size->u64() != bytes) {
+        err = path_ + ": its GGUF " + p->s + " changed since the companion pack was made (" + std::to_string(bytes) + " bytes, " +
+              std::to_string(size->u64()) + " then); make it again";
+        return false;
+    }
+    path = p->s;
+    return true;
+}
+
+bool ModelFile::tensor_source(std::string& path, std::string& err) const {
+    if (!gguf_source(path, err)) return false;
+    if (!path.empty()) return true;   // the GGUF itself serves its metadata and tensors
+    if (!register_gguf_view(err)) return false;
+    path = path_;
+    return true;
+}
+
 bool ModelFile::register_gguf_view(std::string& err) const {
     const Json* kv = meta_.get("gguf_kv");
     const Json* tensors = meta_.get("tensors");

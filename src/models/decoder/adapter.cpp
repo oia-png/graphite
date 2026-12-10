@@ -180,15 +180,17 @@ public:
     }
 
 private:
-    // The draft model (--draft-model): its pack registered as a GGUF view, loaded by a Loaded of its own as one session's
-    // model without drafts and without a pool, its vocabulary checked against the target's.
+    // The draft model (--draft-model): its pack registered as a GGUF view (or the GGUF its companion pack names), loaded
+    // by a Loaded of its own as one session's model without drafts and without a pool, its vocabulary checked against the
+    // target's.
     bool plan_draft(const model::LoadRequest& req, core::LoadPlan& reads, std::string& err) {
-        const std::string& dpath = req.draft_model;
         core::ModelFile file;
-        if (!file.open(dpath, err) || !file.load_meta(err) || !file.register_gguf_view(err)) {
-            err = "decoder: --draft-model " + dpath + ": " + err;
+        std::string dsrc;   // the draft pack, or the GGUF its companion pack leaves the weights in
+        if (!file.open(req.draft_model, err) || !file.load_meta(err) || !file.tensor_source(dsrc, err)) {
+            err = "decoder: --draft-model " + req.draft_model + ": " + err;
             return false;
         }
+        const std::string& dpath = dsrc;
         const GgufFile dg(dpath), tg(req.paths.front());
         if (const std::string why = validate_meta(dg); !why.empty()) {
             err = "decoder: --draft-model " + dpath + ": " + why;
@@ -558,15 +560,18 @@ public:
     program::grammar::ToolForm tool_form() const override {
         program::grammar::ToolForm f;
         f.json_args = true;
-        if (llama()) {
-            f.fn_mid = "{\"name\": {name}, \"parameters\": ";
-            f.fn_close = "}";
+        if (llama()) {   // the reply is the object: { opens and } closes the call
+            f.call_open = "{";
+            f.call_close = "}";
+            f.fn_mid = "\"name\": {name}, \"parameters\": ";
+            f.name_in_args_only = true;
             f.trigger = "{\"name\"";
         } else {
             f.call_open = "<tool_call>\n";
             f.call_close = "\n</tool_call>";
             f.fn_mid = "{\"name\": {name}, \"arguments\": ";
             f.fn_close = "}";
+            f.name_in_args_only = true;
             f.trigger = "<tool_call>";
         }
         return f;

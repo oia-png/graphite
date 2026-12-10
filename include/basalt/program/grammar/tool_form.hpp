@@ -22,6 +22,9 @@ struct ToolForm {
     bool json_args = false;
     /// With json_args: the model writes the argument keys sorted, so they come in that order, the required ones in place.
     bool sorted_args = false;
+    /// With json_args: the name stands only where fn_mid's {name} puts it, not after fn_open (Hermes calls:
+    /// <tool_call>{"name": NAME, "arguments": {...}}</tool_call>).
+    bool name_in_args_only = false;
 };
 
 /// The running model's form; a tool grammar is refused until a model set it.

@@ -154,6 +154,22 @@ Every answer is the same as without drafts. Offline, the drafts kept per window 
 from 28k to 183k tokens; replacing a context token the table never saw by its nearest token by input embedding did not
 help (0.41).
 
+### A GGUF as the model, and tool calls (2026-12-10)
+
+- **No conversion.** A config's model (or `--draft-model`) may be the GGUF itself. The server makes its companion pack
+  once (`tools/convert/convert.py --companion`: the tokenizer files, the chat template and the metadata, about 18 MiB, in
+  ~/.cache/basalt/gguf, named by the GGUF's path, size and time) and gives the engine that; `ModelFile::tensor_source`
+  reads meta.gguf_source and the adapter reads the weights from the GGUF itself, so nothing is copied. A GGUF that
+  changed since its companion was made is refused. The decoder family only (its tensors are served as they are).
+- **Tool calls.** The server's decoder dialect parses Hermes blocks (Qwen2.5, Qwen3: `<tool_call>{"name", "arguments"}
+  </tool_call>`, several a reply) and Llama 3's reply-as-object (`{"name", "parameters"}`); the engine's grammar holds
+  a call to the tool's schema once it opens (`ToolForm::name_in_args_only`: the name only inside the object).
+
+Checked: Qwen2.5-1.5B and Llama-3.2-3B from their GGUF match the reference as their packs did; Qwen2.5-1.5B and
+Qwen3-8B call a weather tool and answer from its result; Llama-3.2-3B calls it but calls it again after the result (its
+template asks for a call whenever tools are given). Qwen3-8B from its GGUF with Qwen3-0.6B's GGUF drafting gives the
+same answers and speed as the packs (copy 349 tok/s, code 226, story 76).
+
 ## Order of work
 
 1. The converter's `Arch` entry for these architectures: tensors stored as they are, the tokenizer from the GGUF, the

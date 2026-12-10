@@ -713,6 +713,59 @@ def source_paths(given) -> list[Path]:
     return S.expand_shards(paths[0]) if len(paths) == 1 else paths
 
 
+def convert_companion(a) -> None:
+    """--companion: a pack of a GGUF's tokenizer, chat template and metadata alone; the engine reads the weights from the
+    GGUF itself (meta.gguf_source names it), so nothing is copied. For the architectures whose tensors are served as they
+    are (the decoder family)."""
+    from gguf_reader import GGUFFile
+    out = Path(a.out)
+    if out.exists() and not a.force:
+        die(f"{out} exists (use --force to overwrite)")
+    paths = [Path(x) for x in a.gguf]
+    if len(paths) != 1 or not paths[0].is_file():
+        die("--companion takes one single-file GGUF")
+    src = paths[0].resolve()
+    g = GGUFFile(src)
+    kv = {k: json_safe(v) for k, v in g.metadata.items()}
+    arch = A.for_architecture(kv.get("general.architecture"))
+    if arch.name != "decoder":
+        die(f"architecture {kv.get('general.architecture')!r}: --companion is for the decoder family (llama, qwen2, qwen3)")
+    try:
+        arch.check(kv, {})
+    except S.ConvertError as e:
+        die(str(e))
+    st = src.stat()
+    meta = {
+        "format": "basalt", "version": 2, "name": a.name or arch.default_name(src, kv),
+        "converter": {"tool": "tools/convert/convert.py", "mode": "companion"},
+        "sources": [{"path": src.name, "size": st.st_size}],
+        "gguf_source": {"path": str(src), "size": st.st_size, "mtime_ns": st.st_mtime_ns},
+        "gguf_kv": kv,
+        "tensors": {t.name: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
+                             "bytes": t.expected_bytes(), "offset": t.offset} for t in g.tensors},
+        "license": arch.license(kv),
+    }
+    partial, w = S.stage_pack(out)
+    job = Job(w)
+    ok = False
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            for p in export_tokenizer(src, Path(tmp)):
+                job.file(f"tokenizer/{p.name}", p)
+            job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        w.close()
+        ok = True
+    finally:
+        if not ok:
+            try:
+                w.f.close()
+            except OSError:
+                pass
+            partial.unlink(missing_ok=True)
+    S.publish_pack(partial, out, a.force)
+    print(f"companion of {src.name}: {out} ({out.stat().st_size / 1048576:.1f} MiB); the weights stay in the GGUF")
+
+
 def convert(a) -> None:
     out = Path(a.out)
     if out.exists() and not a.force:
@@ -1608,6 +1661,9 @@ def main():
                          "(default) or to NVFP4")
     ap.add_argument("--mlp-nvfp4", action="store_true",
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
+    ap.add_argument("--companion", action="store_true",
+                    help="with one --gguf (the decoder family): a small pack of its tokenizer and metadata alone; the "
+                         "engine reads the weights from the GGUF itself")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
@@ -1665,6 +1721,11 @@ def main():
         ap.error("--dfly takes --into and --undo-dir, or --nvfp4")
     if a.dense_q6k and not a.nvfp4:
         ap.error("--dense-q6k needs --nvfp4")
+    if a.companion:
+        if not a.gguf or not a.out:
+            ap.error("--companion needs --gguf and --out")
+        convert_companion(a)
+        return
     if a.verify:
         if not a.gguf or a.out or a.sections_from or a.checkpoint or a.dspark or a.dflash2:
             ap.error("--verify takes --gguf and nothing else")
