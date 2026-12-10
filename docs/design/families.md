@@ -1,0 +1,72 @@
+# Architecture families: design
+
+Status: plan. Today every supported model is one release with its own converter rules, adapter and fingerprint
+(`src/models/registry_table.cpp`). This page says how the engine runs the common open-weight decoders from their GGUF
+files instead, one family at a time.
+
+## What exists to build on
+
+- **The pack is a wrapped GGUF.** A `.basalt` file holds the GGUF's metadata (`meta.gguf_kv`), its tensor table and bytes
+  (the `gguf` section, exposed to adapters as a virtual GGUF by `ModelFile::register_gguf_view`) and the tokenizer files.
+  `tools/convert/convert.py --gguf` writes it; the per-architecture rules are `tools/convert/arch/*.py` (an `Arch` entry:
+  float forms, own sections, license, name). The tokenizer, the dense pool and the container are shared.
+- **The adapter is found by `general.architecture`** (`model::find_adapter`). An adapter validates the GGUF, describes the
+  model and loads it.
+- **The dense stack** (`src/dense`, `include/basalt/dense/model.hpp`) runs a decoder from a `Geometry` and `Weights`:
+  attention (GQA, head width 128 or 256, `attn_qk_prepare` with optional q/k norms and a `gated` flag) and gated
+  delta-net mixers, a SwiGLU FFN or routed experts with a shared expert, a head, the drafters, the prompt and layer splits,
+  the KV pool and K/V streaming. Its products take F8, NVFP4 planes and Q8 planes on the window GEMM and every other ggml
+  type through MMQ (llama.cpp's kernels, k-quants included). Today only the Qwen3.5 family uses it (`src/models/qwen35`):
+  gated attention, norms with the `1 + w` offset folded, mixed GDN and attention layers.
+- **Tokenizers**: byte-level BPE (GPT-2 style: Llama 3, Qwen, Mistral Nemo) and SentencePiece with byte fallback
+  (`src/program/tokenizer/bpe.cpp`).
+
+## Family A: the Llama-like dense decoder
+
+GGUF architectures `llama` (Llama 2/3, Mistral 7B, most fine-tunes), `qwen2` (Qwen2/2.5), `qwen3` (Qwen3 dense), later
+`mistral3`/`gemma` variants. One adapter, `decoder`, registered under each of these names.
+
+| Feature | Llama | Qwen2 | Qwen3 | How |
+| --- | --- | --- | --- | --- |
+| Attention | GQA, ungated | GQA, ungated | GQA, ungated | `gated = false` per model |
+| q/k RMS norm | no | no | yes | null `q_norm`/`k_norm` already allowed |
+| q/k/v bias | no | yes | no | a bias add after the q, k, v products (new) |
+| RoPE pairs | interleaved (GGUF `NORM`) | split halves (`NEOX`) | `NEOX` | Llama: the q and k rows permuted at load so that the NEOX kernels apply (a row permutation works for every quant type) |
+| Norm weight | `w` | `w` | `w` | stored as is (the Qwen3.5 packs fold `1 + w`; these have no offset) |
+| FFN | SwiGLU | SwiGLU | SwiGLU | the dense stack's |
+| Embedding | any type | any | any | dequantized to BF16 once at load (the stack reads BF16 rows) |
+| Head | own or tied | tied (small) | tied (small) | `output.weight`, else `token_embd.weight` in its own type |
+| Sliding window | Mistral 7B v0.1 only | no | no | refused at first |
+| Head width | 128 (64 below 3B) | 128 (64 at 0.5B) | 128 | 128 and 256 today; 64 refused until the kernels take it |
+
+What the adapter reads from `gguf_kv`: `block_count`, `embedding_length`, `feed_forward_length`, `attention.head_count`,
+`attention.head_count_kv`, `attention.key_length` (head width), `rope.freq_base`, `rope.dimension_count`,
+`attention.layer_norm_rms_epsilon`, `context_length`, and `rope.scaling.*` into the existing `RopeScaling`.
+
+## Family B: top-k MoE
+
+`qwen3moe`, `mixtral` (and `llama` with `expert_count`): routed experts without a shared one, softmax or sigmoid routing,
+top-k renormalised or not. The dense stack's MoE path takes a shared expert and NVFP4 expert blobs; this family needs the
+routed-only case and experts in the GGUF's own types (MMQ), the expert cache and RAM tier as Qwen4 has them later.
+
+## Family C: MLA (DeepSeek-V2/V3 style)
+
+The compressed latent K/V and its attention; after A and B.
+
+## Testing
+
+- Small models of each variant with the head width of the common 7-8B models (128; the attention kernels take 128 or
+  256, and the smallest Llama and Qwen2.5 have 64): Qwen3-0.6B Q8_0 (q/k norm, tied head), Qwen2.5-1.5B-Instruct Q8_0
+  (q/k/v bias), Llama-3.2-3B-Instruct Q4_K_M (interleaved RoPE pairs permuted at load, k-quants through MMQ).
+- A reference forward pass in numpy from the same GGUF (`tools/family_reference.py`): the logits of a fixed prompt, compared
+  with the engine's (top-1 equal on every position, small relative error); the reference itself is checked by greedy text.
+- Then speed and memory on a 7-8B model at Q4_K_M, the size people run on 8 GB cards.
+
+## Order of work
+
+1. The converter's `Arch` entry for these architectures: tensors stored as they are, the tokenizer from the GGUF, the
+   chat template kept.
+2. The `decoder` adapter on the dense stack: geometry and weights from the GGUF, ungated attention, no GDN layers.
+3. The dense stack: q/k/v bias; the Llama row permutation at load; BF16 embedding from any type.
+4. The numpy reference and the parity test on the three small models.
+5. Family B, then C.
