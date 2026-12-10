@@ -18,6 +18,8 @@ void rms_norm_rows(const float* x, const float* w, float* out, int64_t rows, int
                    int64_t ld_out = 0);
 /// x[i] += y[i] * scale  (n values).
 void add_scaled(float* x, const float* y, const float* scale, int64_t n, void* stream);
+/// x[r][c] += bias[c] over rows x cols (a projection's bias, as Qwen2's q, k and v have).
+void add_bias_rows(float* x, const float* bias, int64_t rows, int64_t cols, void* stream);
 /// The BF16 residual stream: x += y * (*scale) (scale null: 1) in fp32, rounded once; and conversions to and from FP32.
 void add_scaled(uint16_t* x, const float* y, const float* scale, int64_t n, void* stream);
 void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream);
@@ -62,12 +64,13 @@ struct RopeSpec {
     int8_t axis[128] = {};     // per rotated pair (up to rot = 256)
     RopeScaling scaling;       // its freq_base is theta's
     float inv_freq[128] = {};  // filled by attn_qk_prepare from theta, rot and scaling (the kernels read the table)
+    float freq_factors[128] = {};   // each pair's frequency divided by its factor (Llama 3's rope_freqs); 0: none
     float mscale = 1.0f;       // likewise: the magnitude correction
 };
 
 /// One window's or chunk's query and key heads: q_full [T][n_head][2 hd] (query | gate per head; `gated` false:
 /// [T][n_head][hd], queries only), k and v [T][n_kv][hd]. Each q and k head is RMS-normed (q_norm / k_norm, with any
-/// offset folded) and rotated at its row's position (pos [T][3]); q goes to q_out [T][n_head][hd], k and v to the fp16
+/// offset folded; null: that head is not normed) and rotated at its row's position (pos [T][3]); q goes to q_out [T][n_head][hd], k and v to the fp16
 /// cache at cells (cell0 + t) % cap (cap 0: cell0 + t; cache [cell][n_kv][hd]; cell0_dev: cell0 read from the device).
 /// hd 128 or 256. `q8`: K and V go to that int8 cache instead (gqa_attn.hpp); `far`: cells from far.at on go there.
 void attn_qk_prepare(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,

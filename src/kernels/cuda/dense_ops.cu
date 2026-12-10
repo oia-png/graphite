@@ -71,6 +71,13 @@ __global__ void add_scaled_kernel(float* x, const float* y, const float* __restr
     if (i < n) x[i] += scale ? y[i] * *scale : y[i];
 }
 
+__global__ void add_bias_rows_kernel(float* x, const float* __restrict__ bias, int64_t cols, int64_t n) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] += bias[i % cols];
+}
+
 __global__ void rms_norm_rows_bf16_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ w,
                                           float* __restrict__ out, int64_t cols, float eps) {
     __shared__ float red[32];
@@ -554,7 +561,8 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     const int head = is_q ? j : j - n_head;
     const float x = is_q ? ldf(q_full + (t * n_head + head) * q_stride + d) : ldf(k + (t * n_kv + head) * HDW + d);
     const float inv = rsqrtf(block_sum(x * x, red) / (float) HDW + eps);
-    float y = x * inv * (is_q ? q_norm[d] : k_norm[d]);
+    const float* nw = is_q ? q_norm : k_norm;   // null: the model norms no q or k head
+    float y = nw ? x * inv * nw[d] : x;
     const int half = rope.rot / 2;
     xs[d] = y;
     __syncthreads();
@@ -931,6 +939,13 @@ void add_scaled(float* x, const float* y, const float* scale, int64_t n, void* s
     check("add_scaled");
 }
 
+void add_bias_rows(float* x, const float* bias, int64_t rows, int64_t cols, void* stream) {
+    const int64_t n = rows * cols;
+    if (n <= 0 || bias == nullptr) return;
+    launch_pdl(add_bias_rows_kernel, blocks_for(n), dim3(256), 0, (cudaStream_t) stream, x, bias, cols, n);
+    check("add_bias_rows");
+}
+
 void rms_norm_rows(const uint16_t* x, const float* w, float* out, int64_t rows, int64_t cols, float eps, void* stream) {
     if (rows <= 0) return;
     rms_norm_rows_bf16_kernel<<<(unsigned) rows, 512, 0, (cudaStream_t) stream>>>(reinterpret_cast<const __nv_bfloat16*>(x), w, out,
@@ -1046,14 +1061,18 @@ RopeSpec rope_tables(const RopeSpec& rope) {
     RopeSpec r = rope;
     const RopeScaling& sc = rope.scaling;
     if (sc.type == RopeScalingType::None) {
-        for (int i = 0; i < rope.rot / 2; ++i) r.inv_freq[i] = (float) std::pow((double) rope.theta, -2.0 * (double) i / (double) rope.rot);
+        for (int i = 0; i < rope.rot / 2; ++i) {
+            const double f = std::pow((double) rope.theta, -2.0 * (double) i / (double) rope.rot);
+            r.inv_freq[i] = (float) (rope.freq_factors[i] > 0.0f ? f / (double) rope.freq_factors[i] : f);
+        }
         return r;
     }
     const double fs = sc.freq_scale();
     double cd[2];
     sc.corr_dims(rope.rot, cd);
     for (int i = 0; i < rope.rot / 2; ++i) {
-        const double extrap = std::pow((double) rope.theta, -2.0 * (double) i / (double) rope.rot);
+        double extrap = std::pow((double) rope.theta, -2.0 * (double) i / (double) rope.rot);
+        if (rope.freq_factors[i] > 0.0f) extrap /= (double) rope.freq_factors[i];
         const double mix = sc.ext_factor != 0 ? (double) rope_yarn_ramp((float) cd[0], (float) cd[1], i) * sc.ext_factor : 0.0;
         r.inv_freq[i] = (float) (fs * extrap * (1.0 - mix) + extrap * mix);
     }

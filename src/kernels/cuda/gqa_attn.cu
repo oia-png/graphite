@@ -722,21 +722,25 @@ __device__ __forceinline__ float quad_sum(float v) {
 // a K/V tile is read once for every head of the group.  Warp w owns rows 16 w .. 16 w + 15.  Cells stream in tiles of
 // 32.  QK^T on fp16 tensor cores with fp32 accumulation; P V on fp16 tensor cores accumulating each 32-cell tile in
 // fp16, added to the fp32 output.  Online softmax in fp32.
+// The head width W (128 or 256) is a template parameter; the scale is 1/sqrt(W).
 constexpr int PNW = 6, PROWS = 16 * PNW, PBN = 32;
-constexpr int LDH = HD + 8;    // padded fp16 row (halves)
 
+template <int W>
 struct PromptSmem16 {
+    static constexpr int LDH = W + 8;   // padded fp16 row (halves)
     __half q[PROWS][LDH];
     __half k[PBN][LDH];
     __half v[PBN][LDH];
 };
 
+template <int W>
 __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
                                                               const __half* __restrict__ vc, int n_head, int n_kv,
                                                               int64_t pos0, int64_t T, float* __restrict__ out, KvFar far_kv,
                                                               int64_t cs) {
+    constexpr float kScaleW = 1.4426950408889634f / (W == 256 ? 16.0f : 11.313708498984760f);   // log2(e) / sqrt(W)
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    PromptSmem16& sm = *reinterpret_cast<PromptSmem16*>(smem_raw);
+    PromptSmem16<W>& sm = *reinterpret_cast<PromptSmem16<W>*>(smem_raw);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int G = n_head / n_kv, PB = PROWS / G;   // query heads per KV head, positions per tile
     const int kvh = blockIdx.y;
@@ -748,32 +752,32 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
     const int64_t pos_a = q0 + ra / G, pos_b = q0 + rb / G;
     const int head_a = kvh * G + ra % G, head_b = kvh * G + rb % G;
 
-    for (int i = tid; i < PROWS * HD / 4; i += PNW * 32) {
-        const int r = i / (HD / 4), c = (i % (HD / 4)) * 4;
+    for (int i = tid; i < PROWS * W / 4; i += PNW * 32) {
+        const int r = i / (W / 4), c = (i % (W / 4)) * 4;
         const int64_t pos = q0 + r / G;
         const int head = kvh * G + r % G;
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (pos < T) v = *reinterpret_cast<const float4*>(q + (pos * n_head + head) * HD + c);
+        if (pos < T) v = *reinterpret_cast<const float4*>(q + (pos * n_head + head) * W + c);
         *reinterpret_cast<__half2*>(&sm.q[r][c]) = __floats2half2_rn(v.x, v.y);
         *reinterpret_cast<__half2*>(&sm.q[r][c + 2]) = __floats2half2_rn(v.z, v.w);
     }
 
-    float o[HD / 8][4];
+    float o[W / 8][4];
 #pragma unroll
-    for (int n = 0; n < HD / 8; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
+    for (int n = 0; n < W / 8; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
     float m_a = kNeg, m_b = kNeg, l_a = 0.0f, l_b = 0.0f;
     const int n_tiles = (int) ((cells + PBN - 1) / PBN);
 
     for (int ti = 0; ti < n_tiles; ++ti) {
         const int64_t c0 = (int64_t) ti * PBN;
         __syncthreads();   // the previous tile is consumed (and the query tile is written)
-        for (int i = tid; i < PBN * HD / 8; i += PNW * 32) {
-            const int r = i / (HD / 8), c = (i % (HD / 8)) * 8;
+        for (int i = tid; i < PBN * W / 8; i += PNW * 32) {
+            const int r = i / (W / 8), c = (i % (W / 8)) * 8;
             const bool ok = c0 + r < cells;
             int64_t cell = ok ? c0 + r : 0;
             const bool fa = kv_far(far_kv, cell);
-            cp16(&sm.k[r][c], kv_head(fa ? (const __half*) far_kv.k : kc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
-            cp16(&sm.v[r][c], kv_head(fa ? (const __half*) far_kv.v : vc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
+            cp16(&sm.k[r][c], kv_head(fa ? (const __half*) far_kv.k : kc, fa ? 0 : cs, cell, n_kv, kvh, W) + c, ok);
+            cp16(&sm.v[r][c], kv_head(fa ? (const __half*) far_kv.v : vc, fa ? 0 : cs, cell, n_kv, kvh, W) + c, ok);
         }
         asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
         __syncthreads();
@@ -783,7 +787,7 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
 #pragma unroll
         for (int n = 0; n < PBN / 8; ++n) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
 #pragma unroll
-        for (int k = 0; k < HD; k += 16) {
+        for (int k = 0; k < W; k += 16) {
             unsigned a0, a1, a2, a3;
             ldsm_x4(a0, a1, a2, a3, &sm.q[warp * 16 + (lane & 15)][k + (lane >> 4) * 8]);
 #pragma unroll
@@ -803,7 +807,7 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
                 const int64_t cell = c0 + n * 8 + tq * 2 + (i & 1);
                 const int64_t pos = i < 2 ? pos_a : pos_b;
                 const bool vis = cell <= pos0 + pos && cell < cells;
-                s[n][i] = vis ? s[n][i] * kScaleLog2 : kNeg;
+                s[n][i] = vis ? s[n][i] * kScaleW : kNeg;
                 if (i < 2) mx_a = fmaxf(mx_a, s[n][i]);
                 else mx_b = fmaxf(mx_b, s[n][i]);
             }
@@ -834,7 +838,7 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
             pa[j][3] = pack_h2(s[2 * j + 1][2], s[2 * j + 1][3]);
         }
 #pragma unroll
-        for (int n = 0; n < HD / 8; n += 2) {
+        for (int n = 0; n < W / 8; n += 2) {
             unsigned d0[2] = {0u, 0u}, d1[2] = {0u, 0u};
 #pragma unroll
             for (int j = 0; j < PBN / 16; ++j) {
@@ -858,10 +862,10 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
     l_b = quad_sum(l_b);
     const float ia = l_a > 0.0f ? 1.0f / l_a : 0.0f, ib = l_b > 0.0f ? 1.0f / l_b : 0.0f;
 #pragma unroll
-    for (int n = 0; n < HD / 8; ++n) {
+    for (int n = 0; n < W / 8; ++n) {
         const int col = n * 8 + tq * 2;
-        if (pos_a < T) *reinterpret_cast<float2*>(out + (pos_a * n_head + head_a) * HD + col) = make_float2(o[n][0] * ia, o[n][1] * ia);
-        if (pos_b < T) *reinterpret_cast<float2*>(out + (pos_b * n_head + head_b) * HD + col) = make_float2(o[n][2] * ib, o[n][3] * ib);
+        if (pos_a < T) *reinterpret_cast<float2*>(out + (pos_a * n_head + head_a) * W + col) = make_float2(o[n][0] * ia, o[n][1] * ia);
+        if (pos_b < T) *reinterpret_cast<float2*>(out + (pos_b * n_head + head_b) * W + col) = make_float2(o[n][2] * ib, o[n][3] * ib);
     }
 }
 
@@ -908,7 +912,7 @@ template <class IO>
 __global__ void __launch_bounds__(PNW * 32) prompt_k8v5_kernel(const IO* __restrict__ q, KvInt8 q8, int n_head, int n_kv,
                                                               int64_t pos0, int64_t T, IO* __restrict__ out) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    PromptSmem16& sm = *reinterpret_cast<PromptSmem16*>(smem_raw);
+    PromptSmem16<HD>& sm = *reinterpret_cast<PromptSmem16<HD>*>(smem_raw);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int G = n_head / n_kv, PB = PROWS / G;   // query heads per KV head, positions per tile
     const int kvh = blockIdx.y;
@@ -1421,7 +1425,7 @@ void launch_prompt_k8v5(const IO* q, KvInt8 q8, int n_head, int n_kv, int64_t po
     const int dev = opt_in_device();
     if (!raised[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(prompt_k8v5_kernel<IO>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 (int) sizeof(PromptSmem16)) != cudaSuccess) {
+                                 (int) sizeof(PromptSmem16<HD>)) != cudaSuccess) {
             basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
             std::exit(1);
         }
@@ -1429,7 +1433,7 @@ void launch_prompt_k8v5(const IO* q, KvInt8 q8, int n_head, int n_kv, int64_t po
     }
     const int pb = PROWS / (n_head / n_kv);
     const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
-    prompt_k8v5_kernel<IO><<<grid, PNW * 32, sizeof(PromptSmem16), st>>>(q, q8, n_head, n_kv, pos0, T, out);
+    prompt_k8v5_kernel<IO><<<grid, PNW * 32, sizeof(PromptSmem16<HD>), st>>>(q, q8, n_head, n_kv, pos0, T, out);
     check("gqa_prompt_attn");
 }
 
@@ -1568,8 +1572,9 @@ size_t gqa_decode_scratch_floats(int64_t max_cells, int T, int n_head, int head_
 void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int T, float* scratch, int64_t max_cells, float* out, void* stream,
                      const int32_t* pos_dev, KvInt8 q8, const float* gate_q, uint16_t* gated16, KvFar far_kv,
-                     const uint32_t* tree_mask) {
-    if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || pos0 + T > max_cells) {
+                     const uint32_t* tree_mask, int head_dim) {
+    if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || pos0 + T > max_cells ||
+        (head_dim != 256 && (head_dim != 128 || q8.k != nullptr))) {
         basalt::log::error("basalt", "gqa_decode_attn: invalid arguments");
         std::exit(1);
     }
@@ -1579,8 +1584,12 @@ void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     r.pos_dev = pos_dev;
     r.tree_mask = tree_mask;
     const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
-    launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q, gated16,
-                       far_kv);
+    if (head_dim == 128)
+        launch_window<128>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q,
+                           gated16, far_kv);
+    else
+        launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q,
+                           gated16, far_kv);
 }
 
 void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* segs, int n_seg, float* scratch,
@@ -1736,11 +1745,34 @@ void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0,
     check("gqa_prompt_attn_bf16");
 }
 
+namespace {
+// the fp16 cache's prompt kernel at head width W, its shared memory raised once per device
+template <int W>
+void launch_prompt_f16(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int64_t pos0,
+                       int64_t T, float* out, KvFar far_kv, int64_t cs, cudaStream_t st) {
+    static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
+    const int dev = opt_in_device();
+    if (!raised[dev].load(std::memory_order_acquire)) {
+        if (cudaFuncSetAttribute(prompt_f16_kernel<W>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int) sizeof(PromptSmem16<W>)) != cudaSuccess) {
+            basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
+            std::exit(1);
+        }
+        raised[dev].store(true, std::memory_order_release);
+    }
+    const int pb = PROWS / (n_head / n_kv);
+    const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
+    prompt_f16_kernel<W><<<grid, PNW * 32, sizeof(PromptSmem16<W>), st>>>(q, (const __half*) k_cache, (const __half*) v_cache,
+                                                                           n_head, n_kv, pos0, T, out, far_kv, cs);
+}
+}  // namespace
+
 void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int64_t T, float* out, void* stream, KvInt8 q8, float* split_scratch, size_t split_floats,
-                     KvFar far_kv) {
+                     KvFar far_kv, int head_dim) {
     if (T <= 0) return;
-    if (n_kv < 1 || n_head % n_kv || (!q8.k && PROWS % (n_head / n_kv)) || pos0 + T > INT32_MAX || q8.fp4) {
+    if (n_kv < 1 || n_head % n_kv || (!q8.k && PROWS % (n_head / n_kv)) || pos0 + T > INT32_MAX || q8.fp4 ||
+        (head_dim != 256 && (head_dim != 128 || q8.k != nullptr))) {
         basalt::log::error("basalt", "gqa_prompt_attn: unsupported head layout or cell count (an NVFP4 cache: kv4_to_int8 first)");
         std::exit(1);
     }
@@ -1752,21 +1784,10 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         if (p.warps == 4) launch_prompt_i8<4, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
         else if (p.splits == 1) launch_prompt_i8<8, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
         else launch_prompt_i8<8, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, p.splits, split_scratch, st, far_kv);
+    } else if (head_dim == 128) {
+        launch_prompt_f16<128>(q, k_cache, v_cache, n_head, n_kv, pos0, T, out, far_kv, q8.cs, st);
     } else {
-        static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
-        const int dev = opt_in_device();
-        if (!raised[dev].load(std::memory_order_acquire)) {
-            if (cudaFuncSetAttribute(prompt_f16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PromptSmem16)) !=
-                cudaSuccess) {
-                basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
-                std::exit(1);
-            }
-            raised[dev].store(true, std::memory_order_release);
-        }
-        const int pb = PROWS / (n_head / n_kv);
-        const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
-        prompt_f16_kernel<<<grid, PNW * 32, sizeof(PromptSmem16), st>>>(q, (const __half*) k_cache, (const __half*) v_cache,
-                                                                         n_head, n_kv, pos0, T, out, far_kv, q8.cs);
+        launch_prompt_f16<256>(q, k_cache, v_cache, n_head, n_kv, pos0, T, out, far_kv, q8.cs, st);
     }
     check("gqa_prompt_attn");
 }
