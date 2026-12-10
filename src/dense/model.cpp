@@ -778,7 +778,8 @@ uint64_t graph_spare(const Model& m) {
 uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
-    const uint64_t spare = reserve + graph_spare(m) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
+    // before the prompt chunk is placed, its smallest size: ensure_chunk shrinks it to leave the pool its room
+    const uint64_t spare = reserve + graph_spare(m) + (m.chunk_ready ? 0 : chunk_bytes(m.g, kMinChunk));
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace

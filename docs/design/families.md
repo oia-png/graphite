@@ -137,6 +137,19 @@ greedy, 300 tokens each:
 | prompt lookup | 170 tok/s | 473 of 1865 |
 | Markov table + prompt lookup | 202 tok/s | 1937 of 10334 |
 
+Qwen3-8B Q4_K_M, a table from 244k tokens of its own text (11.6 MiB), the same 40 held-out prompts, context 4096:
+
+| Drafts | Decode | Drafts kept |
+| --- | --- | --- |
+| none | 57.9 tok/s | - |
+| prompt lookup | 59.5 tok/s | 320 of 1616 |
+| Markov table + prompt lookup, windows of up to 8 rows | 72.3 tok/s | 2186 of 13164 |
+| the same, windows of 3 rows (2 drafts, `--spec 3`) | 72.7 tok/s | 2101 of 11264 |
+
+Two drafts a window are as fast as up to seven: the windows the policy picks are mostly short, and on this card a window
+of 3 rows costs about what one of 8 does. A chain whose step is a pair of tokens keeps about as many drafts offline as
+the walk (0.37 against 0.38 per window).
+
 Every answer is the same as without drafts. Offline, the drafts kept per window grew from 0.27 to 0.44 as the text grew
 from 28k to 183k tokens; replacing a context token the table never saw by its nearest token by input embedding did not
 help (0.41).
