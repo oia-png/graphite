@@ -127,6 +127,11 @@ struct Weights {
 enum class Drafter { None, Mtp, Block };
 
 class Model;
+}  // namespace basalt::dense
+namespace basalt::spec {
+class MarkovTable;
+}  // namespace basalt::spec
+namespace basalt::dense {
 
 struct Options {
     int64_t max_context = 0;            ///< cells each session holds
@@ -140,6 +145,8 @@ struct Options {
     /// A smaller model of the same vocabulary whose greedy picks are the drafts: each session holds a session of it, fed the
     /// tokens this one accepts before it drafts (its own cells, not the pool's).
     Model* draft_model = nullptr;
+    /// A Markov table of the model's own text (spec::MarkovTable) whose walks are the drafts when there is no draft model.
+    const spec::MarkovTable* markov = nullptr;
     uint64_t host_embedding_bytes = 0;  ///< the token embedding the adapter keeps in page-locked RAM (a row lookup per token)
     uint64_t gpu_weight_bytes = 0;      ///< the weights the adapter put on the main card (its "GiB on the GPU" load figure, no KV cache)
     bool vision = false;                ///< requests may carry images

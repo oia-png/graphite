@@ -453,7 +453,7 @@ if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_LLAMA OR BASALT
 # Llama-like decoders run on it
 add_library(dense STATIC src/dense/model.cpp src/dense/forward.cpp src/dense/session.cpp src/dense/stage.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
-target_link_libraries(dense PUBLIC model kernels window_gemm mmq prefill_fp4 prefill_fp8 core warnings ${_gpu_runtime_target})
+target_link_libraries(dense PUBLIC model kernels window_gemm mmq prefill_fp4 prefill_fp8 spec core warnings ${_gpu_runtime_target})
 endif()
 
 if(BASALT_MODEL_LLAMA OR BASALT_MODEL_QWEN2 OR BASALT_MODEL_QWEN3)
@@ -2273,7 +2273,7 @@ endif()
 #     worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU without the
 #     features, and the fallback exists for tests.
 # speculation components that need no GPU.
-add_library(spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp)
+add_library(spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp src/spec/markov_table.cpp)
 target_include_directories(spec PUBLIC include)
 if(BUILD_TESTING)
   add_executable(spec_tests

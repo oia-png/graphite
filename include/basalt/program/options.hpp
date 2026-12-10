@@ -127,6 +127,9 @@ struct CommonOptions {
     /// --draft-model PACK: a smaller model of the same vocabulary whose greedy picks are this model's drafts (the decoder
     /// family; empty: none).
     std::string draft_model;
+    /// --draft-table FILE: a Markov table of the model's own text whose walks are the drafts (the decoder family;
+    /// tools/markov_table.py; empty: none).
+    std::string draft_table;
     /// --reproducible: the decisions that otherwise follow measured times (the draft policy's window costs, the batch
     /// rounds' arms, the adaptive tier's steps, the prompt split's cut, the link speed the expert split plans with) use
     /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.

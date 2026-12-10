@@ -115,6 +115,32 @@ as without drafts, to the character:
 
 Llama-3.2-3B with prompt lookup: copy 717 tok/s, code 408, story 125 (107, 122, 124 without).
 
+### A Markov table of the model's own text (2026-12-10)
+
+A drafter that needs no training and no device memory, for a model without a drafter of its own
+(`spec::MarkovTable`, `--draft-table FILE`): the model writes text on many topics (task templates x topics, sampled),
+`tools/markov_table.py` counts it into a table of the most frequent next token after every context of 1..4 tokens, and a
+draft is a walk of the table from the conversation's last tokens (the longest context it holds decides each step; the
+walk ends after a step whose share is below 0.4, the share being the draft's chance for the draft policy). The server's
+prompt lookup still takes long matches.
+
+Reading the weights alone does not give such a chain: with every layer left out (the output head times the
+embedding) the next token is the token itself, or a spelling of it (Qwen2.5-1.5B ties the two matrices), right 0% of the
+time; the layers hold what follows what.
+
+Qwen2.5-1.5B, a table from 183k tokens of its own text (8.6 MiB), 40 held-out prompts on topics the table never saw,
+greedy, 300 tokens each:
+
+| Drafts | Decode | Drafts kept |
+| --- | --- | --- |
+| none | 146 tok/s | - |
+| prompt lookup | 170 tok/s | 473 of 1865 |
+| Markov table + prompt lookup | 202 tok/s | 1937 of 10334 |
+
+Every answer is the same as without drafts. Offline, the drafts kept per window grew from 0.27 to 0.44 as the text grew
+from 28k to 183k tokens; replacing a context token the table never saw by its nearest token by input embedding did not
+help (0.41).
+
 ## Order of work
 
 1. The converter's `Arch` entry for these architectures: tensors stored as they are, the tokenizer from the GGUF, the

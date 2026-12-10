@@ -5,6 +5,7 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/spec/markov_table.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -295,7 +296,7 @@ public:
     }
 
     int max_window() const override {
-        return block_ || drafter_ || dsess_ || m_.o.lookup ? std::clamp(m_.o.spec, 1, kWindow) : 1;
+        return block_ || drafter_ || dsess_ || m_.o.markov || m_.o.lookup ? std::clamp(m_.o.spec, 1, kWindow) : 1;
     }
 
     bool copy_drafts() const override { return max_window() > 1; }
@@ -317,6 +318,28 @@ public:
             Result r = draft_model_begin(anchor, pos, n);
             if (launch_hook_) (*launch_hook_)();   // the drafts are made: the window's tokens may go out
             return r;
+        }
+        if (markov_drafts()) {   // a walk of the Markov table, on the host
+            draft_ids_.clear();
+            draft_conf_.clear();
+            n = std::clamp(n, 1, max_window() - 1);
+            n = (int) std::min<int64_t>(n, m_.o.max_context - pos - 1);
+            if (n >= 1 && (int64_t) hist_.size() >= pos) {
+                hist_.resize((size_t) pos);
+                hist_.push_back(anchor);
+                const int K = m_.o.markov->max_order();
+                const int64_t from = std::max<int64_t>(0, pos + 1 - K);
+                if (std::find(hist_.begin() + from, hist_.end(), -1) == hist_.end()) {   // no image rows in the context
+                    draft_ids_.resize((size_t) n);
+                    draft_conf_.resize((size_t) n);
+                    const int got = m_.o.markov->propose(hist_.data() + from, (int) (pos + 1 - from), n, kDraftStop,
+                                                         draft_ids_.data(), draft_conf_.data());
+                    draft_ids_.resize((size_t) got);
+                    draft_conf_.resize((size_t) got);
+                }
+            }
+            n_draft_ = (int) draft_ids_.size();
+            return {};
         }
         // drafts need cells past the next window's: a pool too short for them leaves this window undrafted
         if (Result b = kv_back(std::min<int64_t>(pos + n + 1, m_.o.max_context)); !b.ok())
@@ -588,7 +611,7 @@ public:
     }
 
     Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
-        if (dsess_) {
+        if (dsess_ || markov_drafts()) {
             n = std::min(n_draft_, max_n);
             for (int i = 0; i < n; ++i) {
                 ids[i] = draft_ids_[(size_t) i];
@@ -1261,15 +1284,17 @@ public:
     // ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp): the caches' first `positions` cells backed from the model's pool
     // The tokens this session holds at their positions, for the draft model (Options::draft_model): a write at pos drops
     // what was held past it; null tokens are rows it cannot be fed (-1).
+    // a Markov table drafts when the model has no drafter of its own and no draft model
+    bool markov_drafts() const { return m_.o.markov != nullptr && !dsess_ && !drafter_ && !block_; }
     void note_tokens(const int32_t* t, int n, int64_t pos) {
-        if (!dsess_ || n <= 0 || pos < 0) return;
+        if ((!dsess_ && !markov_drafts()) || n <= 0 || pos < 0) return;
         hist_.resize((size_t) pos, -1);
         if (t) hist_.insert(hist_.end(), t, t + n);
         else hist_.insert(hist_.end(), (size_t) n, -1);
     }
     Result set_history(const int32_t* tokens, int64_t n) override {
-        if (dsess_) hist_.assign(tokens, tokens + n);   // a restored conversation: the draft model reads it again
-        if (dsess_) fed_.clear();
+        if (dsess_ || markov_drafts()) hist_.assign(tokens, tokens + n);   // a restored conversation
+        if (dsess_) fed_.clear();   // the draft model reads it again
         return {};
     }
 

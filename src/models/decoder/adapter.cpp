@@ -19,6 +19,7 @@
 #include "basalt/program/glm_forms.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/program/qwen_forms.hpp"
+#include "basalt/spec/markov_table.hpp"
 
 #include <cuda_runtime.h>
 
@@ -259,6 +260,20 @@ private:
         o.spec = req.spec;
         o.lookup = req.spec >= 2;
         o.draft_model = draft_ ? draft_->model_.get() : nullptr;
+        if (!req.draft_table.empty() && !draft_) {
+            if (!markov_.load(req.draft_table, err)) {
+                err = "decoder: --draft-table: " + err;
+                return false;
+            }
+            if (markov_.vocab() > g.n_vocab) {
+                err = "decoder: --draft-table " + req.draft_table + " is for a vocabulary of " + std::to_string(markov_.vocab()) +
+                      " rows, the model has " + std::to_string(g.n_vocab);
+                return false;
+            }
+            o.markov = &markov_;
+            basalt::log::info("basalt decoder", "Markov table %s: orders 1-%d, its walks are the drafts", req.draft_table.c_str(),
+                              markov_.max_order());
+        }
         if (draft_) o.sessions = 1;
         o.arch = arch_;
         o.kv_pool = req.kv_pool && !as_draft_;   // a draft model's sessions keep their own cells
@@ -503,6 +518,7 @@ private:
     std::string arch_;
     dense::ModelPtr model_;
     std::unique_ptr<Loaded> draft_;     // the draft model (--draft-model), or null
+    spec::MarkovTable markov_;          // the Markov table (--draft-table), empty without one
     bool as_draft_ = false;             // this is a draft model: its sessions keep their own cells
     std::map<std::string, TensorInfo> tensors_;
     core::LoadPlan reads_;
@@ -567,6 +583,7 @@ public:
         else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
         else if (a == "--draft-model") o.draft_model = args.next("--draft-model");
+        else if (a == "--draft-table") o.draft_table = args.next("--draft-table");
         else return false;
         return true;
     }
@@ -587,7 +604,7 @@ public:
     // (--suffix-draft, on by default)
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
-        return o.suffix_draft > 0 || !o.draft_model.empty() ? kLookupWindow : 0;
+        return o.suffix_draft > 0 || !o.draft_model.empty() || !o.draft_table.empty() ? kLookupWindow : 0;
     }
 
 private:
