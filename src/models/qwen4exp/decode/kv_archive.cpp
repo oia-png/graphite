@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/kernels/archive_mask.hpp"
 #include "basalt/models/qwen4exp/kernels/kvtc.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
 
@@ -385,9 +386,11 @@ constexpr int64_t kProbeRows = 64;
 constexpr int64_t kRowTop = 512;               // blocks a probe row picks among the parts (as its own selection does)
 
 // an indexer key's RoPE at `pos` removed, in place (NEOX pairs over the first n_rot dimensions)
+// The angles are the rope table's (build_rope_table, no scaling: add_layer refuses the codec with one), in float64 in the
+// same order, so a key un-rotated here and rotated again through the table comes back as it was stored.
 void unrope_row(float* x, int64_t pos, int n_rot) {
     const int half = n_rot / 2;
-    const double base = basalt::kernels::qsa_freq_base();
+    const double base = basalt::kernels::rope_scaling().freq_base;
     for (int i = 0; i < half; ++i) {
         const double ang = -(double) pos * std::pow(base, -2.0 * (double) i / (double) n_rot);
         const double c = std::cos(ang), sn = std::sin(ang);
@@ -472,6 +475,12 @@ bool add_layer(const QsaState& st, const std::vector<std::pair<uint8_t*, uint64_
         // the codec reads q4_0 pages (two arrays, K and V, of 2 heads x 4 cells x 144 bytes)
         if (arrays.size() != 2 || arrays[0].second != 1152 || arrays[1].second != 1152) {
             err = "K/V archive: --kv-archive-codec needs --kv q4_0";
+            return false;
+        }
+        // the codec takes the rotation off a stored key and puts it back through the rope table: right for a plain
+        // rotation, not for a scaled one (YaRN also scales the magnitude, which the reverse rotation does not undo)
+        if (basalt::kernels::rope_scaling().type != basalt::kernels::RopeScalingType::None) {
+            err = "K/V archive: --kv-archive-codec does not handle RoPE scaling yet (drop --rope-scaling, or the codec)";
             return false;
         }
         if (!a.codec.load(a.codec_path, 0, err)) return false;

@@ -74,9 +74,9 @@ per model instance (not a global), and a small interface each model family imple
   (done). Still open: a prompt chunk longer than the ring's margin (16384 cells) archives window blocks below the chunk
   and may give their pages up, so its first queries can see fewer cells than a selection; non-resident blocks should
   point at an empty page rather than at another block's page.
-- RoPE: the decode path computes angles with fast math, the prompt path exactly; stored keys are un-rotated
-  analytically and re-rotated through a table. One exact angle function for every path; the codec refuses RoPE scaling
-  until it is handled.
+- RoPE: the stored keys are un-rotated with the rope table's own angles (the configured base, float64, the table's
+  order) and the codec refuses RoPE scaling (done). Still open: the decode path computes angles with fast math, the
+  prompt path exactly; one exact angle function for every path.
 - A deep rewind restores window blocks from the coded records; they must stay marked as archived so they are not coded
   a second time.
 - `max_context` is lowered after loading for the memory zone, which moves the vision position table: the zone must be
