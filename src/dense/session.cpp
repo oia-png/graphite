@@ -753,7 +753,7 @@ public:
         return {};
     }
 
-    int batch_rows() const override { return kBatch; }
+    int batch_rows() const override { return g_.batch_windows() ? kBatch : 0; }
     // the dense stack's products are compute-bound past a few rows: from kOneRowSlots slots a round takes one row a slot
     // (no drafts, and a one-row window writes its state in place, so no state commit either)
     int round_rows(int slots) const override {

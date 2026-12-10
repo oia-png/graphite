@@ -63,7 +63,7 @@ std::string Geometry::check() const {
     if ((int) kinds.size() != n_layers || n_layers <= 0) return "the layer kinds do not cover the layers";
     if (n_embd % 256 || n_ff % 256) return "widths must be whole 256-value blocks";
     if (attn_layers() > 0) {
-        if (head_dim != 256) return "attention heads must be 256 wide";
+        if (head_dim != 256 && head_dim != 128) return "attention heads must be 128 or 256 wide";
         if (n_kv <= 0 || n_head % n_kv || n_head / n_kv > kernels::kGqaMaxGroup) return "attention head grouping not supported";
         if (rope.rot <= 0 || rope.rot > head_dim || rope.rot % 2 || rope.rot / 2 > 64) return "rotary width not supported";
     }
@@ -819,6 +819,10 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     }
     if (o.kv_k8v5 && (g.head_dim != 256 || o.kv_resident > 0)) {
         err = o.arch + ": --kv k8v5 needs 256-wide heads (the Hadamard transform) and every cell on the card (no --kv-resident)";
+        return nullptr;
+    }
+    if (o.kv_int8 && g.head_dim != 256) {   // the int8 prompt kernel and its scale groups are 256 wide
+        err = o.arch + ": --kv int8 needs 256-wide heads; these are " + std::to_string(g.head_dim) + " (use the fp16 cache)";
         return nullptr;
     }
     if (cudaEventCreateWithFlags(&m->ws_done, cudaEventDisableTiming) != cudaSuccess) {

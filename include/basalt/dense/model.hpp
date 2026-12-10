@@ -48,9 +48,10 @@ struct Layer {
     Linear qkv, z, out;
     const uint16_t* w_ab = nullptr;     ///< bf16 [2 v_heads][n_embd]: the alpha rows, then the beta rows
     const float *dt = nullptr, *ssm_a = nullptr, *conv = nullptr, *gamma = nullptr;
-    // attention: q gives [query | gate] per head
+    // attention: q gives [query | gate] per head (Geometry::attn_gated; the query alone without the gate)
     Linear q, k, v, o;
-    const float *q_norm = nullptr, *k_norm = nullptr;
+    const float *q_norm = nullptr, *k_norm = nullptr;   ///< null: the model norms no q / k head
+    const float *q_bias = nullptr, *k_bias = nullptr, *v_bias = nullptr;   ///< the products' biases (Qwen2), or null
     // FFN (for a routed-expert layer, Geometry::moe_experts > 0, the shared expert: n_ff wide)
     Linear gate, up, down;
     // routed experts: the router's rows then the shared expert's gate row (bf16 [moe_experts + 1][n_embd]), and the experts'
@@ -97,6 +98,11 @@ struct Geometry {
     kernels::RopeSpec rope;
     int gdn_state = 0, gdn_k_heads = 0, gdn_v_heads = 0, gdn_conv = 0;
     kernels::GdnGate gdn_gate = kernels::GdnGate::Silu;
+    /// The attention output is gated by the query's second half (Qwen3.5); false: plain attention (Llama, Qwen2, Qwen3),
+    /// whose q product gives the queries alone.
+    bool attn_gated = true;
+    /// Several sessions' windows as one batch (the batch kernels take gated 256-wide heads only).
+    bool batch_windows() const { return attn_gated && head_dim == 256; }
     float eps = 1e-6f;
     std::vector<Mixer> kinds;
     int64_t context_length = 0;          ///< the longest context the model supports

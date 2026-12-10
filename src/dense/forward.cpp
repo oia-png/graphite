@@ -235,13 +235,22 @@ void text_positions(std::vector<int32_t>& p3, int T, int64_t pos, int64_t delta)
 
 // ---- decode window layers: the residual rows are m.ws.x
 
+// the q, k and v products' biases (Qwen2's), added to their FP32 rows; nothing for a model without them
+void qkv_bias(const Layer& L, float* q, float* k, float* v, int T, cudaStream_t s) {
+    if (q && L.q_bias) kernels::add_bias_rows(q, L.q_bias, T, L.q.rows, s);
+    if (k && L.k_bias) kernels::add_bias_rows(k, L.k_bias, T, L.k.rows, s);
+    if (v && L.v_bias) kernels::add_bias_rows(v, L.v_bias, T, L.v.rows, s);
+}
+
 // the gated attention output's product: gate, ready and add into the residual rows (on the window gemm the attention
 // merge left the gated bf16 rows in m.ws.xq)
 void win_attn_out(Model& m, const Layer& L, int T, cudaStream_t s, bool k8v5 = false) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const void* yq;
-    if (on_wg(L.o.type) && !k8v5) {   // K8V5's merge cannot gate (the rows are rotated): the gate runs below
+    if (!g.attn_gated) {   // plain attention: the output rows as they are
+        yq = wact(m, b.ao, L.o.type, (int64_t) g.n_head * g.head_dim, T, s);
+    } else if (on_wg(L.o.type) && !k8v5) {   // K8V5's merge cannot gate (the rows are rotated): the gate runs below
         yq = b.xq;
     } else {
         kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
@@ -297,14 +306,15 @@ void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64
     const bool all_wg = on_wg(L.q.type) && L.k.type == L.q.type && L.v.type == L.q.type;
     const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, T, g.eps, s);
     prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, T, s);
+    qkv_bias(L, b.qfull, b.k, b.v, T, s);
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
-                             pos, s, 256, true, 0, b.pos0, q8, far_kv);
+                             pos, s, g.head_dim, g.attn_gated, 0, b.pos0, q8, far_kv);
     // K8V5 stores V rotated: the merge cannot gate, so the output is rotated back here and the gate runs in the epilogue.
     // The MTP drafter's own cache is fp16 and takes no part in this.
     const bool k5 = q8.k8v5;
-    const bool gated = on_wg(L.o.type) && !k5;
+    const bool gated = g.attn_gated && on_wg(L.o.type) && !k5;
     kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, m.o.max_context, gated ? nullptr : b.ao, s, b.pos0, q8,
-                             gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv, tree_mask);
+                             gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv, tree_mask, g.head_dim);
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
     win_attn_out(m, L, T, s, k5);
 }
@@ -529,7 +539,7 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
     ChunkScratch& b = m.cs;
     const int H = g.n_embd, AQ = g.n_head * g.head_dim;
     const bool f8 = all_f8({&L.q, &L.k, &L.v, &L.o}), nvfp4 = all_nvfp4({&L.q, &L.k, &L.v, &L.o});
-    if (f8 || nvfp4) {
+    if ((f8 || nvfp4) && g.attn_gated && !L.q_bias) {
         // the norm in the quantizer, the q, k and v products BF16 out (F8: one product), the gate's rows straight to E4M3 for
         // an F8 o, else to BF16 rows with each row's amax, read once by o's FP4 quantizer
         const auto product = [&](const Linear& l, float* dst) {
@@ -586,8 +596,9 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
         gemm(m, L.k, b.k, T, s);
         if (L.v.type != L.k.type) chunk_act(m, b.xn, L.v.type, H, T, s);
         gemm(m, L.v, b.v, T, s);
+        qkv_bias(L, nullptr, b.k, b.v, T, s);
         kernels::attn_qk_prepare(nullptr, b.k, b.v, nullptr, L.k_norm, g.eps, g.rope, b.pos, T, 0, g.n_kv, nullptr, kc, vc, pos, s,
-                                 256, true, 0, nullptr, q8, far_kv);
+                                 g.head_dim, g.attn_gated, 0, nullptr, q8, far_kv);
         return;
     }
     chunk_act(m, b.xn, L.q.type, H, T, s);
@@ -596,11 +607,17 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
     gemm(m, L.k, b.k, T, s);
     if (L.v.type != L.k.type) chunk_act(m, b.xn, L.v.type, H, T, s);
     gemm(m, L.v, b.v, T, s);
+    qkv_bias(L, b.qfull, b.k, b.v, T, s);
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
-                             pos, s, 256, true, 0, nullptr, q8, far_kv);
+                             pos, s, g.head_dim, g.attn_gated, 0, nullptr, q8, far_kv);
     kernels::gqa_prompt_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, prompt_cells(m, q8, pos + T, s), b.attn_split,
-                             kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits), stage_far(m, far_kv, pos, T, s));
+                             kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits), stage_far(m, far_kv, pos, T, s),
+                             g.head_dim);
     if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
+    if (!g.attn_gated) {   // plain attention: the output rows as they are
+        chunk_residual(m, L.o, b.ao, AQ, T, s);
+        return;
+    }
     kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
     chunk_residual(m, L.o, b.ag, AQ, T, s);
 }
