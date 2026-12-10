@@ -109,4 +109,7 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
         if protocol == QWEN4_PROTOCOL or (template is not None and is_qwen4_template(template)):
             return Qwen4()
         return Qwen()
+    if arch in ("llama", "qwen2", "qwen3"):
+        from serve.models.decoder import Decoder
+        return Decoder(arch)
     raise ValueError(f"no dialect for architecture {arch!r}")

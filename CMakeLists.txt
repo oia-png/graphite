@@ -448,12 +448,27 @@ target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/s
 target_link_libraries(model_deepseek41 PUBLIC model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq peer_share kernels core ${_gpu_runtime_target})
 endif()
 
-if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
-# The shared dense stack (hybrid GDN / gated attention layers, dense FFN) and the model built on it; qwen35 is its
-# only model, so the stack is built with it
+if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_LLAMA OR BASALT_MODEL_QWEN2 OR BASALT_MODEL_QWEN3)
+# The shared dense stack (gated or plain attention, GDN layers, dense FFN or routed experts): the Qwen3.5 family and the
+# Llama-like decoders run on it
 add_library(dense STATIC src/dense/model.cpp src/dense/forward.cpp src/dense/session.cpp src/dense/stage.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(dense PUBLIC model kernels window_gemm mmq prefill_fp4 prefill_fp8 core warnings ${_gpu_runtime_target})
+endif()
+
+if(BASALT_MODEL_LLAMA OR BASALT_MODEL_QWEN2 OR BASALT_MODEL_QWEN3)
+# The Llama-like dense decoders (docs/design/families.md): one adapter registered under the architecture ids llama, qwen2
+# and qwen3
+add_library(model_decoder STATIC src/models/decoder/adapter.cpp)
+target_include_directories(model_decoder PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
+target_link_libraries(model_decoder PUBLIC model tokenizer dense core ${_gpu_runtime_target})
+foreach(_m llama qwen2 qwen3)
+  add_library(model_${_m} INTERFACE)
+  target_link_libraries(model_${_m} INTERFACE model_decoder)
+endforeach()
+endif()
+
+if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
 add_library(model_qwen35 STATIC src/models/qwen35/adapter.cpp)
 target_include_directories(model_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_qwen35 PUBLIC model tokenizer dense core ${_gpu_runtime_target})
@@ -1390,6 +1405,11 @@ target_link_libraries(gqa_attn_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gqa_attn_parity COMMAND gqa_attn_parity)
 set_tests_properties(gqa_attn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # a cache split in two places (K/V streaming): every attention kernel and the cache writes bitwise their one-buffer launches
+add_executable(gqa_attn128_parity tests/kernels/gqa_attn128_parity.cpp)
+target_link_libraries(gqa_attn128_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME gqa_attn128_parity COMMAND gqa_attn128_parity)
+set_tests_properties(gqa_attn128_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
 add_executable(gqa_far_parity tests/kernels/gqa_far_parity.cpp)
 target_link_libraries(gqa_far_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gqa_far_parity COMMAND gqa_far_parity)

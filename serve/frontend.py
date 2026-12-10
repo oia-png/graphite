@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import datetime
 import functools
 import json
 import re
@@ -51,7 +52,8 @@ class ChatTemplate:
     def from_file(cls, path: str | Path) -> "ChatTemplate":
         return cls(Path(path).read_text(encoding="utf-8"))
 
-    def __init__(self, source: str):
+    def __init__(self, source: str, specials: dict | None = None):
+        """`specials`: the special-token texts the template may name (bos_token, eos_token), as transformers gives them."""
         def raise_exception(message):
             raise TemplateRequestError(message)
 
@@ -62,6 +64,9 @@ class ChatTemplate:
                                             extensions=["jinja2.ext.loopcontrols", _Generation])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
+        # transformers gives templates the date (Llama 3 writes it into its system turn)
+        env.globals["strftime_now"] = lambda fmt: datetime.datetime.now().strftime(fmt)
+        env.globals.update(specials or {})
         self.source = source
         self.template = env.from_string(self.source)
 

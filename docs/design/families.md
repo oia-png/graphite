@@ -29,15 +29,16 @@ GGUF architectures `llama` (Llama 2/3, Mistral 7B, most fine-tunes), `qwen2` (Qw
 | Feature | Llama | Qwen2 | Qwen3 | How |
 | --- | --- | --- | --- | --- |
 | Attention | GQA, ungated | GQA, ungated | GQA, ungated | `gated = false` per model |
-| q/k RMS norm | no | no | yes | null `q_norm`/`k_norm` already allowed |
+| q/k RMS norm | no | no | yes | a null `q_norm`/`k_norm` leaves the head unnormed (`attn_qk_prepare`) |
 | q/k/v bias | no | yes | no | a bias add after the q, k, v products (new) |
 | RoPE pairs | interleaved (GGUF `NORM`) | split halves (`NEOX`) | `NEOX` | Llama: the q and k rows permuted at load so that the NEOX kernels apply (a row permutation works for every quant type) |
 | Norm weight | `w` | `w` | `w` | stored as is (the Qwen3.5 packs fold `1 + w`; these have no offset) |
 | FFN | SwiGLU | SwiGLU | SwiGLU | the dense stack's |
 | Embedding | any type | any | any | dequantized to BF16 once at load (the stack reads BF16 rows) |
 | Head | own or tied | tied (small) | tied (small) | `output.weight`, else `token_embd.weight` in its own type |
+| RoPE frequencies | Llama 3: `rope_freqs` divide each pair | - | - | `RopeSpec::freq_factors` |
 | Sliding window | Mistral 7B v0.1 only | no | no | refused at first |
-| Head width | 128 (64 below 3B) | 128 (64 at 0.5B) | 128 | 128 and 256 today; 64 refused until the kernels take it |
+| Head width | 128 (64 below 3B) | 128 (64 at 0.5B) | 128 | 128 on the fp16 cache (the prompt kernel is a template of the width; decode was); int8 and K8V5 caches stay 256; 64 refused |
 
 What the adapter reads from `gguf_kv`: `block_count`, `embedding_length`, `feed_forward_length`, `attention.head_count`,
 `attention.head_count_kv`, `attention.key_length` (head width), `rope.freq_base`, `rope.dimension_count`,
@@ -61,6 +62,27 @@ The compressed latent K/V and its attention; after A and B.
 - A reference forward pass in numpy from the same GGUF (`tools/family_reference.py`): the logits of a fixed prompt, compared
   with the engine's (top-1 equal on every position, small relative error); the reference itself is checked by greedy text.
 - Then speed and memory on a 7-8B model at Q4_K_M, the size people run on 8 GB cards.
+
+## Status (2026-12-10)
+
+Family A runs: the converter rules (`tools/convert/arch/decoder.py`), the qwen2 pre-tokenizer (`pretok_qwen2`, the qwen35
+rules with a mark as punctuation; Llama 3 uses `pretok_glm4`, the same regex), the `decoder` adapter
+(`src/models/decoder/adapter.cpp`: one card, one slot, fp16 cache, no drafter), the dense stack's `attn_gated` flag,
+q/k/v biases, optional q/k norms, rope frequency factors and width-128 attention, and the server's `decoder` dialect
+(the model's template with its BOS text and the date, its end-of-turn stops; tool calls not parsed yet).
+
+Checked on an RTX 5070 Laptop (8 GB): `gqa_attn128_parity` (rope 5e-7, prompt attention 8e-4, decode 1e-4 against
+double); the engine's top-5 next-token log-probabilities against `tools/family_reference.py` on the same token ids
+(experiments: family_parity.mjs, family_follow.mjs), and speed with a 3,800-token prompt and a 400-token answer:
+
+| Model | Top-5 vs reference | Greedy answer followed | Prompt | Decode |
+| --- | --- | --- | --- | --- |
+| Qwen3-0.6B Q8_0 | same order, gap <= 0.10 | - | 24,400 tok/s | 295 tok/s |
+| Qwen2.5-1.5B-Instruct Q8_0 | same order, gap <= 0.36 (tail at -7) | 39 of 40 tokens | 13,400 tok/s | 161 tok/s |
+| Llama-3.2-3B-Instruct Q4_K_M | same order, gap <= 0.04 | - | 6,800 tok/s | 122 tok/s |
+
+The existing `gqa_attn_parity` fails its frozen decode hashes on this card before and after these changes alike (the
+same four hashes): the kernel splits its work by the card's SMs, so its bits are the card's.
 
 ## Order of work
 
