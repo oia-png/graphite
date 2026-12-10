@@ -1622,21 +1622,29 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
 
 void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, int total_tiles, const AttnBatchMeta* meta,
                               const AttnSegKv* kv, int kv_stride, bool i8, bool f4, float* scratch, int64_t max_cells,
-                              float* out, void* stream, const float* gate_q, uint16_t* gated16) {
+                              float* out, void* stream, const float* gate_q, uint16_t* gated16, int head_dim) {
     if (rows < 1 || rows > kGqaMaxWindow || total_tiles < 1 || !meta || !kv || kv_stride < 1 || n_kv < 1 ||
-        n_head % n_kv || n_head / n_kv > GMAX || max_cells < 1) {
+        n_head % n_kv || n_head / n_kv > GMAX || max_cells < 1 || (head_dim != 256 && (head_dim != 128 || i8))) {
         basalt::log::error("basalt", "gqa_decode_attn_segs_dev: invalid arguments");
         std::exit(1);
     }
     const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
     const int gx = decode_splits(n_chunks);
-    const float scale = 1.4426950408889634f / sqrtf(256.0f);
+    const float scale = 1.4426950408889634f / sqrtf((float) head_dim);
     const DevDecSegs segs{meta, kv, kv_stride, max_cells};
     const dim3 grid((unsigned) gx, (unsigned) n_kv, (unsigned) total_tiles);
     const cudaStream_t s = (cudaStream_t) stream;
     const auto run = [&](auto kernel) {
         launch_pdl(kernel, grid, dim3(128), 0, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
     };
+    if (head_dim == 128) {   // the fp16 cache only (checked above)
+        run(decode_mma_kernel<128, false, false, 1, DevDecSegs>);
+        check("gqa decode attention dev");
+        launch_pdl(decode_merge_kernel<128, DevDecSegs>, dim3((unsigned) n_head, (unsigned) rows), dim3(128), 0, s,
+                   (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
+        check("gqa decode attention/merge dev");
+        return;
+    }
     if (i8 && f4) run(decode_mma_kernel<256, true, true, 1, DevDecSegs>);
     else if (i8) run(decode_mma_kernel<256, true, false, 1, DevDecSegs>);
     else run(decode_mma_kernel<256, false, false, 1, DevDecSegs>);
