@@ -351,6 +351,10 @@ public:
     virtual Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     /// The tokens the session holds from now on, position by position (a restored conversation's).
     virtual Result set_history(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; return {}; }
+    /// The conversation the session holds ends: a model with a memory of earlier conversations (the K/V archive's
+    /// parts) keeps it there, best effort. The server calls it when it shuts down; a new conversation in the session
+    /// ends the one before by itself. Nothing for a model without such a memory.
+    virtual Result keep_conversation() { return {}; }
     /// A PROBE verb of the model's own (`PROBE adapt ...`, or a `PROBE set` key the engine does not know: `line` is the whole
     /// command), between requests. The model writes its own `PROBE end ...` reply line; a failure's message is the ERR.
     virtual Result probe_command(const std::string& line) { (void) line; return {Status::NotImplemented, "PROBE: expected PROBE rates or PROBE set"}; }

@@ -62,6 +62,7 @@ public:
     // restart or a power cut should not lose any conversation worth a wait: keep them from 2048 tokens.
     int64_t disk_min_tokens() const override { return 2048; }
     basalt::model::Result set_history(const int32_t* tokens, int64_t n) override;
+    basalt::model::Result keep_conversation() override;
 
     // pictures
     bool reads_patches() const override;

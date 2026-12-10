@@ -532,6 +532,7 @@ private:
     void set_slot_offset(int b, int64_t off);
     int64_t slot_offset(int b) const { return (size_t) b < slot_off_.size() ? slot_off_[(size_t) b] : 0; }
     int64_t archive_begin(int b, int64_t cells, std::string& e);
+    bool archive_keep(int b, int64_t cells, std::string& e);
     basalt::model::Result archive_ensure(int b, int64_t positions);
     std::vector<int64_t> slot_off_;
     int64_t cells_cap_ = 0;

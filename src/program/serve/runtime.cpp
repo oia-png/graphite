@@ -340,6 +340,7 @@ int Runtime::shutdown() {
     }
     (void) drain_split_pipeline();
     stop_split_pipeline();
+    keep_conversations();   // a model's memory of earlier conversations keeps the ones in its slots
     // the conversations this process holds go to the disk tier before it ends
     if (disk.enabled()) {
         const auto t0 = Clock::now();

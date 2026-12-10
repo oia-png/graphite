@@ -689,32 +689,45 @@ static bool keep_part(int64_t first, int64_t end_b, int64_t& id, std::string& wh
     return ok;
 }
 
+// The conversation in the slot, [zone, cells), becomes a part when it is long enough and not kept already. Keeping it
+// is best effort: a failure is a warning. False only when the card's work could not be waited for.
+static bool keep_current(const std::vector<Layer*>& Ls, int64_t cells, const Drain& drain, std::string& err) {
+    Archive& a = A();
+    const int64_t first = a.zone;
+    const int64_t end_b = std::min(cells / a.page, Ls[0]->n_pages);
+    const bool keep = !a.skip_part;
+    a.skip_part = true;   // kept, or not worth keeping: not again
+    if (!keep || !a.coded || !a.parts_on || (end_b - first) * a.page < kMinPartCells) return true;
+    // the conversation that ends becomes a part: its window to the records, its indexer keys (RoPE removed) beside
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!drain(err)) return false;
+    std::string why;
+    int64_t id = 0;
+    if (keep_part(first, end_b, id, why)) {
+        basalt::log::info("basalt", "K/V archive: the conversation of %lld positions became part %lld (%.0f ms); "
+                          "%zu parts, %zu blocks searched", (long long) ((end_b - first) * a.page), (long long) id,
+                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                          a.store.parts().size(), a.src_part.size());
+    } else {
+        basalt::log::warn("basalt", "K/V archive: the conversation was not kept as a part: %s", why.c_str());
+    }
+    return true;
+}
+
+bool keep_conversation(SessionState& s, int64_t cells, const Drain& drain, std::string& err) {
+    if (!on()) return true;
+    const std::vector<Layer*> Ls = layers_of(s);
+    return Ls.empty() || keep_current(Ls, cells, drain, err);
+}
+
 int64_t begin_conversation(SessionState& s, int64_t cells, const Drain& drain, std::string& err) {
     Archive& a = A();
     if (!on()) return 0;
     const std::vector<Layer*> Ls = layers_of(s);
     if (Ls.empty()) return 0;
-    const int64_t first = a.zone;
-    const int64_t end_b = std::min(cells / a.page, Ls[0]->n_pages);
-    const bool keep = !a.skip_part;
-    a.skip_part = false;
-    if (keep && a.coded && a.parts_on && (end_b - first) * a.page >= kMinPartCells) {
-        // the conversation that ends becomes a part: its window to the records, its indexer keys (RoPE removed) beside
-        const auto t0 = std::chrono::steady_clock::now();
-        if (!drain(err)) return -1;
-        // keeping the old conversation is best effort: when it fails the new one still starts, without that part
-        std::string why;
-        int64_t id = 0;
-        const bool kept = keep_part(first, end_b, id, why);
-        if (kept) {
-            basalt::log::info("basalt", "K/V archive: the conversation of %lld positions became part %lld (%.0f ms); "
-                              "%zu parts, %zu blocks searched", (long long) ((end_b - first) * a.page), (long long) id,
-                              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
-                              a.store.parts().size(), a.src_part.size());
-        } else {
-            basalt::log::warn("basalt", "K/V archive: the conversation was not kept as a part: %s", why.c_str());
-        }
-    }
+    // keeping the old conversation is best effort: when it fails the new one still starts, without that part
+    if (!keep_current(Ls, cells, drain, err)) return -1;
+    a.skip_part = false;   // the new conversation is kept when it ends
     // the new conversation: a zone as large as the searched parts allow
     a.end = 0;
     a.zone = a.coded && a.parts_on ? std::min<int64_t>(kZoneCells / a.page, (int64_t) a.src_part.size()) : 0;

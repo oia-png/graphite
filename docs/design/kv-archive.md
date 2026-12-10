@@ -31,7 +31,7 @@ it is kept on disk as a **part**; a later conversation searches the parts the sa
 | Block scoring for the magnifier | `magnifier.cpp` (`probe`, heat) and `zone_probe` | yes: uses the QSA indexer of Qwen4 |
 | Parts on disk (files, budget, formats) | `PartStore` (`src/core/kv_archive/part_store.*`, CPU test) | no |
 | The parts searched, the memory zone | `kv_archive.cpp` (`search_parts`, `keep_part`, `zone_probe`) | yes: indexer keys |
-| Conversation boundaries (a read from position 0) | `serve/qfn_session.cpp` | no |
+| Conversation boundaries | a read from position 0: `serve/qfn_session.cpp`; shutdown: the server (`keep_conversations`) | no |
 | Settings | flags `--kv-window`, `--kv-archive-dir`, `--kv-archive-codec`, `--kv-magnifier-cells` | no |
 
 ## End state
@@ -87,6 +87,10 @@ per model instance (not a global), and a small interface each model family imple
 
 1. PartStore and BlockRing as engine components with CPU tests; Qwen4 switched to them, behaviour unchanged (done).
 2. Magnifier settings from flags (`BASALT_LUPA_SIM` removed), the experiment code gone (done).
-3. Conversation boundaries in the shared serving loop.
+3. Conversation boundaries in the shared serving loop. Done for shutdown: the server calls
+   `ModelSession::keep_conversation()` for every slot when it ends (QUIT, the input pipe closed), so the last
+   conversation becomes a part; a new conversation still ends the one before inside the model (a read from position 0).
+   Open: keeping at idle. Keeping moves the live records file into the part, so a conversation that goes on after an
+   idle keep would have to read its archived blocks from the part (or the part be replaced when it is kept again).
 4. A second family: standard-attention MoE (Qwen3.6-35B-A3B) with the lossless codec and key summaries.
 5. Dense standard attention, then MLA.

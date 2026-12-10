@@ -421,6 +421,14 @@ Result QfnSession::begin_if_new(int64_t pos) {
     return {};
 }
 
+// The conversation in the slot becomes a part now (at shutdown): the next one in the slot does not keep it again.
+Result QfnSession::keep_conversation() {
+    if (!basalt::core::kv_archive::on()) return {};
+    std::string err;
+    if (!e_.archive_keep(b_, seq_end_, err)) return {Status::Error, err};
+    return {};
+}
+
 Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r0) {
     std::string err;
     if (Result br = begin_if_new(r0.pos); !br.ok()) return br;

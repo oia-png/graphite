@@ -58,6 +58,11 @@ int64_t QfnEngine::archive_begin(int b, int64_t cells, std::string& e) {
                                                          [this](std::string& de) { return kv_drain(de); }, e);
 }
 
+bool QfnEngine::archive_keep(int b, int64_t cells, std::string& e) {
+    return basalt::core::kv_archive::keep_conversation(slot_state(b), cells,
+                                                       [this](std::string& de) { return kv_drain(de); }, e);
+}
+
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
 bool QfnEngine::zero_slot(int b, std::string& e) {
     if (solo_b_ == b && !ver.wait_commit(e)) return false;

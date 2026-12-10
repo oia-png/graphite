@@ -170,6 +170,13 @@ public:
     int64_t preempted_total_ = 0;
     bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
+    void keep_conversations() override {
+        for (size_t b = 0; b < sessions_.size(); ++b) {
+            const basalt::model::Result r = sessions_[b]->keep_conversation();
+            if (!r.ok())
+                basalt::log::warn("basalt serve", "slot %zu: the conversation was not kept: %s", b, r.message.c_str());
+        }
+    }
     void probe_command(const std::string& line, std::string& e) override {
         basalt::program::ProbeEnv env;
         if (const basalt::model::Result r = session().probe_env(env); !r.ok()) { e = "PROBE: " + r.message; return; }

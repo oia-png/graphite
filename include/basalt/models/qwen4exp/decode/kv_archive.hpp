@@ -68,6 +68,10 @@ void enable_parts();
 /// A new conversation in the slot: the one before (`cells` positions long, zone included) becomes a part when it is long
 /// enough, and the new one gets a zone sized by the parts there are. Returns the zone in cells (the position shift).
 int64_t begin_conversation(SessionState& s, int64_t cells, const Drain& drain, std::string& err);
+/// The conversation in the slot (`cells` positions, zone included) becomes a part now when it is long enough, and the
+/// next begin_conversation does not keep it again (the server's shutdown). False only when the card's work could not
+/// be waited for; a part that could not be written is a warning.
+bool keep_conversation(SessionState& s, int64_t cells, const Drain& drain, std::string& err);
 /// The prompt path, per layer, after the probe rows' indexer queries q [R][idxq] (device, the caller's stream idle):
 /// the parts' blocks those rows want most are loaded into the zone.
 bool zone_probe(const QsaState& st, const float* q, int64_t R, const basalt::kernels::QsaShapes& s, std::string& err);
