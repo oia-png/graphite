@@ -251,8 +251,18 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                                "and no --kv-resident");
             return 2;
         }
-        basalt::core::kv_archive::configure(o.kv_window, o.kv_magnifier,
-                                            basalt::kernels::qsa_real_shapes().page_size, o.kv_archive_dir,
+        // Attention reads the cells its selection picks through the page table. A block without a page is hidden from
+        // the selection, but a selection wider than the cells in VRAM would still pick hidden blocks and read whatever
+        // their ring page holds: the window must hold a whole selection, with a block to spare.
+        const basalt::kernels::QsaShapes qs = basalt::kernels::qsa_real_shapes();
+        const int64_t min_window = basalt::kernels::qsa_selection_width(INT64_MAX, qs) + qs.idx_block;
+        if (o.kv_window < min_window) {
+            basalt::log::error("basalt generate", "--kv-window %lld is below one attention selection (%lld cells) plus "
+                               "a block: use at least %lld", (long long) o.kv_window,
+                               (long long) basalt::kernels::qsa_selection_width(INT64_MAX, qs), (long long) min_window);
+            return 2;
+        }
+        basalt::core::kv_archive::configure(o.kv_window, o.kv_magnifier, qs.page_size, o.kv_archive_dir,
                                             o.kv_archive_codec);
     }
     const bool no_spec = cli::normalize_speculation_options(o);

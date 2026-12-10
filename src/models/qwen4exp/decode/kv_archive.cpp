@@ -1,5 +1,6 @@
 // src/models/qwen4exp/decode/kv_archive.cpp - see include/basalt/models/qwen4exp/decode/kv_archive.hpp.
 #include "basalt/models/qwen4exp/decode/kv_archive.hpp"
+#include "basalt/core/kv_archive/block_ring.hpp"
 #include "basalt/core/kv_archive/part_store.hpp"
 #include "basalt/models/qwen4exp/decode/kvtc_codec.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
@@ -51,12 +52,9 @@ struct Layer {
     const float* heat_key = nullptr;
     const float* cos_tab = nullptr;
     const float* sin_tab = nullptr;
-    std::vector<int32_t> phys_of;      // logical block -> physical page, -1: not resident
-    std::vector<int32_t> logical_of;   // physical page -> logical block, -1: free
-    std::vector<int32_t> free;
+    BlockRing ring;                    // which blocks hold a VRAM page
     std::FILE* f = nullptr;            // raw pages (no codec)
     std::string path;
-    int64_t dirty_lo = INT64_MAX, dirty_hi = -1;
     int64_t loaded = 0;
     float* pooled = nullptr;           // the indexer's pooled keys (device, [block][idx_dim])
     std::vector<int32_t> zone_src;     // the searched part block each zone slot holds (-1: none)
@@ -156,26 +154,19 @@ bool staging(uint64_t rec, int64_t n_pages, std::string& err) {
     return true;
 }
 
-void touch(Layer& L, int64_t b) {
-    L.dirty_lo = std::min(L.dirty_lo, b);
-    L.dirty_hi = std::max(L.dirty_hi, b);
-}
-
 // the page table and the bias of the touched blocks, from the host's view
 bool upload(Layer& L, std::string& err) {
-    if (L.dirty_hi < L.dirty_lo) return true;
+    if (!L.ring.dirty()) return true;
     Archive& a = A();
-    const int64_t lo = L.dirty_lo, n = L.dirty_hi - L.dirty_lo + 1;
+    const int64_t lo = L.ring.dirty_lo(), n = L.ring.dirty_hi() - L.ring.dirty_lo() + 1;
     if (a.stream == nullptr || a.h_cap < L.n_pages) {
         err = "K/V archive: its buffers are missing";
         return false;
     }
     for (int64_t i = 0; i < n; ++i) {
         const int64_t b = lo + i;
-        const int32_t p = L.phys_of[(size_t) b];
-        // a block with no page points into the ring anyway (a stray write lands in VRAM that is backed)
-        a.h_table[(size_t) i] = (int32_t) ((p >= 0 ? (int64_t) p : b % a.ring) * (int64_t) L.pages.mul);
-        a.h_bias[(size_t) i] = p >= 0 ? 0.0f : kHidden;
+        a.h_table[(size_t) i] = (int32_t) (L.ring.table_page(b) * (int64_t) L.pages.mul);
+        a.h_bias[(size_t) i] = L.ring.resident(b) ? 0.0f : kHidden;   // a block without a page is hidden
     }
     if (cudaMemcpyAsync(L.table + lo, a.h_table, (size_t) n * 4, cudaMemcpyHostToDevice, a.stream) != cudaSuccess ||
         (L.bias && cudaMemcpyAsync(L.bias + lo, a.h_bias, (size_t) n * 4, cudaMemcpyHostToDevice, a.stream) !=
@@ -184,8 +175,7 @@ bool upload(Layer& L, std::string& err) {
         err = std::string("K/V archive: the page table could not be written: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
-    L.dirty_lo = INT64_MAX;
-    L.dirty_hi = -1;
+    L.ring.mark_clean();
     return true;
 }
 
@@ -206,7 +196,7 @@ bool write_raw(Layer& L, int64_t b0, int64_t b1, std::string& err) {
     for (int64_t at = b0; at < b1; at += kBatch) {
         const int64_t n = std::min(kBatch, b1 - at);
         phys.resize((size_t) n);
-        for (int64_t i = 0; i < n; ++i) phys[(size_t) i] = L.phys_of[(size_t) (at + i)];
+        for (int64_t i = 0; i < n; ++i) phys[(size_t) i] = L.ring.page_of(at + i);
         const size_t bytes = (size_t) n * (size_t) L.pages.rec;
         if (cudaMemcpyAsync(a.d_phys, phys.data(), (size_t) n * 4, cudaMemcpyHostToDevice, a.stream) != cudaSuccess) break;
         basalt::kernels::kv_pages_gather(L.pages, a.d_phys, n, a.d_buf, a.stream);
@@ -233,7 +223,7 @@ bool archive_to(int64_t b1, std::string& err) {
     if (b1 <= b0) return true;
     for (Layer* L : a.order)
         for (int64_t b = b0; b < b1; ++b)
-            if (L->phys_of[(size_t) b] < 0) {
+            if (!L->ring.resident(b)) {
                 err = "K/V archive: a window block is not resident (layer " + std::to_string(L->index) + ", block " +
                       std::to_string(b) + ")";
                 return false;
@@ -251,7 +241,7 @@ bool archive_to(int64_t b1, std::string& err) {
             phys.resize((size_t) (n * nl));
             for (int64_t i = 0; i < n; ++i) {
                 blocks[(size_t) i] = (int32_t) (at + i);
-                for (int64_t l = 0; l < nl; ++l) phys[(size_t) (i * nl + l)] = a.order[(size_t) l]->phys_of[(size_t) (at + i)];
+                for (int64_t l = 0; l < nl; ++l) phys[(size_t) (i * nl + l)] = a.order[(size_t) l]->ring.page_of(at + i);
             }
             if (!a.codec.compress(kp, vp, blocks.data(), phys.data(), n, a.order[0]->cos_tab, a.order[0]->sin_tab,
                                   a.recs.data(), a.stream, err))
@@ -313,70 +303,25 @@ bool read_blocks(Layer& L, const std::vector<int32_t>& blocks, const std::vector
     return true;
 }
 
-void give_up(Layer& L, int64_t b) {
-    const int32_t p = L.phys_of[(size_t) b];
-    if (p < 0) return;
-    L.phys_of[(size_t) b] = -1;
-    L.logical_of[(size_t) p] = -1;
-    L.free.push_back(p);
-    touch(L, b);
-}
-
-void take(Layer& L, int64_t b) {
-    const int32_t p = L.free.back();
-    L.free.pop_back();
-    L.phys_of[(size_t) b] = p;
-    L.logical_of[(size_t) p] = (int32_t) b;
-    touch(L, b);
-}
-
 // the archived resident blocks a layer may give up (not block 0, the attention sinks, nor those in `keep`): how many,
 // and the `k` coldest of them, coldest first
-int64_t count_clean(const Layer& L) {
-    int64_t n = 0;
-    for (int64_t b = std::max<int64_t>(1, A().zone); b < A().arch_hi; ++b) n += L.phys_of[(size_t) b] >= 0;
-    return n;
-}
+int64_t count_clean(const Layer& L) { return L.ring.resident_in(std::max<int64_t>(1, A().zone), A().arch_hi); }
 
 std::vector<int32_t> clean_candidates(const Layer& L, const std::vector<uint8_t>* keep, int64_t k) {
-    const std::vector<float>* heat = magnifier::heat(L.heat_key);
-    std::vector<int32_t> cand;
-    for (int64_t b = std::max<int64_t>(1, A().zone); b < A().arch_hi; ++b)
-        if (L.phys_of[(size_t) b] >= 0 && !(keep && (*keep)[(size_t) b])) cand.push_back((int32_t) b);
-    const auto colder = [&](int32_t x, int32_t y) {
-        const float hx = heat && (size_t) x < heat->size() ? (*heat)[(size_t) x] : 0.0f;
-        const float hy = heat && (size_t) y < heat->size() ? (*heat)[(size_t) y] : 0.0f;
-        if (hx != hy) return hx < hy;
-        return x < y;
-    };
-    if (k < (int64_t) cand.size()) {
-        std::partial_sort(cand.begin(), cand.begin() + k, cand.end(), colder);
-        cand.resize((size_t) k);
-    } else {
-        std::sort(cand.begin(), cand.end(), colder);
-    }
-    return cand;
+    return L.ring.coldest(std::max<int64_t>(1, A().zone), A().arch_hi, magnifier::heat(L.heat_key), keep, k);
 }
 
-int64_t missing(const Layer& L, int64_t b_lo, int64_t b_hi) {
-    int64_t m = 0;
-    for (int64_t b = b_lo; b < b_hi; ++b) m += L.phys_of[(size_t) b] < 0;
-    return m;
-}
-
-void reset(Layer& L) {
-    Archive& a = A();
-    std::fill(L.phys_of.begin(), L.phys_of.end(), -1);
-    std::fill(L.logical_of.begin(), L.logical_of.end(), -1);
-    L.free.clear();
-    const int64_t n = std::min(a.ring, L.n_pages);
-    for (int64_t i = 0; i < n; ++i) {
-        L.phys_of[(size_t) i] = (int32_t) i;
-        L.logical_of[(size_t) i] = (int32_t) i;
+// archived blocks of one layer back into VRAM pages, as many as the ring has free pages for (the first ones of
+// `blocks`, which must be ascending); false when the read fails, the pages then go back to the free list
+bool bring_back(Layer& L, std::vector<int32_t>& blocks, std::string& err) {
+    if ((int64_t) blocks.size() > L.ring.free_pages()) blocks.resize((size_t) L.ring.free_pages());
+    const std::vector<int32_t> phys = L.ring.pop_free(blocks.size());
+    if (!read_blocks(L, blocks, phys, err)) {
+        L.ring.put_back(phys);
+        return false;
     }
-    for (int64_t p = a.ring - 1; p >= n; --p) L.free.push_back((int32_t) p);
-    L.dirty_lo = 0;
-    L.dirty_hi = L.n_pages - 1;
+    for (size_t i = 0; i < blocks.size(); ++i) L.ring.assign(blocks[i], phys[i]);
+    return true;
 }
 
 std::vector<Layer*> layers_of(SessionState& s) {
@@ -397,7 +342,7 @@ bool place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo, int64_t b_hi
            std::string& err) {
     Archive& a = A();
     bool short_any = false;
-    for (Layer* L : Ls) short_any |= (int64_t) L->free.size() < missing(*L, b_lo, b_hi);
+    for (Layer* L : Ls) short_any |= L->ring.free_pages() < L->ring.missing(b_lo, b_hi);
     if (short_any) {
         if (!synced) {
             if (!drain(err)) return false;
@@ -408,25 +353,25 @@ bool place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo, int64_t b_hi
         if (!archive_to(boundary, err)) return false;
         int64_t extra = 0;
         for (Layer* L : Ls) {
-            const int64_t avail = (int64_t) L->free.size() + count_clean(*L);
-            extra = std::max(extra, missing(*L, b_lo, b_hi) - avail);
+            const int64_t avail = L->ring.free_pages() + count_clean(*L);
+            extra = std::max(extra, L->ring.missing(b_lo, b_hi) - avail);
         }
         if (extra > 0 && !archive_to(std::min(lo_b, a.arch_hi + extra), err)) return false;
     }
     for (Layer* L : Ls) {
-        const int64_t need = missing(*L, b_lo, b_hi);
+        const int64_t need = L->ring.missing(b_lo, b_hi);
         if (need == 0) continue;
-        if ((int64_t) L->free.size() < need) {
-            const std::vector<int32_t> cand = clean_candidates(*L, nullptr, need - (int64_t) L->free.size());
-            for (int32_t b : cand) give_up(*L, b);
+        if (L->ring.free_pages() < need) {
+            const std::vector<int32_t> cand = clean_candidates(*L, nullptr, need - L->ring.free_pages());
+            for (int32_t b : cand) L->ring.give_up(b);
         }
-        if ((int64_t) L->free.size() < need) {
+        if (L->ring.free_pages() < need) {
             err = "K/V archive: the ring of " + std::to_string(a.ring) + " pages cannot hold " + std::to_string(need) +
                   " more blocks";
             return false;
         }
         for (int64_t b = b_lo; b < b_hi; ++b)
-            if (L->phys_of[(size_t) b] < 0) take(*L, b);
+            if (!L->ring.resident(b)) L->ring.take(b);
     }
     return true;
 }
@@ -572,11 +517,7 @@ bool add_layer(const QsaState& st, const std::vector<std::pair<uint8_t*, uint64_
     L.cos_tab = st.cos_tab;
     L.sin_tab = st.sin_tab;
     L.pooled = st.idx_pooled;
-    L.phys_of.assign((size_t) n_pages, -1);
-    L.logical_of.assign((size_t) a.ring, -1);
-    reset(L);
-    L.dirty_lo = INT64_MAX;
-    L.dirty_hi = -1;   // the state's table starts as this (qsa_state_init)
+    L.ring.init(n_pages, a.ring);   // nothing to upload: the state's table starts as this (qsa_state_init)
     if (!a.coded) {
         L.path = (std::filesystem::path(a.dir) / ("kv-archive-L" + std::to_string(L.index) + ".bin")).string();
         L.f = std::fopen(L.path.c_str(), "w+b");
@@ -606,7 +547,7 @@ bool prepare(SessionState& s, int64_t lo, int64_t hi, const Drain& drain, std::s
     const int64_t w0 = a.written;
     bool synced = false;
     if (lo == 0) {
-        for (Layer* L : Ls) reset(*L);
+        for (Layer* L : Ls) L->ring.reset();
         a.zone = 0;
         a.arch_hi = 0;
     } else if (lo < a.end && b_lo < a.arch_hi) {
@@ -620,29 +561,20 @@ bool prepare(SessionState& s, int64_t lo, int64_t hi, const Drain& drain, std::s
         std::vector<uint8_t> keep((size_t) n_pages, 0);
         for (int64_t b = keep_from; b < top; ++b) keep[(size_t) b] = 1;
         for (Layer* L : Ls) {
-            for (int64_t b = top; b < a.arch_hi; ++b) give_up(*L, b);   // stale copies
+            for (int64_t b = top; b < a.arch_hi; ++b) L->ring.give_up(b);   // stale copies
             std::vector<int32_t> back;
             for (int64_t b = top - 1; b >= keep_from; --b)   // the newest first, should the ring have less room
-                if (L->phys_of[(size_t) b] < 0) back.push_back((int32_t) b);
-            if ((int64_t) L->free.size() < (int64_t) back.size()) {
-                const std::vector<int32_t> cand = clean_candidates(*L, &keep, (int64_t) (back.size() - L->free.size()));
-                for (int32_t b : cand) give_up(*L, b);
+                if (!L->ring.resident(b)) back.push_back((int32_t) b);
+            if (L->ring.free_pages() < (int64_t) back.size()) {
+                const std::vector<int32_t> cand =
+                    clean_candidates(*L, &keep, (int64_t) back.size() - L->ring.free_pages());
+                for (int32_t b : cand) L->ring.give_up(b);
             }
-            if (L->free.size() < back.size()) back.resize(L->free.size());
+            if (L->ring.free_pages() < (int64_t) back.size()) back.resize((size_t) L->ring.free_pages());
             std::sort(back.begin(), back.end());
-            std::vector<int32_t> phys(back.size());
-            for (size_t i = 0; i < back.size(); ++i) {
-                phys[i] = L->free.back();
-                L->free.pop_back();
-            }
-            if (!read_blocks(*L, back, phys, err)) return false;
-            for (size_t i = 0; i < back.size(); ++i) {
-                L->phys_of[(size_t) back[i]] = phys[i];
-                L->logical_of[(size_t) phys[i]] = back[i];
-                touch(*L, back[i]);
-            }
+            if (!bring_back(*L, back, err)) return false;
             int64_t h = top;   // the resident run below lo
-            while (h > keep_from && L->phys_of[(size_t) (h - 1)] >= 0) --h;
+            while (h > keep_from && L->ring.resident(h - 1)) --h;
             new_arch = std::max(new_arch, h);
         }
         a.arch_hi = new_arch;
@@ -686,26 +618,16 @@ bool magnify(const QsaState& st, const int32_t* blocks, int64_t n, std::string& 
         const int32_t b = blocks[i];
         if (b < 0 || b >= A().arch_hi) continue;
         want[(size_t) b] = 1;
-        if (L->phys_of[(size_t) b] < 0) miss.push_back(b);
+        if (!L->ring.resident(b)) miss.push_back(b);
     }
-    if (!miss.empty() && L->free.size() < miss.size()) {
-        const std::vector<int32_t> cand = clean_candidates(*L, &want, (int64_t) (miss.size() - L->free.size()));
-        for (int32_t b : cand) give_up(*L, b);
+    if (!miss.empty() && L->ring.free_pages() < (int64_t) miss.size()) {
+        const std::vector<int32_t> cand = clean_candidates(*L, &want, (int64_t) miss.size() - L->ring.free_pages());
+        for (int32_t b : cand) L->ring.give_up(b);
     }
     // the most wanted first, if the ring has less room than the choice
-    if (L->free.size() < miss.size()) miss.resize(L->free.size());
+    if (L->ring.free_pages() < (int64_t) miss.size()) miss.resize((size_t) L->ring.free_pages());
     std::sort(miss.begin(), miss.end());
-    std::vector<int32_t> phys(miss.size());
-    for (size_t i = 0; i < miss.size(); ++i) {
-        phys[i] = L->free.back();
-        L->free.pop_back();
-    }
-    if (!read_blocks(*L, miss, phys, err)) return false;
-    for (size_t i = 0; i < miss.size(); ++i) {
-        L->phys_of[(size_t) miss[i]] = phys[i];
-        L->logical_of[(size_t) phys[i]] = miss[i];
-        touch(*L, miss[i]);
-    }
+    if (!bring_back(*L, miss, err)) return false;
     return upload(*L, err);
 }
 
@@ -798,7 +720,7 @@ int64_t begin_conversation(SessionState& s, int64_t cells, const Drain& drain, s
     a.zone = a.coded && a.parts_on ? std::min<int64_t>(kZoneCells / a.page, (int64_t) a.src_part.size()) : 0;
     a.arch_hi = a.zone;
     for (Layer* L : Ls) {
-        reset(*L);
+        L->ring.reset();
         L->zone_src.assign((size_t) a.zone, -1);
         L->zone_half.assign((size_t) (a.zone * a.idx_dim), 0);
         if (!upload(*L, err)) return -1;
@@ -901,7 +823,7 @@ bool zone_probe(const QsaState& st, const float* q, int64_t R, const basalt::ker
         for (size_t i = 0; i < m; ++i) {
             const int32_t g = incoming[at + i];
             slots[i] = free_slots[at + i];
-            phys[i] = L->phys_of[(size_t) slots[i]];
+            phys[i] = L->ring.page_of(slots[i]);
             L->zone_src[(size_t) slots[i]] = g;
             std::copy(pool.begin() + (int64_t) g * dim, pool.begin() + ((int64_t) g + 1) * dim,
                       L->zone_half.begin() + (int64_t) slots[i] * dim);

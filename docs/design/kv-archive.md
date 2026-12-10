@@ -1,7 +1,8 @@
 # K/V archive, magnifier and conversation memory: design
 
-Status: design of the end state. Today the code lives in the Qwen4 model only (`src/models/qwen4exp/decode/kv_archive.*`,
-`kvtc_codec.*`, `lupa_sim.*`); this page says what it becomes so that every model family can use it.
+Status: design of the end state, partly done. The parts folder (`PartStore`) and the page bookkeeping (`BlockRing`) are
+engine components under `src/core/kv_archive/`; the rest lives in the Qwen4 model (`src/models/qwen4exp/decode/kv_archive.*`,
+`kvtc_codec.*`, `magnifier.*`). This page says what it becomes so that every model family can use it.
 
 ## What it does
 
@@ -19,17 +20,19 @@ it is kept on disk as a **part**; a later conversation searches the parts the sa
                                       +------------------------------+
 ```
 
-## Today (Qwen4 only)
+## Today
 
 | Piece | Where | Model-specific? |
 | --- | --- | --- |
-| Page table of the window, free pages, ring | `kv_archive.cpp` (`Layer`, `upload`, `give_up`, `take`) | no |
+| Which blocks hold a VRAM page, free pages, changed entries | `BlockRing` (`src/core/kv_archive/block_ring.*`, CPU test) | no |
+| Writing the page table and the bias to the card | `kv_archive.cpp` (`upload`) | no |
 | Writing and reading coded blocks | `kv_archive.cpp` (`archive_to`, `read_blocks`) | no (the codec is) |
 | KVTC codec (PCA basis per layer, bit packing) | `kvtc_codec.*`, `kernels/kvtc.cu` | yes: calibrated per model, head shape fixed |
-| Block scoring for the magnifier | `lupa_sim.cpp` (`probe`, heat) and `zone_probe` | yes: uses the QSA indexer of Qwen4 |
-| Parts on disk (files, budget, search set) | `kv_archive.cpp` (`scan_parts`, `keep_part`) | no |
+| Block scoring for the magnifier | `magnifier.cpp` (`probe`, heat) and `zone_probe` | yes: uses the QSA indexer of Qwen4 |
+| Parts on disk (files, budget, formats) | `PartStore` (`src/core/kv_archive/part_store.*`, CPU test) | no |
+| The parts searched, the memory zone | `kv_archive.cpp` (`search_parts`, `keep_part`, `zone_probe`) | yes: indexer keys |
 | Conversation boundaries (a read from position 0) | `serve/qfn_session.cpp` | no |
-| Settings | flags `--kv-window`, `--kv-archive-dir`, `--kv-archive-codec`; the magnifier size from `BASALT_LUPA_SIM` | no |
+| Settings | flags `--kv-window`, `--kv-archive-dir`, `--kv-archive-codec`, `--kv-magnifier-cells` | no |
 
 ## End state
 
@@ -67,8 +70,10 @@ per model instance (not a global), and a small interface each model family imple
 
 ## Known problems to fix on the way (from the reviews of 2026-12-09)
 
-- Fewer visible cells than the selection's width: non-resident blocks must point at an empty page, and a window smaller
-  than the selection width plus a margin is refused.
+- Fewer visible cells than the selection's width: a window smaller than one selection plus a block is refused at start
+  (done). Still open: a prompt chunk longer than the ring's margin (16384 cells) archives window blocks below the chunk
+  and may give their pages up, so its first queries can see fewer cells than a selection; non-resident blocks should
+  point at an empty page rather than at another block's page.
 - RoPE: the decode path computes angles with fast math, the prompt path exactly; stored keys are un-rotated
   analytically and re-rotated through a table. One exact angle function for every path; the codec refuses RoPE scaling
   until it is handled.
@@ -80,8 +85,8 @@ per model instance (not a global), and a small interface each model family imple
 
 ## Order of work
 
-1. PartStore and BlockRing as engine components with CPU tests; Qwen4 switched to them, behaviour unchanged.
-2. Magnifier settings from flags (`BASALT_LUPA_SIM` removed), the experiment code gone.
+1. PartStore and BlockRing as engine components with CPU tests; Qwen4 switched to them, behaviour unchanged (done).
+2. Magnifier settings from flags (`BASALT_LUPA_SIM` removed), the experiment code gone (done).
 3. Conversation boundaries in the shared serving loop.
 4. A second family: standard-attention MoE (Qwen3.6-35B-A3B) with the lossless codec and key summaries.
 5. Dense standard attention, then MLA.
