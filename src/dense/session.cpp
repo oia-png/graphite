@@ -6,6 +6,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/spec/gru_drafter.hpp"
+#include "basalt/spec/text_state.hpp"
 #include "basalt/spec/markov_table.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -364,12 +365,13 @@ public:
             n = std::clamp(n, 1, max_window() - 1);
             n = (int) std::min<int64_t>(n, m_.o.max_context - pos - 1);
             if (n >= 1 && st_.tail_cell == pos - 1) {
-                m_.o.gru->draft(st_.tail, anchor, n, m_.o.gru_floor, st_.stream);
+                const spec::GruDrafter* gru = gru_for(anchor, pos);
+                gru->draft(st_.tail, anchor, n, m_.o.gru_floor, st_.stream);
                 if (cudaStreamSynchronize(st_.stream) != cudaSuccess)
                     return fail(m_.o.arch + ": the GRU drafter: " + cudaGetErrorString(cudaGetLastError()));
                 draft_ids_.resize((size_t) n);
                 draft_conf_.resize((size_t) n);
-                const int got = m_.o.gru->read(draft_ids_.data(), draft_conf_.data(), n);
+                const int got = gru->read(draft_ids_.data(), draft_conf_.data(), n);
                 draft_ids_.resize((size_t) got);
                 draft_conf_.resize((size_t) got);
             }
@@ -1362,13 +1364,39 @@ public:
     // a Markov table drafts when the model has no drafter of its own and no draft model
     bool markov_drafts() const { return m_.o.markov != nullptr && !gru_drafts() && !dsess_ && !drafter_ && !block_; }
     bool gru_drafts() const { return m_.o.gru != nullptr && st_.hid != nullptr && !dsess_ && !drafter_ && !block_; }
+    // the kind of text after each position (spec/text_state.hpp), kept while there are GRU drafters by kind
+    std::vector<uint8_t> kstate_;
+    void note_kinds(const int32_t* t, int n, int64_t pos) {
+        if (!m_.o.token_classes || n <= 0 || pos < 0) return;
+        if ((int64_t) kstate_.size() > pos) kstate_.resize((size_t) pos);
+        uint8_t s = kstate_.empty() ? 0 : kstate_.back();
+        kstate_.resize((size_t) pos, s);   // positions never noted keep the state before them
+        for (int i = 0; i < n; ++i) {
+            const int32_t id = t ? t[i] : -1;
+            if (id >= 0 && id < m_.o.n_token_classes) s = spec::text_step(s, m_.o.token_classes[id]);
+            kstate_.push_back(s);
+        }
+    }
+    // the drafter of the anchor's kind of text: the state before pos, stepped by the anchor
+    const spec::GruDrafter* gru_for(int32_t anchor, int64_t pos) const {
+        if (!m_.o.token_classes) return m_.o.gru;
+        uint8_t s = pos > 0 && pos - 1 < (int64_t) kstate_.size() ? kstate_[(size_t) pos - 1] : 0;
+        if (anchor >= 0 && anchor < m_.o.n_token_classes) s = spec::text_step(s, m_.o.token_classes[anchor]);
+        const spec::TextKind k = spec::text_kind(s);
+        if (k == spec::TextKind::Code && m_.o.gru_code) return m_.o.gru_code;
+        if (k == spec::TextKind::Think && m_.o.gru_think) return m_.o.gru_think;
+        return m_.o.gru;
+    }
     void note_tokens(const int32_t* t, int n, int64_t pos) {
+        note_kinds(t, n, pos);
         if ((!dsess_ && !markov_drafts()) || n <= 0 || pos < 0) return;
         hist_.resize((size_t) pos, -1);
         if (t) hist_.insert(hist_.end(), t, t + n);
         else hist_.insert(hist_.end(), (size_t) n, -1);
     }
     Result set_history(const int32_t* tokens, int64_t n) override {
+        kstate_.clear();
+        note_kinds(tokens, (int) n, 0);
         if (dsess_ || markov_drafts()) hist_.assign(tokens, tokens + n);   // a restored conversation
         if (dsess_) fed_.clear();   // the draft model reads it again
         return {};

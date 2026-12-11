@@ -4,6 +4,7 @@
 //
 //   gru_train --dump hidden.bin --index hidden_index.bin --gguf MODEL.gguf --out MODEL.bgru
 //             [--vocab 8192] [--rank 512] [--steps 8] [--epochs 8] [--batch 512] [--lr 2e-3] [--dropout 0.3] [--wd 0.1]
+//             [--kind prose|code|think]   (the positions of one kind of text only: spec/text_state.hpp)
 //
 // hidden.bin: what an engine run with BASALT_DUMP_HIDDEN wrote (prompt chunks' rows after the output norm, BF16).
 // hidden_index.bin: the answers in it, "HIDX" v1: u32 count, then per answer u32 set (0 held out, 1 training),
@@ -14,6 +15,7 @@
 // The draft vocabulary is the most frequent answer tokens; the others are UNK. The model's own head rows of the
 // vocabulary score the drafts (frozen) and an UNK row is learned. Products on cuBLAS (TF32); everything else here.
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/spec/text_state.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/spec/gru_format.hpp"
 
@@ -401,6 +403,7 @@ void mm(bool ta, bool tb, int M, int N, int K, const float* A, const float* B, f
 
 struct Args {
     std::string dump, index, gguf, out;
+    std::string kind;   // prose, code or think: only the positions of that kind of text (spec/text_state.hpp); empty: all
     int vocab = 8192, rank = 512, steps = 8, epochs = 8, batch = 512;
     float lr = 2e-3f, dropout = 0.3f, wd = 0.1f;
 };
@@ -408,6 +411,7 @@ struct Args {
 struct Item {
     int set = 0, start = 0;
     std::vector<int32_t> ids;
+    std::vector<uint8_t> ok;   // the text after token j is of the kind trained (all of it without --kind)
     uint64_t from = 0, to = 0;
     std::unordered_map<int64_t, uint64_t> rows;   // position -> byte offset of its row in the dump
 };
@@ -442,6 +446,7 @@ int main(int argc, char** argv) {
         else if (k == "--index") a.index = val();
         else if (k == "--gguf") a.gguf = val();
         else if (k == "--out") a.out = val();
+        else if (k == "--kind") a.kind = val();
         else if (k == "--vocab") a.vocab = std::stoi(val());
         else if (k == "--rank") a.rank = std::stoi(val());
         else if (k == "--steps") a.steps = std::stoi(val());
@@ -480,6 +485,37 @@ int main(int argc, char** argv) {
         }
         std::fclose(f);
     }
+    // ---- the kind of text after every token, as the session drafts it (spec/text_state.hpp)
+    {
+        if (!a.kind.empty() && a.kind != "prose" && a.kind != "code" && a.kind != "think") die("--kind is prose, code or think");
+        std::vector<uint8_t> cls;
+        if (!a.kind.empty()) {
+            basalt::GgufFile g(a.gguf);
+            const basalt::MetaValue* tt = g.get("tokenizer.ggml.tokens");
+            if (!tt) die(a.gguf + ": no tokenizer.ggml.tokens");
+            for (const auto& v : tt->items) cls.push_back(basalt::spec::token_class(v.s));
+        }
+        const basalt::spec::TextKind want = a.kind == "code" ? basalt::spec::TextKind::Code
+                                            : a.kind == "think" ? basalt::spec::TextKind::Think : basalt::spec::TextKind::Prose;
+        int64_t in_kind = 0, all = 0;
+        for (Item& it : items) {
+            it.ok.assign(it.ids.size(), 1);
+            if (a.kind.empty()) continue;
+            uint8_t st = 0;
+            for (size_t j = 0; j < it.ids.size(); ++j) {
+                const int32_t t = it.ids[j];
+                if (t >= 0 && t < (int32_t) cls.size()) st = basalt::spec::text_step(st, cls[(size_t) t]);
+                it.ok[j] = basalt::spec::text_kind(st) == want;
+                if ((int) j >= it.start) {
+                    in_kind += it.ok[j];
+                    ++all;
+                }
+            }
+        }
+        if (!a.kind.empty())
+            std::printf("kind %s: %lld of %lld answer positions (%.1f%%)\n", a.kind.c_str(), (long long) in_kind, (long long) all,
+                        100.0 * in_kind / std::max<int64_t>(1, all));
+    }
     std::FILE* dump = std::fopen(a.dump.c_str(), "rb");
     if (!dump) die("cannot open " + a.dump);
     int H = 0;
@@ -502,7 +538,8 @@ int main(int argc, char** argv) {
     std::unordered_map<int32_t, int64_t> freq;
     for (const Item& it : items)
         if (it.set == 1)
-            for (size_t j = (size_t) it.start; j < it.ids.size(); ++j) ++freq[it.ids[j]];
+            for (size_t j = (size_t) it.start; j < it.ids.size(); ++j)
+                if (it.ok[j]) ++freq[it.ids[j]];
     std::vector<std::pair<int64_t, int32_t>> order;
     for (auto& [t, c] : freq) order.push_back({-c, t});
     std::sort(order.begin(), order.end());
@@ -538,6 +575,7 @@ int main(int argc, char** argv) {
         for (int ii : which) {
             const Item& it = items[(size_t) ii];
             for (int j = it.start; j + 2 < (int) it.ids.size(); ++j) {
+                if (!it.ok[(size_t) j + 1]) continue;   // the anchor's text is of another kind
                 const auto r = it.rows.find(j);
                 if (r == it.rows.end()) continue;
                 s.off.push_back(r->second);
@@ -552,13 +590,29 @@ int main(int argc, char** argv) {
     };
     Set tr = examples(train_items), va = examples(val_items);
     const int64_t N = (int64_t) tr.off.size(), NV = (int64_t) va.off.size();
+    // the rows on the card when they leave room for the training, else in page-locked RAM the kernels read over the bus
+    // (a batch of 512 rows is 4 MiB: well under a millisecond a step)
     const auto load_rows = [&](const std::vector<uint64_t>& offs) {
-        std::vector<uint16_t> h((size_t) offs.size() * H);
+        const size_t n = offs.size() * (size_t) H, bytes = std::max<size_t>(2, n * 2);
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        const bool on_card = bytes + (2ull << 30) < free_b;
+        uint16_t* h = nullptr;
+        if (on_card) h = static_cast<uint16_t*>(std::malloc(bytes));
+        else CK(cudaHostAlloc((void**) &h, bytes, cudaHostAllocMapped));
+        if (!h) die("no memory for the rows");
         for (size_t i = 0; i < offs.size(); ++i)
-            if (seek(dump, offs[i]) || std::fread(h.data() + i * H, 2, (size_t) H, dump) != (size_t) H)
+            if (seek(dump, offs[i]) || std::fread(h + i * H, 2, (size_t) H, dump) != (size_t) H)
                 die(a.dump + ": truncated row");
-        __nv_bfloat16* d = dalloc<__nv_bfloat16>(h.size());
-        CK(cudaMemcpy(d, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
+        __nv_bfloat16* d = nullptr;
+        if (on_card) {
+            d = dalloc<__nv_bfloat16>(n);
+            CK(cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice));
+            std::free(h);
+        } else {
+            CK(cudaHostGetDevicePointer((void**) &d, h, 0));
+            std::printf("%.2f GiB of rows in page-locked RAM\n", bytes / 1073741824.0);
+        }
         return d;
     };
     __nv_bfloat16* Xtr = load_rows(tr.off);
@@ -808,6 +862,7 @@ int main(int argc, char** argv) {
         for (int ii : test_items) {
             const Item& it = items[(size_t) ii];
             for (int q = it.start + 1; q + 1 < (int) it.ids.size(); ++q) {
+                if (!it.ok[(size_t) q]) continue;
                 const auto r = it.rows.find(q - 1);
                 if (r == it.rows.end()) continue;
                 pos.push_back({ii, q});
@@ -868,6 +923,10 @@ int main(int argc, char** argv) {
                 const Item& it = items[(size_t) ii];
                 int q = it.start + 1;
                 while (q + 1 < (int) it.ids.size()) {
+                    if (!it.ok[(size_t) q]) {   // another kind's text: its own drafter's steps
+                        ++q;
+                        continue;
+                    }
                     const auto f = at_of.find((int64_t) ii * 1000000 + q);
                     if (f == at_of.end()) break;
                     const int64_t i = f->second;

@@ -21,6 +21,7 @@
 #include "basalt/program/options.hpp"
 #include "basalt/program/qwen_forms.hpp"
 #include "basalt/spec/gru_drafter.hpp"
+#include "basalt/spec/text_state.hpp"
 #include "basalt/spec/markov_table.hpp"
 
 #include <cuda_runtime.h>
@@ -279,19 +280,66 @@ private:
                               markov_.max_order());
         }
         if (!req.draft_gru.empty() && !draft_) {
-            if (!gru_.load(req.draft_gru, err)) {
-                err = "decoder: --draft-gru: " + err;
-                return false;
+            // one file, or a list "prose=A,code=B,think=C" (reasoning= is think=): a drafter for each kind of text
+            std::map<std::string, std::string> by_kind;
+            std::string first;
+            for (size_t at = 0; at <= req.draft_gru.size();) {
+                size_t end = req.draft_gru.find(',', at);
+                if (end == std::string::npos) end = req.draft_gru.size();
+                const std::string part = req.draft_gru.substr(at, end - at);
+                at = end + 1;
+                if (part.empty()) continue;
+                const size_t eq = part.find('=');
+                std::string kind = eq == std::string::npos ? "prose" : part.substr(0, eq);
+                const std::string path = eq == std::string::npos ? part : part.substr(eq + 1);
+                if (kind == "reasoning") kind = "think";
+                if (kind != "prose" && kind != "code" && kind != "think") {
+                    err = "decoder: --draft-gru: unknown kind " + kind + " (prose, code, think)";
+                    return false;
+                }
+                by_kind[kind] = path;
+                if (first.empty()) first = path;
             }
-            if (gru_.n_embd() != g.n_embd || gru_.max_token() >= g.n_vocab) {
-                err = "decoder: --draft-gru " + req.draft_gru + " was trained for another model (width " +
-                      std::to_string(gru_.n_embd()) + ", this one " + std::to_string(g.n_embd) + ")";
-                return false;
-            }
+            const auto load_one = [&](spec::GruDrafter& d, const std::string& path) {
+                if (!d.load(path, err)) {
+                    err = "decoder: --draft-gru " + path + ": " + err;
+                    return false;
+                }
+                if (d.n_embd() != g.n_embd || d.max_token() >= g.n_vocab) {
+                    err = "decoder: --draft-gru " + path + " was trained for another model (width " + std::to_string(d.n_embd()) +
+                          ", this one " + std::to_string(g.n_embd) + ")";
+                    return false;
+                }
+                basalt::log::info("basalt decoder", "GRU drafter %s: %d entries, its chains are the drafts (floor %.2f)", path.c_str(),
+                                  d.vocab(), (double) req.draft_gru_floor);
+                return true;
+            };
+            if (!load_one(gru_, by_kind.count("prose") ? by_kind["prose"] : first)) return false;
             o.gru = &gru_;
             o.gru_floor = req.draft_gru_floor;
-            basalt::log::info("basalt decoder", "GRU drafter %s: %d entries, its chains are the drafts (floor %.2f)",
-                              req.draft_gru.c_str(), gru_.vocab(), (double) req.draft_gru_floor);
+            if (by_kind.count("code")) {
+                if (!load_one(gru_code_, by_kind["code"])) return false;
+                o.gru_code = &gru_code_;
+            }
+            if (by_kind.count("think")) {
+                if (!load_one(gru_think_, by_kind["think"])) return false;
+                o.gru_think = &gru_think_;
+            }
+            if (o.gru_code || o.gru_think) {   // the vocabulary's classes: where code and reasoning begin and end
+                const GgufFile tg(req.paths.front());
+                const MetaValue* tt = tg.get("tokenizer.ggml.tokens");
+                if (!tt) {
+                    err = "decoder: --draft-gru by kind needs the model's vocabulary";
+                    return false;
+                }
+                token_classes_.resize(tt->items.size());
+                int marks = 0;
+                for (size_t i = 0; i < tt->items.size(); ++i) marks += (token_classes_[i] = spec::token_class(tt->items[i].s)) != 0;
+                o.token_classes = token_classes_.data();
+                o.n_token_classes = (int64_t) token_classes_.size();
+                basalt::log::info("basalt decoder", "GRU drafters by kind of text: prose%s%s (%d tokens mark a kind's start or end)",
+                                  o.gru_code ? ", code" : "", o.gru_think ? ", think" : "", marks);
+            }
         }
         if (req.kv_window > 0) {   // the far tier: one conversation (the batched windows read no pages)
             o.far_window = req.kv_window;
@@ -556,7 +604,9 @@ private:
     dense::ModelPtr model_;
     std::unique_ptr<Loaded> draft_;     // the draft model (--draft-model), or null
     spec::MarkovTable markov_;          // the Markov table (--draft-table), empty without one
-    spec::GruDrafter gru_;              // the GRU drafter (--draft-gru), not loaded without one
+    spec::GruDrafter gru_;              // the GRU drafter (--draft-gru), not loaded without one; prose's with several
+    spec::GruDrafter gru_code_, gru_think_;   // the drafters of code and reasoning (--draft-gru code=..., think=...)
+    std::vector<uint8_t> token_classes_;      // spec::token_class of every token, with drafters by kind
     bool as_draft_ = false;             // this is a draft model: its sessions keep their own cells
     std::map<std::string, TensorInfo> tensors_;
     core::LoadPlan reads_;

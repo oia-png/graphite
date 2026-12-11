@@ -159,6 +159,12 @@ struct Options {
     /// token, is the drafts (before a Markov table; not with a draft model or a drafter of the pack's own).
     const spec::GruDrafter* gru = nullptr;
     float gru_floor = 0.2f;   ///< the chain stops at the first draft under this probability
+    /// GRU drafters of code and of reasoning (spec/text_state.hpp): a chain is drafted by the one of its anchor's kind of
+    /// text, `gru` for prose and for a kind without its own; the vocabulary's token classes for it ([n_token_classes]).
+    const spec::GruDrafter* gru_code = nullptr;
+    const spec::GruDrafter* gru_think = nullptr;
+    const uint8_t* token_classes = nullptr;
+    int64_t n_token_classes = 0;
     uint64_t host_embedding_bytes = 0;  ///< the token embedding the adapter keeps in page-locked RAM (a row lookup per token)
     uint64_t gpu_weight_bytes = 0;      ///< the weights the adapter put on the main card (its "GiB on the GPU" load figure, no KV cache)
     bool vision = false;                ///< requests may carry images
