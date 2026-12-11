@@ -123,7 +123,7 @@ __device__ __forceinline__ int64_t row_lo(const Range& r, int t) {
 // split that holds one of its cells; the sums and their order are those of the full loop.
 template <int HD, class SegView = DecSegs>
 __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int n_head, int gx, float* out, const float* gate_q,
-                                                          uint16_t* gated16, const SegView segs) {
+                                                          uint16_t* gated16, const SegView segs, const float* far_part, int far) {
     pdl_launch_dependents();
     pdl_wait();
     const int h = blockIdx.x, row = blockIdx.y, d = threadIdx.x;   // row: of the launch, t: of its segment
@@ -133,11 +133,20 @@ __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int
     const float* p = part + ((int64_t) row * n_head + h) * gx * (HD + 2);
     const int64_t chunks = (row_hi(r, t) + CHUNK - 1) / CHUNK - r.base;   // the row's chunks from the first split's
     const int used = (int) max((int64_t) 1, min((int64_t) gx, chunks));
+    // the far tier's slots (Kitty pages) after the cells' splits
+    const float* pf = far ? far_part + ((int64_t) row * n_head + h) * far * (HD + 2) : nullptr;
     float m = kNeg;
     for (int b = 0; b < used; ++b) m = fmaxf(m, p[(int64_t) b * (HD + 2)]);
+    for (int b = 0; b < far; ++b) m = fmaxf(m, pf[(int64_t) b * (HD + 2)]);
     float l = 0.0f, a = 0.0f;
     for (int b = 0; b < used; ++b) {
         const float* pb = p + (int64_t) b * (HD + 2);
+        const float w = exp2f(pb[0] - m);
+        l = fmaf(pb[1], w, l);
+        a = fmaf(pb[2 + d], w, a);
+    }
+    for (int b = 0; b < far; ++b) {
+        const float* pb = pf + (int64_t) b * (HD + 2);
         const float w = exp2f(pb[0] - m);
         l = fmaf(pb[1], w, l);
         a = fmaf(pb[2 + d], w, a);
@@ -636,7 +645,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
 // n_chunks a segment's rows are the same in a launch of any segments.
 template <int HD>
 void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scratch, int n_chunks, float* out, cudaStream_t s,
-                 const float* gate_q = nullptr, uint16_t* gated16 = nullptr, bool wide = false) {
+                 const float* gate_q = nullptr, uint16_t* gated16 = nullptr, bool wide = false, const KittyPages* kitty = nullptr) {
     const float scale = 1.4426950408889634f / sqrtf((float) HD);
     const int gx = decode_splits(wide ? std::max(1, n_chunks / 4) : n_chunks);
     int tiles_max = 0;
@@ -665,15 +674,19 @@ void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scr
         else run(decode_mma_kernel<HD, false, false, 1, DecSegs>);
     }
     check("gqa decode attention");
+    // the far tier (one segment): its pages' slots after the cells' splits in the scratch
+    const int far = kitty && kitty->splits > 0 && segs.n == 1 ? kitty->splits : 0;
+    float* far_part = scratch + (size_t) segs.row0[segs.n] * n_head * gx * (HD + 2);
+    if (far) kitty_attn_partials(q, segs.row0[1], n_head, n_kv, HD, scale, *kitty, far_part, far, 0, s);
     launch_pdl(decode_merge_kernel<HD, DecSegs>, dim3((unsigned) n_head, (unsigned) segs.row0[segs.n]), dim3(HD), 0, s,
-               (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
+               (const float*) scratch, n_head, gx, out, gate_q, gated16, segs, (const float*) far_part, far);
     check("gqa decode attention/merge");
 }
 
 template <int HD>
 void launch_window(const float* q, const uint16_t* kc, const uint16_t* vc, int n_head, int n_kv, const Range& r, int T,
                    float* scratch, int n_chunks, float* out, cudaStream_t s, KvInt8 q8 = {}, const float* gate_q = nullptr,
-                   uint16_t* gated16 = nullptr, KvFar far_kv = {}) {
+                   uint16_t* gated16 = nullptr, KvFar far_kv = {}, const KittyPages* kitty = nullptr) {
     DecSegs segs;
     segs.row0[1] = T;
     segs.kc[0] = (const __half*) kc;
@@ -681,7 +694,7 @@ void launch_window(const float* q, const uint16_t* kc, const uint16_t* vc, int n
     segs.q8[0] = q8;
     segs.far_kv[0] = far_kv;
     segs.r[0] = r;
-    launch_segs<HD>(q, n_head, n_kv, segs, scratch, n_chunks, out, s, gate_q, gated16);
+    launch_segs<HD>(q, n_head, n_kv, segs, scratch, n_chunks, out, s, gate_q, gated16, false, kitty);
 }
 
 __device__ __forceinline__ void mma16832_u8s8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
@@ -740,7 +753,7 @@ template <int W>
 __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
                                                               const __half* __restrict__ vc, int n_head, int n_kv,
                                                               int64_t pos0, int64_t T, float* __restrict__ out, KvFar far_kv,
-                                                              int64_t cs) {
+                                                              int64_t cs, const float* __restrict__ far_part) {
     // log2(e) / sqrt(W)
     constexpr float kScaleW = 1.4426950408889634f / (W == 256 ? 16.0f : W == 128 ? 11.313708498984760f : 8.0f);
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -771,6 +784,28 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
 #pragma unroll
     for (int n = 0; n < W / 8; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
     float m_a = kNeg, m_b = kNeg, l_a = 0.0f, l_b = 0.0f;
+    if (far_part) {   // the far tier's pages first (one slot a row and head, log2 units): the cells continue its online softmax
+        if (pos_a < T) {
+            const float* f = far_part + (pos_a * n_head + head_a) * (W + 2);
+            m_a = f[0];
+            l_a = tq == 0 ? f[1] : 0.0f;   // l is summed over the quad at the end
+#pragma unroll
+            for (int n = 0; n < W / 8; ++n) {
+                o[n][0] = f[2 + n * 8 + tq * 2];
+                o[n][1] = f[3 + n * 8 + tq * 2];
+            }
+        }
+        if (pos_b < T) {
+            const float* f = far_part + (pos_b * n_head + head_b) * (W + 2);
+            m_b = f[0];
+            l_b = tq == 0 ? f[1] : 0.0f;
+#pragma unroll
+            for (int n = 0; n < W / 8; ++n) {
+                o[n][2] = f[2 + n * 8 + tq * 2];
+                o[n][3] = f[3 + n * 8 + tq * 2];
+            }
+        }
+    }
     const int n_tiles = (int) ((cells + PBN - 1) / PBN);
 
     for (int ti = 0; ti < n_tiles; ++ti) {
@@ -1570,17 +1605,18 @@ void kv4_to_int8(const KvInt8& f4, const KvInt8& out, int64_t cells, int n_kv, v
     check("kv4_to_int8");
 }
 
-size_t gqa_decode_scratch_floats(int64_t max_cells, int T, int n_head, int head_dim) {
+size_t gqa_decode_scratch_floats(int64_t max_cells, int T, int n_head, int head_dim, int far_splits) {
     const int64_t chunks = (max_cells + CHUNK - 1) / CHUNK + 1;
-    return (size_t) T * n_head * decode_splits(chunks) * (head_dim + 2);
+    return (size_t) T * n_head * (decode_splits(chunks) + far_splits) * (head_dim + 2);
 }
 
 void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int T, float* scratch, int64_t max_cells, float* out, void* stream,
                      const int32_t* pos_dev, KvInt8 q8, const float* gate_q, uint16_t* gated16, KvFar far_kv,
-                     const uint32_t* tree_mask, int head_dim) {
+                     const uint32_t* tree_mask, int head_dim, const KittyPages* kitty) {
     if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || pos0 + T > max_cells ||
-        (head_dim != 256 && ((head_dim != 128 && head_dim != 64) || q8.k != nullptr))) {
+        (head_dim != 256 && ((head_dim != 128 && head_dim != 64) || q8.k != nullptr)) ||
+        (kitty && kitty->splits > 0 && (head_dim == 256 || q8.k != nullptr))) {
         basalt::log::error("basalt", "gqa_decode_attn: invalid arguments");
         std::exit(1);
     }
@@ -1592,10 +1628,10 @@ void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
     if (head_dim == 128)
         launch_window<128>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q,
-                           gated16, far_kv);
+                           gated16, far_kv, kitty);
     else if (head_dim == 64)
         launch_window<64>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q,
-                          gated16, far_kv);
+                          gated16, far_kv, kitty);
     else
         launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q,
                            gated16, far_kv);
@@ -1650,7 +1686,7 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
         run(decode_mma_kernel<128, false, false, 1, DevDecSegs>);
         check("gqa decode attention dev");
         launch_pdl(decode_merge_kernel<128, DevDecSegs>, dim3((unsigned) n_head, (unsigned) rows), dim3(128), 0, s,
-                   (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
+                   (const float*) scratch, n_head, gx, out, gate_q, gated16, segs, (const float*) nullptr, 0);
         check("gqa decode attention/merge dev");
         return;
     }
@@ -1658,7 +1694,7 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
         run(decode_mma_kernel<64, false, false, 1, DevDecSegs>);
         check("gqa decode attention dev");
         launch_pdl(decode_merge_kernel<64, DevDecSegs>, dim3((unsigned) n_head, (unsigned) rows), dim3(64), 0, s,
-                   (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
+                   (const float*) scratch, n_head, gx, out, gate_q, gated16, segs, (const float*) nullptr, 0);
         check("gqa decode attention/merge dev");
         return;
     }
@@ -1667,7 +1703,7 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
     else run(decode_mma_kernel<256, false, false, 1, DevDecSegs>);
     check("gqa decode attention dev");
     launch_pdl(decode_merge_kernel<256, DevDecSegs>, dim3((unsigned) n_head, (unsigned) rows), dim3(256), 0, s,
-               (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
+               (const float*) scratch, n_head, gx, out, gate_q, gated16, segs, (const float*) nullptr, 0);
     check("gqa decode attention/merge dev");
 }
 
@@ -1774,7 +1810,7 @@ namespace {
 // the fp16 cache's prompt kernel at head width W, its shared memory raised once per device
 template <int W>
 void launch_prompt_f16(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int64_t pos0,
-                       int64_t T, float* out, KvFar far_kv, int64_t cs, cudaStream_t st) {
+                       int64_t T, float* out, KvFar far_kv, int64_t cs, cudaStream_t st, const float* far_part = nullptr) {
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
     const int dev = opt_in_device();
     if (!raised[dev].load(std::memory_order_acquire)) {
@@ -1788,14 +1824,18 @@ void launch_prompt_f16(const float* q, const uint16_t* k_cache, const uint16_t* 
     const int pb = PROWS / (n_head / n_kv);
     const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
     prompt_f16_kernel<W><<<grid, PNW * 32, sizeof(PromptSmem16<W>), st>>>(q, (const __half*) k_cache, (const __half*) v_cache,
-                                                                           n_head, n_kv, pos0, T, out, far_kv, cs);
+                                                                           n_head, n_kv, pos0, T, out, far_kv, cs, far_part);
 }
 }  // namespace
 
 void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int64_t T, float* out, void* stream, KvInt8 q8, float* split_scratch, size_t split_floats,
-                     KvFar far_kv, int head_dim) {
+                     KvFar far_kv, int head_dim, const KittyPages* kitty, float* kitty_scratch, int64_t kitty_rows) {
     if (T <= 0) return;
+    if (kitty && kitty->splits > 0 && (head_dim == 256 || q8.k != nullptr || kitty_scratch == nullptr)) {
+        basalt::log::error("basalt", "gqa_prompt_attn: the far tier is read with the fp16 cache at widths 64 and 128, with its scratch");
+        std::exit(1);
+    }
     if (n_kv < 1 || n_head % n_kv || n_head / n_kv > PROWS || pos0 + T > INT32_MAX || q8.fp4 ||
         (head_dim != 256 && ((head_dim != 128 && head_dim != 64) || q8.k != nullptr))) {
         basalt::log::error("basalt", "gqa_prompt_attn: unsupported head layout or cell count (an NVFP4 cache: kv4_to_int8 first)");
@@ -1809,6 +1849,22 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         if (p.warps == 4) launch_prompt_i8<4, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
         else if (p.splits == 1) launch_prompt_i8<8, false>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, st, far_kv);
         else launch_prompt_i8<8, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, p.splits, split_scratch, st, far_kv);
+    } else if (kitty && kitty->splits > 0) {
+        // the far tier: each part's rows attend to the pages first (one slot a row and head), then to the cells on top
+        KittyPages one = *kitty;
+        one.splits = 1;
+        const float sc = 1.4426950408889634f / sqrtf((float) head_dim);
+        const int64_t step = kitty_rows > 0 ? kitty_rows : T, row = (int64_t) n_head * head_dim;
+        for (int64_t r0 = 0; r0 < T; r0 += step) {
+            const int64_t n = std::min(step, T - r0);
+            kitty_attn_partials(q + r0 * row, (int) n, n_head, n_kv, head_dim, sc, one, kitty_scratch, 1, 0, st);
+            if (head_dim == 128)
+                launch_prompt_f16<128>(q + r0 * row, k_cache, v_cache, n_head, n_kv, pos0 + r0, n, out + r0 * row, far_kv, q8.cs, st,
+                                       kitty_scratch);
+            else
+                launch_prompt_f16<64>(q + r0 * row, k_cache, v_cache, n_head, n_kv, pos0 + r0, n, out + r0 * row, far_kv, q8.cs, st,
+                                      kitty_scratch);
+        }
     } else if (head_dim == 128) {
         launch_prompt_f16<128>(q, k_cache, v_cache, n_head, n_kv, pos0, T, out, far_kv, q8.cs, st);
     } else if (head_dim == 64) {

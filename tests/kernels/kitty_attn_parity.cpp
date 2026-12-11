@@ -3,6 +3,7 @@
 // partials merged on the host. The layouts of the decoder models: 32/8 and 24/8 and 12/2 heads at width 128, 32/8 and 14/2
 // at 64, with and without boosted channels; windows of 1 to 40 rows. Exit 77 without a GPU.
 #include "basalt/kernels/kitty.hpp"
+#include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/kitty_attn.hpp"
 
 #include <cuda_runtime.h>
@@ -131,6 +132,132 @@ int run(int nh, int nkv, int hd, bool boost, int rows, int pages, int splits) {
     return ok ? 0 : 1;
 }
 
+// The whole call: positions [0, F) as Kitty pages (their cells off the card: NaN, never read), [F, N) as exact fp16 cells.
+// A decode window of W rows at the end and a prompt chunk over [F, N) (in parts of 50 rows) against the reference over
+// the decoded pages and the exact cells each row sees.
+int run_combined(int nh, int nkv, int hd, bool boost) {
+    std::mt19937 rng((unsigned) (nh * 17 + hd + (boost ? 5 : 0)));
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const kt::Layout L = kt::layout(hd, boost ? kt::boost(hd) : 0);
+    const int pages = 3, F = pages * kt::kPage, H = 140, N = F + H, W = 4, G = nh / nkv;
+    const int64_t cap = N + 64;
+    std::vector<float> k((size_t) N * nkv * hd), v(k.size());
+    for (auto& x : k) x = nd(rng);
+    for (auto& x : v) x = nd(rng);
+    // the pages: slot = page, blocks [slot][kv head]
+    std::vector<uint8_t> pool((size_t) pages * nkv * L.size);
+    std::vector<float> rk(k), rv(v);   // what the reference reads: the pages decoded, the cells as fp16
+    for (int pg = 0; pg < pages; ++pg)
+        for (int h = 0; h < nkv; ++h) {
+            std::vector<float> pk((size_t) kt::kPage * hd), pv(pk.size()), dk(pk.size()), dv(pk.size());
+            for (int r = 0; r < kt::kPage; ++r)
+                for (int c = 0; c < hd; ++c) {
+                    pk[(size_t) r * hd + c] = k[(((size_t) pg * kt::kPage + r) * nkv + h) * hd + c];
+                    pv[(size_t) r * hd + c] = v[(((size_t) pg * kt::kPage + r) * nkv + h) * hd + c];
+                }
+            uint8_t* blk = pool.data() + ((size_t) pg * nkv + h) * L.size;
+            kt::encode_block(L, pk.data(), hd, pv.data(), hd, 0, kt::kPage, blk);
+            kt::decode_block(L, blk, 0, kt::kPage, dk.data(), dv.data());
+            for (int r = 0; r < kt::kPage; ++r)
+                for (int c = 0; c < hd; ++c) {
+                    rk[(((size_t) pg * kt::kPage + r) * nkv + h) * hd + c] = dk[(size_t) r * hd + c];
+                    rv[(((size_t) pg * kt::kPage + r) * nkv + h) * hd + c] = dv[(size_t) r * hd + c];
+                }
+        }
+    std::vector<uint16_t> kc((size_t) cap * nkv * hd, 0x7E00), vc(kc.size(), 0x7E00);   // NaN where no cell is
+    for (size_t i = (size_t) F * nkv * hd; i < (size_t) N * nkv * hd; ++i) {
+        kc[i] = kt::float_to_half(k[i]);
+        vc[i] = kt::float_to_half(v[i]);
+        rk[i] = kt::half_to_float(kc[i]);
+        rv[i] = kt::half_to_float(vc[i]);
+    }
+    std::vector<uint8_t> res((size_t) (cap + 63) / 64, 1);
+    for (int b = 0; b < F / 64; ++b) res[(size_t) b] = 0;
+    std::vector<int32_t> list(1 + pages);
+    list[0] = pages;
+    for (int i = 0; i < pages; ++i) list[(size_t) 1 + i] = i;
+    std::vector<float> q((size_t) H * nh * hd);
+    for (auto& x : q) x = nd(rng);
+
+    uint16_t *d_kc = dev<uint16_t>(kc.size()), *d_vc = dev<uint16_t>(vc.size());
+    uint8_t *d_pool = dev<uint8_t>(pool.size()), *d_res = dev<uint8_t>(res.size());
+    int32_t* d_list = dev<int32_t>(list.size());
+    float *d_q = dev<float>(q.size()), *d_out = dev<float>(q.size());
+    const int splits = 2;
+    float* d_scr = dev<float>(basalt::kernels::gqa_decode_scratch_floats(cap, W, nh, hd, splits));
+    float* d_ks = dev<float>((size_t) 50 * nh * (hd + 2));
+    cudaMemcpy(d_kc, kc.data(), kc.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_vc, vc.data(), vc.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_pool, pool.data(), pool.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_res, res.data(), res.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_list, list.data(), list.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_q, q.data(), q.size() * 4, cudaMemcpyHostToDevice);
+    basalt::kernels::KvFar paged;
+    paged.res = d_res;
+    paged.res_shift = 6;
+    basalt::kernels::KittyPages kp;
+    kp.pool = d_pool;
+    kp.list = d_list;
+    kp.cap = pages;
+    kp.splits = splits;
+    kp.n_boost = L.n_boost;
+    const auto ref = [&](const float* qr, int64_t last, double* o) {   // one row: pages and cells up to position last
+        for (int h = 0; h < nh; ++h) {
+            const int kvh = h / G;
+            std::vector<double> sc((size_t) last + 1);
+            double mx = -1e300;
+            for (int64_t c = 0; c <= last; ++c) {
+                double d = 0;
+                for (int i = 0; i < hd; ++i) d += (double) qr[(size_t) h * hd + i] * rk[((size_t) c * nkv + kvh) * hd + i];
+                sc[(size_t) c] = d / std::sqrt((double) hd);
+                mx = std::max(mx, sc[(size_t) c]);
+            }
+            double l = 0;
+            for (auto& x : sc) l += (x = std::exp(x - mx));
+            for (int i = 0; i < hd; ++i) {
+                double a = 0;
+                for (int64_t c = 0; c <= last; ++c) a += sc[(size_t) c] * rv[((size_t) c * nkv + kvh) * hd + i];
+                o[(size_t) h * hd + i] = a / l;
+            }
+        }
+    };
+    std::vector<double> o((size_t) nh * hd);
+    // decode: the last W rows (positions N - W ..), queries q rows H - W ..
+    basalt::kernels::gqa_decode_attn(d_q + (size_t) (H - W) * nh * hd, d_kc, d_vc, nh, nkv, N - W, W, d_scr, cap, d_out, nullptr,
+                                     nullptr, {}, nullptr, nullptr, paged, nullptr, hd, &kp);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        std::printf("decode failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+        return 1;
+    }
+    std::vector<float> out((size_t) W * nh * hd);
+    cudaMemcpy(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost);
+    double ed = 0;
+    for (int t = 0; t < W; ++t) {
+        ref(q.data() + (size_t) (H - W + t) * nh * hd, N - W + t, o.data());
+        for (int i = 0; i < nh * hd; ++i) ed = std::max(ed, std::fabs(out[(size_t) t * nh * hd + i] - o[(size_t) i]));
+    }
+    // the prompt chunk over [F, N) in parts of 50 rows
+    basalt::kernels::gqa_prompt_attn(d_q, d_kc, d_vc, nh, nkv, F, H, d_out, nullptr, {}, nullptr, 0, paged, hd, &kp, d_ks, 50);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        std::printf("prompt failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+        return 1;
+    }
+    out.resize((size_t) H * nh * hd);
+    cudaMemcpy(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost);
+    double ep = 0;
+    for (int t = 0; t < H; t += 3) {
+        ref(q.data() + (size_t) t * nh * hd, F + t, o.data());
+        for (int i = 0; i < nh * hd; ++i) ep = std::max(ep, std::fabs(out[(size_t) t * nh * hd + i] - o[(size_t) i]));
+    }
+    for (void* ptr : {(void*) d_kc, (void*) d_vc, (void*) d_pool, (void*) d_res, (void*) d_list, (void*) d_q, (void*) d_out,
+                      (void*) d_scr, (void*) d_ks})
+        cudaFree(ptr);
+    const bool ok = ed < 6e-3 && ep < 8e-3 && !std::isnan(ed) && !std::isnan(ep);
+    std::printf("combined %2d/%d width %3d boost %-3s: decode %.2e, prompt %.2e %s\n", nh, nkv, hd, boost ? "yes" : "no", ed, ep,
+                ok ? "" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main() {
@@ -155,6 +282,11 @@ int main() {
     fails += run(32, 8, 128, true, 40, 4, 1);
     fails += run(32, 8, 128, false, 12, 4, 1);
     fails += run(32, 8, 128, false, 20, 4, 1);
+    // the whole call: pages + cells, decode and prompt
+    fails += run_combined(32, 8, 128, true);
+    fails += run_combined(24, 8, 128, false);
+    fails += run_combined(32, 8, 64, true);
+    fails += run_combined(14, 2, 64, true);
     std::printf("%s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }

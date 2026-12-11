@@ -15,6 +15,8 @@
 //                     summed in fp16 per 32-cell tile.  Online softmax and the output in fp32.
 #pragma once
 
+#include "basalt/kernels/kitty_attn.hpp"
+
 #include "basalt/kernels/kv_k8v5.cuh"
 #include "basalt/kernels/window_segs.hpp"
 
@@ -67,12 +69,16 @@ struct KvFar {
 
 /// Scratch floats gqa_decode_attn needs for up to `max_cells` cells and `T` rows (gqa_window_attn: cells its window
 /// spans plus the window's rows).
-size_t gqa_decode_scratch_floats(int64_t max_cells, int T, int n_head, int head_dim = 256);
+/// far_splits: the Kitty pages' split slots beside them (KittyPages::splits of the calls).
+size_t gqa_decode_scratch_floats(int64_t max_cells, int T, int n_head, int head_dim = 256, int far_splits = 0);
 /// `pos_dev` (optional): pos0 read from the device instead, the grid sized for `max_cells` (a captured window).
 void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int T, float* scratch, int64_t max_cells, float* out, void* stream,
                      const int32_t* pos_dev = nullptr, KvInt8 q8 = {}, const float* gate_q = nullptr,
-                     uint16_t* gated16 = nullptr, KvFar far_kv = {}, const uint32_t* tree_mask = nullptr, int head_dim = 256);
+                     uint16_t* gated16 = nullptr, KvFar far_kv = {}, const uint32_t* tree_mask = nullptr, int head_dim = 256,
+                     const KittyPages* kitty = nullptr);
+/// (kitty: the far tier's pages of this layer (the fp16 cache, widths 64 and 128): their split slots merged with the
+/// cells' splits, so every row also attends to the pages; the cells below the tier's floor are off the card (far_kv.res).)
 /// (gate_q, gated16: also each head's output times sigmoid of its gate, q_full [T][n_head][512]'s second half, as bf16
 /// rows [T][n_head * 256] into gated16 (bitwise attn_gate, then rounded); `out` may then be null.)
 /// One window of each of several sequences (a batch window's segments) in one launch: segment k's rows follow segment
@@ -151,7 +157,10 @@ size_t gqa_prompt_split_floats(int64_t T, int n_head, int splits);
 /// `split_scratch` (optional, `split_floats` floats): lets an int8-cache launch split its cells over more blocks.
 void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int64_t T, float* out, void* stream, KvInt8 q8 = {}, float* split_scratch = nullptr,
-                     size_t split_floats = 0, KvFar far_kv = {}, int head_dim = 256);
+                     size_t split_floats = 0, KvFar far_kv = {}, int head_dim = 256, const KittyPages* kitty = nullptr,
+                     float* kitty_scratch = nullptr, int64_t kitty_rows = 0);
+/// (kitty: the far tier's pages, the fp16 cache at widths 64 and 128: the rows in parts of kitty_rows, each part's pages
+/// attended first into kitty_scratch (kitty_rows x n_head x (head_dim + 2) floats), the part's cells after on top.)
 /// (head_dim 128: the fp16 cache only; the int8, NVFP4 and K8V5 caches are 256 wide.)
 /// The prompt chunk's form on an int8 cache: BF16 queries and BF16 output rows (the same arithmetic; the output rounded once).
 void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0, int64_t T, uint16_t* out, void* stream,
