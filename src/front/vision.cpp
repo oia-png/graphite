@@ -145,7 +145,7 @@ Vision::~Vision() {
     fs::remove_all(dir_, ec);
 }
 
-bool Vision::read(const Json& part, std::string& bytes, std::string& err) {
+bool Vision::read(const Json& part, std::string& bytes, std::string& err, bool local) {
     // the source as a data: URL, an http(s) URL or a local path (OpenAI, Responses and Anthropic shapes)
     std::string src;
     const std::string type = part.get_string("type");
@@ -170,6 +170,10 @@ bool Vision::read(const Json& part, std::string& bytes, std::string& err) {
         err = "images by http(s) URL are not read by the native front yet; send the image as a data: URL";
         return false;
     } else {
+        if (!local) {   // a remote client names no file of this machine (serve/engine/image_source.py)
+            err = "an image must be a data: URL; a local file path is read only for requests from this machine";
+            return false;
+        }
         std::string path = src.rfind("file://", 0) == 0 ? src.substr(7) : src;
         if (path.size() > 2 && path[0] == '/' && path[2] == ':') path = path.substr(1);   // file:///C:/...
         if (!read_file(path, bytes)) {

@@ -25,7 +25,8 @@ public:
     Vision();
     ~Vision();
     /// An image part's bytes (OpenAI image_url, input_image, Anthropic image source); false with `err`.
-    bool read(const Json& part, std::string& bytes, std::string& err);
+    /// `local`: the request is from this machine (serve/security.py remote_reason); only then is a local path read.
+    bool read(const Json& part, std::string& bytes, std::string& err, bool local = true);
     /// The request's images through the engine's encoder (`engine` must be idle): the joined embeddings file and each
     /// image's token count. False with `err` (a refused image is the client's fault: `request_fault`).
     bool encode(Engine& engine, const std::vector<std::string>& images, std::string& path, std::vector<int64_t>& counts,

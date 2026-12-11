@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <string>
 #include <vector>
@@ -58,9 +59,9 @@ private:
     void json_reply(http::Response& res, int status, const Json& body);
     void error_reply(http::Response& res, int status, const std::string& message, const char* type = "invalid_request_error");
     void completions(const http::Request& req, http::Response& res, const Json& body);
-    void chat(http::Response& res, const Json& body);
-    void messages(http::Response& res, const Json& body, bool count_only);
-    void responses(http::Response& res, const Json& body);
+    void chat(const http::Request& req, http::Response& res, const Json& body);
+    void messages(const http::Request& req, http::Response& res, const Json& body, bool count_only);
+    void responses(const http::Request& req, http::Response& res, const Json& body);
     // template messages, tools and keywords as the prompt (the server's default effort applied; Qwen4's encoder or the template)
     bool render_messages(const Json& messages, const Json& tools, Json kwargs, std::string& prompt, std::string& err, Json* tools_out,
                          Json* kwargs_out, std::vector<std::pair<size_t, size_t>>* plain);
@@ -101,6 +102,7 @@ private:
     bool images_ = false;              // the engine encodes images (--vision)
     bool eos_merged_ = false;
     std::string template_src_;
+    std::set<std::string> host_names_;   // the names this server answers to without an API key (DNS-rebinding check)
     // the request the solo engine runs, and the last one (serve/service.py status, slot_last, last_timings)
     struct Live {
         bool busy = false;

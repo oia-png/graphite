@@ -1122,6 +1122,169 @@ bool anthropic_to_template(const Json& req, bool think_unasked, Json& messages, 
     return true;
 }
 
+namespace {
+
+// ---- who may use the server without an API key (serve/security.py)
+
+const char* const LOOPBACK_NAMES[] = {"localhost", "127.0.0.1", "::1"};
+
+// an environment variable, empty when unset
+std::string env_value(const char* name) {
+#ifdef _WIN32
+    char* v = nullptr;
+    size_t n = 0;
+    if (_dupenv_s(&v, &n, name) != 0 || v == nullptr) return {};
+    std::string out(v);
+    std::free(v);
+    return out;
+#else
+    const char* v = std::getenv(name);
+    return v ? v : "";
+#endif
+}
+
+std::string lower(std::string s) {
+    for (char& c : s) c = (char) std::tolower((unsigned char) c);
+    return s;
+}
+
+std::string trim(const std::string& s) {
+    const size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
+    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+}
+
+// the lowercase name of a Host header or an origin's host[:port] ("[::1]:8095" -> "::1"); "" when malformed (host_name)
+std::string host_name(const std::string& value) {
+    std::string v = lower(trim(value));
+    if (!v.empty() && v[0] == '[') {
+        const size_t close = v.find(']');
+        if (close == std::string::npos) return "";
+        const std::string name = v.substr(1, close - 1), rest = v.substr(close + 1);
+        if (rest.empty() || (rest[0] == ':' && rest.size() > 1 && rest.find_first_not_of("0123456789", 1) == std::string::npos)) return name;
+        return "";
+    }
+    const size_t colons = (size_t) std::count(v.begin(), v.end(), ':');
+    if (colons == 1) {
+        const size_t c = v.find(':');
+        const std::string port = v.substr(c + 1);
+        if (port.empty() || port.find_first_not_of("0123456789") != std::string::npos) return "";
+        v = v.substr(0, c);
+    } else if (colons > 1) {
+        return v;   // a bare IPv6 address
+    }
+    while (!v.empty() && v.back() == '.') v.pop_back();
+    if (v.empty()) return "";
+    for (const char c : v)
+        if (!std::isalnum((unsigned char) c) && c != '-' && c != '.' && c != '_') return "";
+    return v;
+}
+
+bool is_ipv4(const std::string& s) {
+    int parts = 0;
+    size_t i = 0;
+    while (i <= s.size()) {
+        size_t j = s.find('.', i);
+        if (j == std::string::npos) j = s.size();
+        const std::string p = s.substr(i, j - i);
+        if (p.empty() || p.size() > 3 || p.find_first_not_of("0123456789") != std::string::npos || std::atoi(p.c_str()) > 255) return false;
+        ++parts;
+        i = j + 1;
+        if (j == s.size()) break;
+    }
+    return parts == 4;
+}
+
+bool is_ip(const std::string& s) {
+    if (is_ipv4(s)) return true;
+    if (s.find(':') == std::string::npos) return false;
+    for (const char c : s)
+        if (!std::isxdigit((unsigned char) c) && c != ':' && c != '.') return false;
+    return true;
+}
+
+bool name_in(const std::string& name, const std::set<std::string>& names) {
+    if (names.count(name)) return true;
+    for (const std::string& n : names)
+        if (!n.empty() && n[0] == '.' && ((name.size() >= n.size() && name.compare(name.size() - n.size(), n.size(), n) == 0) || name == n.substr(1)))
+            return true;
+    return false;
+}
+
+// 127.0.0.0/8, ::1 or an IPv4-mapped ::ffff:127.x (loopback_peer)
+bool loopback_peer(std::string a) {
+    a = lower(a);
+    if (a == "::1") return true;
+    if (a.rfind("::ffff:", 0) == 0) a = a.substr(7);
+    return is_ipv4(a) && a.rfind("127.", 0) == 0;
+}
+
+// DNS-rebinding check (host_allowed): only known names pass, since a rebinding page carries its own site's name in
+// Host; IPs, "*.localhost" and a missing Host pass too
+bool host_allowed(const std::string* host, const std::set<std::string>& names) {
+    if (!host || trim(*host).empty()) return true;
+    const std::string name = host_name(*host);
+    return !name.empty() && (is_ip(name) || name == "localhost" || (name.size() > 10 && name.compare(name.size() - 10, 10, ".localhost") == 0) ||
+                             name_in(name, names));
+}
+
+// whether an Origin may use the model without an API key (origin_allowed): this server's own page, a known name on
+// any port; no IP passes on trust, "null" fails; non-http(s) schemes pass (no web site can send them)
+bool origin_allowed(const std::string& origin_in, const std::string* host, const std::set<std::string>& names) {
+    std::string origin = trim(origin_in);
+    while (!origin.empty() && origin.back() == '/') origin.pop_back();
+    const std::string low = lower(origin);
+    const size_t sep = low.find("://");
+    if (sep == std::string::npos || sep == 0) return false;
+    const std::string scheme = low.substr(0, sep), rest = low.substr(sep + 3);
+    if (scheme != "http" && scheme != "https") return true;
+    if (host && rest == lower(trim(*host))) return true;
+    const std::string name = host_name(rest);
+    if (name.empty()) return false;
+    for (const char* n : LOOPBACK_NAMES)
+        if (name == n) return true;
+    return (name.size() > 10 && name.compare(name.size() - 10, 10, ".localhost") == 0) || name_in(name, names);
+}
+
+bool json_content_type(const http::Request& req) {
+    const std::string* ct = req.header("content-type");
+    if (!ct) return false;
+    const size_t semi = ct->find(';');
+    return lower(trim(ct->substr(0, semi))) == "application/json";
+}
+
+// "" when a request is provably from this machine, else why not (remote_reason): only the socket peer makes a
+// request local; a proxy's forwarding headers, a Host that is not a loopback name, an Origin or a Fetch Metadata value
+// other than none make it remote
+std::string remote_reason(const http::Request& req) {
+    if (req.peer.empty()) return "no-peer";
+    if (!loopback_peer(req.peer)) return "peer";
+    static const char* const forwarding[] = {"forwarded", "via", "x-real-ip", "x-client-ip", "client-ip", "true-client-ip", "x-cluster-client-ip",
+                                             "cf-connecting-ip", "fastly-client-ip", "x-originating-ip", "x-remote-ip", "x-remote-addr", "x-host",
+                                             "x-proxyuser-ip", "wl-proxy-client-ip", "proxy-connection"};
+    static const char* const prefixes[] = {"x-forwarded-", "x-original-", "x-envoy-", "x-amzn-", "x-azure-", "x-appengine-", "cf-", "tailscale-"};
+    int hosts = 0;
+    std::string host;
+    for (const auto& [k0, v] : req.headers) {
+        std::string k = k0;
+        std::replace(k.begin(), k.end(), '_', '-');
+        for (const char* f : forwarding)
+            if (k == f) return "forwarded";
+        for (const char* p : prefixes)
+            if (k.rfind(p, 0) == 0) return "forwarded";
+        if (k == "host") {
+            ++hosts;
+            host = v;
+        }
+        if (k == "origin") return "origin";
+        if (k == "sec-fetch-site" && lower(trim(v)) != "none") return "origin";
+    }
+    const std::string name = host_name(host);
+    if (hosts != 1 || !(name == "localhost" || loopback_peer(name) || name == "0.0.0.0" || name == "::")) return "host";
+    return "";
+}
+
+}  // namespace
+
 bool Front::start(const FrontConfig& cfg, std::string& err) {
     cfg_ = cfg;
     if (!vocab_.load_pack(cfg.pack, err)) return false;
@@ -1186,6 +1349,21 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
         return false;
     }
     started_at_ = now_f();
+    // every non-IP name this server answers to (serve/security.py host_names_for)
+    {
+        const std::string bind = host_name(cfg.host);
+        for (const char* n : LOOPBACK_NAMES) host_names_.insert(n);
+        if (!bind.empty() && bind != "0.0.0.0" && bind != "::") host_names_.insert(bind);
+        if (bind != "localhost" && bind != "127.0.0.1" && bind != "::1") {
+            std::string pc = env_value("COMPUTERNAME");
+            if (pc.empty()) pc = env_value("HOSTNAME");
+            if (!pc.empty()) {
+                host_names_.insert(lower(pc));
+                host_names_.insert(lower(pc) + ".local");
+            }
+            host_names_.insert("host.docker.internal");
+        }
+    }
     if (has_template) template_src_.assign((const char*) tbytes.data(), tbytes.size());
     for (size_t i = 0; i + 1 < cfg.engine_args.size(); ++i)
         if (cfg.engine_args[i] == "--max-context") configured_ctx_ = std::atoll(cfg.engine_args[i + 1].c_str());
@@ -2161,7 +2339,7 @@ void request_budget(const Json& body, bool& explicit_budget, int64_t& req_budget
 
 }  // namespace
 
-void Front::chat(http::Response& res, const Json& body_in) {
+void Front::chat(const http::Request& req, http::Response& res, const Json& body_in) {
     const Json body = with_defaults(body_in, cfg_.sampling_defaults);
     if (const Json* n = body.get("n"); n && !(n->is_int() && n->as_int() == 1)) return error_reply(res, 400, "n: only 1 choice per request");
     std::string err;
@@ -2186,7 +2364,7 @@ void Front::chat(http::Response& res, const Json& body_in) {
     if (!job.spec.is_null() && !job.thinking && qwen4_) job.spec["think"] = false;   // thinking off: the grammar never opens a think block
     for (const Json& part : image_parts.items()) {
         std::string bytes;
-        if (!vision_.read(part, bytes, err)) return error_reply(res, 400, err);
+        if (!vision_.read(part, bytes, err, remote_reason(req).empty())) return error_reply(res, 400, err);
         job.images.push_back(std::move(bytes));
     }
     if (!logprobs_of(body, job.top_lp, err)) return error_reply(res, 400, err);   // before the load, as serve/handler.py checks it
@@ -2393,7 +2571,7 @@ void Front::chat(http::Response& res, const Json& body_in) {
 // ---- Anthropic Messages (serve/handler.py _anthropic, serve/api/anthropic.py): the request read by
 // anthropic_to_template, the shared run, its output as Messages events (streamed) or the message they build
 
-void Front::messages(http::Response& res, const Json& body_in, bool count_only) {
+void Front::messages(const http::Request& req, http::Response& res, const Json& body_in, bool count_only) {
     const Json body = with_defaults(body_in, cfg_.sampling_defaults);
     std::string err;
     ChatJob job;
@@ -2449,7 +2627,7 @@ void Front::messages(http::Response& res, const Json& body_in, bool count_only) 
     if (!logprobs_of(body, job.top_lp, err)) return error_reply(res, 400, err);   // Basalt's logprobs, as Chat Completions takes them
     for (const Json& part : image_parts.items()) {
         std::string bytes;
-        if (!vision_.read(part, bytes, err)) return error_reply(res, 400, err);
+        if (!vision_.read(part, bytes, err, remote_reason(req).empty())) return error_reply(res, 400, err);
         job.images.push_back(std::move(bytes));
     }
     if (std::string lerr; !ensure_engine(lerr)) return error_reply(res, 503, lerr, "server_error");
@@ -3524,7 +3702,7 @@ struct Assembler {
 
 }  // namespace
 
-void Front::responses(http::Response& res, const Json& body_in) {
+void Front::responses(const http::Request& req, http::Response& res, const Json& body_in) {
     const Json body = with_defaults(body_in, cfg_.sampling_defaults);
     RespError re;
     const auto refuse = [&](const RespError& e) { json_reply(res, e.status, e.body()); };
@@ -3596,7 +3774,7 @@ void Front::responses(http::Response& res, const Json& body_in) {
     // the images, in prompt order (the parts the content kept)
     for (const Json& part : image_parts.items()) {
         std::string bytes;
-        if (!vision_.read(part, bytes, err)) {
+        if (!vision_.read(part, bytes, err, remote_reason(req).empty())) {
             re.set(err, "input");
             return refuse(re);
         }
@@ -3718,6 +3896,16 @@ void Front::responses(http::Response& res, const Json& body_in) {
 }
 
 void Front::handle(const http::Request& req, http::Response& res) {
+    // without an API key: the DNS-rebinding check on Host (serve/handler.py parse_request)
+    if (cfg_.api_key.empty() && !host_allowed(req.header("host"), host_names_)) {
+        const std::string host = req.header("host") ? *req.header("host") : "";
+        std::fprintf(stderr, "[front] error: refused Host '%s' from %s (--api-key KEY)\n", host.c_str(), req.peer.c_str());
+        Json e = Json::object();
+        e["error"] = Json::object();
+        e["error"]["type"] = "forbidden";
+        e["error"]["message"] = "Host '" + host + "' is not allowed (DNS rebinding protection); start the server with --api-key KEY";
+        return json_reply(res, 403, e);
+    }
     if (!cfg_.api_key.empty() && req.method != "OPTIONS" && req.path != "/health") {
         const std::string* auth = req.header("authorization");
         const std::string* xkey = req.header("x-api-key");
@@ -3777,6 +3965,30 @@ void Front::handle(const http::Request& req, http::Response& res) {
         return error_reply(res, 404, "no route " + path);
     }
     if (req.method != "POST") return error_reply(res, 405, "method not allowed");
+    // without an API key, another site's page may not use the model (_foreign_page): its Origin must be allowed, and a
+    // request with an Origin sends JSON; the controls only from the server's own page (_own_page)
+    const std::string* origin = req.header("origin");
+    if ((path.rfind("/v1/", 0) == 0 || path == "/tokenize" || path == "/detokenize") && cfg_.api_key.empty() && origin && !origin->empty()) {
+        if (!origin_allowed(*origin, req.header("host"), host_names_)) {
+            std::fprintf(stderr, "[front] error: refused a request from web page '%s' (--api-key KEY)\n", origin->c_str());
+            Json e = Json::object();
+            e["error"] = Json::object();
+            e["error"]["type"] = "forbidden";
+            e["error"]["message"] = "web pages of " + *origin + " may not use this server without an API key; start the server with --api-key KEY";
+            return json_reply(res, 403, e);
+        }
+        if (!json_content_type(req)) return error_reply(res, 415, "send application/json");
+    }
+    if (path == "/unload" || path == "/load") {
+        if (!json_content_type(req)) return error_reply(res, 415, "send application/json");
+        if (origin && !trim(*origin).empty()) {
+            std::string o = lower(trim(*origin));
+            while (!o.empty() && o.back() == '/') o.pop_back();
+            const std::string host = req.header("host") ? lower(trim(*req.header("host"))) : "";
+            const bool same = !host.empty() && (o == "http://" + host || o == "https://" + host);
+            if (!same) return error_reply(res, 403, "the model can be loaded or unloaded only from the server's own page", "forbidden");
+        }
+    }
     if (path == "/unload") {   // between requests (serve/handler.py): 409 while one runs
         Json out = Json::object();
         const std::string r = unload_engine();
@@ -3823,11 +4035,11 @@ void Front::handle(const http::Request& req, http::Response& res) {
     }
     if (path == "/apply-template") return apply_template(res, body);
     if (path == "/v1/completions" || path == "/completions") return completions(req, res, body);
-    if (path == "/v1/chat/completions" || path == "/chat/completions") return chat(res, body);
+    if (path == "/v1/chat/completions" || path == "/chat/completions") return chat(req, res, body);
     // Anthropic clients add /v1/messages to their base URL themselves: /v1/v1/messages is the same route
-    if (path == "/v1/messages" || path == "/v1/v1/messages") return messages(res, body, false);
-    if (path == "/v1/responses") return responses(res, body);
-    if (path == "/v1/messages/count_tokens" || path == "/v1/v1/messages/count_tokens") return messages(res, body, true);
+    if (path == "/v1/messages" || path == "/v1/v1/messages") return messages(req, res, body, false);
+    if (path == "/v1/responses") return responses(req, res, body);
+    if (path == "/v1/messages/count_tokens" || path == "/v1/v1/messages/count_tokens") return messages(req, res, body, true);
     return error_reply(res, 404, "no route " + path);
 }
 
