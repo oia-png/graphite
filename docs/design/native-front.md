@@ -90,7 +90,15 @@ items, keys, values, format`; globals `raise_exception, strftime_now, range, nam
 | Chat run | one run for every API: passes over one reply, the thinking budget and its wrap-up, a thinking loop ended, an end inside the thinking closed, forced calls (`tool_choice`), the grammar (tools, JSON formats), stop strings, logprobs by channel, `logit_bias`, images (the engine's encoder), the reply started once the prompt is counted |
 | APIs | `/v1/chat/completions`, `/v1/completions`, `/v1/messages` (+ `count_tokens`), `/v1/responses`, `/tokenize`, `/detokenize` |
 
-Not yet: answer-now, the batch slots (BGEN) and the router (one model, one request at a time), `/metrics` and the
-stats page with its feeds, documents (PDF text), http(s) image URLs and EXIF rotation, KoboldCpp routes,
-sleep/park/idle unload, `grammar`/`grammar_schema` (GBNF) requests, other dialects. The differential run against the Python
-front with a live engine (chat, tools, streams, logprobs, Messages, Responses) decides when `basalt serve` switches.
+Also: answer now (`/v1/answer_now`, requests named in `X-Request-Id`), idle unload, the Host/Origin checks, Ctrl+C
+sending the engine QUIT. Tests without a GPU: `front_mock_engine` (tests/front/mock_engine.cpp) stands in for the engine
+with a scripted reply, so the whole path (chat, Messages, Responses, tools, logprobs, budgets, answer now, stop strings,
+unload) runs on the CPU.
+
+Not yet: the batch slots (BGEN) and the router (one model, one request at a time), `/metrics` and the stats page with
+its feeds, documents (PDF text), http(s) image URLs and EXIF rotation, KoboldCpp routes, sleep/park, `grammar` /
+`grammar_schema` (GBNF) requests, other dialects. Known differences from the Python front: a turn-end marker the model
+writes inside a quote ends the reply (Python continues it), the thinking budget and answer now stop the engine at once
+(Python lets it stop within 32 tokens), a request registers for answer now when its run starts (Python: before the
+load). The differential run against the Python front with a live engine (chat, tools, streams, logprobs, Messages,
+Responses) decides when `basalt serve` switches.
