@@ -23,6 +23,8 @@
 #include <atomic>
 #include <initializer_list>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 namespace basalt::dense {
@@ -1281,14 +1283,43 @@ bool chunk_finish(Model& m, SessionState& st, int T, int64_t pos, std::string& e
                      pos3 != nullptr ? mtp_pos3.data() : nullptr);
 }
 
+// BASALT_DUMP_HIDDEN=<file> (experiments: drafters keyed on the model's state): every prompt chunk's final hidden rows,
+// after the output norm, appended to the file as {int64 first position, int32 rows, int32 width} and rows x width BF16.
+// The prompt's last token runs as a decode window, so its row is not among them.
+std::FILE* hidden_dump() {
+    static std::FILE* f = [] {
+        const char* p = std::getenv("BASALT_DUMP_HIDDEN");
+        return p && *p ? std::fopen(p, "ab") : nullptr;
+    }();
+    return f;
+}
+void dump_hidden(Model& m, SessionState& st, int T, int64_t pos) {
+    std::FILE* f = hidden_dump();
+    ChunkScratch& b = m.cs;
+    const int H = m.g.n_embd;
+    const cudaStream_t s = st.stream;
+    kernels::rms_norm_rows(residual(b), m.w.out_norm, b.xn, T, H, m.g.eps, s);
+    kernels::to_bf16(b.xn, reinterpret_cast<uint16_t*>(b.tmp), (int64_t) T * H, s);
+    std::vector<uint16_t> host((size_t) T * H);
+    cudaMemcpyAsync(host.data(), b.tmp, host.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, s);
+    cudaStreamSynchronize(s);
+    const int32_t th[2] = {T, H};
+    std::fwrite(&pos, sizeof pos, 1, f);
+    std::fwrite(th, sizeof th, 1, f);
+    std::fwrite(host.data(), sizeof(uint16_t), host.size(), f);
+    std::fflush(f);
+}
+
 bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, int64_t pos,
                    const int32_t* pos3, std::string& err, bool paced) {
     if (m.split) return split_chunk(m, st, tokens, rows, T, pos, pos3, err);
     if (!m.ensure_chunk(err)) return false;
     chunk_start(m, st, tokens, rows, T, pos3);
     const BlockDrafter* taps = m.o.drafter == Drafter::Block ? &m.w.dflash : nullptr;
-    if (!paced) {
-        chunk_layers(m, st, T, pos, 0, m.g.n_layers, taps);
+    const bool dump = hidden_dump() != nullptr;   // the last layer's FFN then runs too
+    if (!paced || dump) {
+        chunk_layers(m, st, T, pos, 0, m.g.n_layers, taps, dump);
+        if (dump) dump_hidden(m, st, T, pos);
     } else {
         constexpr int kSlice = 2;   // layers a slice launches
         for (int l0 = 0, i = 0; l0 < m.g.n_layers; l0 += kSlice, ++i) {
