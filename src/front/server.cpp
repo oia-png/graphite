@@ -751,26 +751,197 @@ void Front::chat(http::Response& res, const Json& body_in) {
         send(chunk(d, nullptr));
     }
     Detokenizer detok(vocab_);
-    int64_t prompt_tokens = 0, generated = 0;
+    int64_t prompt_tokens = 0, generated = 0;   // generated: the reply's tokens, the closes the server writes included
     std::string finish = "length";
-    GenDone done;
-    bool err_request = false;
-    const bool ok = engine_.generate(g, [&](const GenEvent& e) {
-        if (e.kind == GenEvent::Kind::Counted) prompt_tokens = e.a;
-        if (e.kind == GenEvent::Kind::Heartbeat) {
-            if (res.client_gone() || (stream && !res.sse_comment("keep-alive"))) gone = true;
+    GenDone done, first_done;
+    double decode_ms = 0;
+    int64_t decoded = 0;
+    bool have_first = false, err_request = false;
+    // The thinking's budget (serve/service.py reasoning_budget, answer_budget): the request's, else the server's, and
+    // limited so the answer keeps its room; the wrap-up written at the limit comes out of the thinking's share.
+    const std::string close_text = qwen4_ ? "</think>" : thinks_ ? "\n</think>\n\n" : "";
+    const std::string wrap_text = qwen4_ ? "\n\nI have thought about this long enough; time to give my answer.</think>" : "";
+    int64_t req_budget = 0;
+    bool explicit_budget = false;
+    for (const char* k : {"reasoning_budget_tokens", "thinking_budget_tokens", "reasoning_budget"})
+        if (const Json* v = body.get(k); v && !v->is_null() && req_budget == 0 && !explicit_budget) {
+            explicit_budget = true;
+            req_budget = v->is_number() ? v->as_int() : 0;
+        }
+    if (!explicit_budget)
+        if (const Json* th = body.get("thinking"); th && th->is_object() && th->get("budget_tokens") && !th->get("budget_tokens")->is_null()) {
+            explicit_budget = true;
+            req_budget = th->get_int("budget_tokens");
+        }
+    const auto tokens_of = [&](const std::string& t) {
+        std::vector<int32_t> ids;
+        std::string e2;
+        vocab_.encode(t, true, ids, e2);
+        return ids;
+    };
+    const int64_t wrap_cost = wrap_text.empty() ? 0 : (int64_t) tokens_of(wrap_text).size();
+    const auto reserve_of = [&](int64_t cap) -> int64_t {
+        if (cfg_.answer_room < 0) return cap < 32 ? 0 : std::min(std::max<int64_t>(512, cap / 4), cap / 2);
+        if (cfg_.answer_room > 0) return std::min<int64_t>(cfg_.answer_room, cap - 1);
+        return 0;
+    };
+    const auto wrap_fits = [&](int64_t cap) { return cap - reserve_of(cap) - wrap_cost >= 1; };
+    const auto budget_for = [&](int64_t cap) -> int64_t {
+        int64_t b = explicit_budget ? (req_budget > 0 ? req_budget : 0) : (cfg_.reasoning_budget_tokens > 0 ? cfg_.reasoning_budget_tokens : 0);
+        const int64_t reserve = reserve_of(cap);
+        if (!reserve || (explicit_budget && req_budget <= 0)) return b;
+        int64_t room = cap - reserve;
+        if (wrap_fits(cap)) room -= wrap_cost;
+        if (b == 0 || b > room) b = std::max<int64_t>(1, room);
+        return b;
+    };
+    int64_t max_new = g.max_new, budget = 0, thought = 0, run_n = 0, reply_at = -1;
+    int32_t run_id = -1;
+    bool budget_ready = false, closed_early = false;
+    std::vector<int32_t> prompt_ids, reply;   // the prompt as ids (once a pass continues the reply), and the reply so far
+    GenRequest pass = g;
+    bool ok = true;
+    while (true) {
+        if (thinking && !budget_ready && !pass.clip) {
+            budget = budget_for(max_new);
+            budget_ready = true;
+        }
+        int64_t cap = max_new - generated;
+        bool capped = budget > 0 && parser.reasoning() && budget - thought < cap;
+        if (capped) cap = std::max<int64_t>(1, budget - thought);
+        pass.max_new = cap;
+        const int64_t n_pass0 = generated;
+        bool wrap = false, looped = false, ended_thinking = false, resumed = false, broke = false;
+        ok = engine_.generate(pass, [&](const GenEvent& e) {
+            if (e.kind == GenEvent::Kind::Counted) {
+                if (prompt_tokens == 0) prompt_tokens = e.a;
+                if (pass.clip && e.b > 0 && e.b < cap) {   // the context's room cuts the pass's cap and the reply's
+                    max_new = std::min(max_new, n_pass0 + e.b);
+                    cap = e.b;
+                }
+                if (thinking && !budget_ready) {
+                    budget = budget_for(max_new);
+                    budget_ready = true;
+                    capped = budget > 0 && parser.reasoning() && budget - thought >= cap;   // the pass ends on the budget
+                }
+                return true;
+            }
+            if (e.kind == GenEvent::Kind::Heartbeat) {
+                if (res.client_gone() || (stream && !res.sse_comment("keep-alive"))) gone = true;
+                return !gone;
+            }
+            if (e.kind != GenEvent::Kind::Token) return true;
+            const int32_t t = (int32_t) e.a;
+            ++generated;
+            if (std::find(eos_ids_.begin(), eos_ids_.end(), t) != eos_ids_.end()) {
+                if (parser.reasoning() && !closed_early && !parser.holding() && !detok.pending()) {
+                    --generated;   // the end token is not part of the reply: the turn ended inside the thinking
+                    ended_thinking = broke = true;
+                    return false;
+                }
+                finish = "stop";
+                broke = true;
+                return false;
+            }
+            reply.push_back(t);
+            if (parser.reasoning()) {
+                run_n = t == run_id ? run_n + 1 : 1;
+                run_id = t;
+            } else {
+                run_n = 0;
+            }
+            on_events(parser.feed(detok.push(t)));
+            if (stop_hit) {
+                finish = "stop";
+                broke = true;
+                return false;
+            }
+            if (cfg_.thinking_loop_tokens > 0 && run_n >= cfg_.thinking_loop_tokens && parser.reasoning() && !parser.holding() && !detok.pending()) {
+                wrap = looped = broke = true;
+                return false;
+            }
+            if (budget > 0 && parser.reasoning()) {
+                ++thought;
+                if (thought >= budget && !parser.holding() && !detok.pending() && !(capped && generated - n_pass0 >= cap)) {
+                    wrap = broke = true;
+                    return false;
+                }
+            }
             return !gone;
+        }, done, err, err_request);
+        if (!ok) break;
+        if (!have_first) {
+            first_done = done;
+            have_first = true;
         }
-        if (e.kind != GenEvent::Kind::Token) return true;
-        ++generated;
-        if (std::find(eos_ids_.begin(), eos_ids_.end(), (int32_t) e.a) != eos_ids_.end()) {
+        decode_ms += done.decode_ms;
+        decoded += done.generated;
+        if (gone) break;
+        const bool drained = !broke;
+        if (drained && capped && generated - n_pass0 >= cap && generated < max_new) {
+            if (parser.reasoning() && thought >= budget && !parser.holding() && !detok.pending()) wrap = true;   // the budget's last token
+            else resumed = true;   // a split tag or character
+        }
+        if (!(wrap || ended_thinking || resumed)) {
+            if (drained && finish != "stop") finish = done.finish == "stop" ? "stop" : "length";
+            break;
+        }
+        // close the thinking (or go on) and continue: the next pass extends this prompt, so the engine keeps its prefix
+        std::vector<int32_t> extra;
+        if (ended_thinking) {
+            closed_early = true;
+            extra = tokens_of(close_text);
+            if (max_new - generated - (int64_t) extra.size() < 1) {
+                finish = "stop";
+                break;
+            }
+            std::printf("[front] the model ended while thinking, closing it for an answer\n");
+        } else if (wrap) {
+            budget = 0;
+            const std::string close = looped || wrap_text.empty() ? close_text : wrap_text;
+            extra = tokens_of(close);
+            if (close != close_text && (max_new - generated - (int64_t) extra.size() < 1 || !wrap_fits(max_new))) extra = tokens_of(close_text);
+            if (max_new - generated - (int64_t) extra.size() < 1) break;   // no room to answer: length
+            if (looped) std::printf("[front] thinking repeated one token %lld times, ending it\n", (long long) run_n);
+            else std::printf("[front] thinking budget reached (%lld tokens), wrapping up\n", (long long) thought);
+        }
+        std::fflush(stdout);
+        for (const int32_t t : extra) {
+            ++generated;
+            reply.push_back(t);
+            on_events(parser.feed(detok.push(t)));
+        }
+        if (stop_hit) {
             finish = "stop";
-            return false;
+            break;
         }
-        on_events(parser.feed(detok.push((int32_t) e.a)));
-        if (stop_hit) finish = "stop";
-        return !gone && !stop_hit;
-    }, done, err, err_request);
+        if (prompt_ids.empty()) {
+            std::string e2;
+            if (g.use_text) {
+                if (!vocab_.encode_spans(g.text, g.plain, prompt_ids, e2)) {
+                    ok = false;
+                    err = "the prompt could not be tokenized: " + e2;
+                    break;
+                }
+            } else {
+                prompt_ids = g.ids;
+            }
+        }
+        if (reply_at < 0) reply_at = (int64_t) prompt_ids.size();
+        pass = g;
+        pass.use_text = false;
+        pass.clip = false;
+        pass.ids = prompt_ids;
+        pass.ids.insert(pass.ids.end(), reply.begin(), reply.end());
+        pass.keys.emplace_back("reply", std::to_string(reply_at));   // no turn checkpoint inside this reply
+    }
+    if (have_first) {   // the request's figures: the first pass read the prompt, every pass decoded
+        const GenDone last = done;
+        done = first_done;
+        done.decode_ms = decode_ms;
+        done.generated = decoded;
+        done.finish = last.finish;
+    }
     if (!ok) {
         if (stream) {
             Json e = Json::object();
@@ -794,7 +965,6 @@ void Front::chat(http::Response& res, const Json& body_in) {
                 send(chunk(d, nullptr));
             }
         }
-        if (finish != "stop") finish = done.finish == "stop" ? "stop" : "length";
     }
     if (prompt_tokens == 0) prompt_tokens = done.prompt;
     // a call whose final event never came was cut off: not "tool_calls"

@@ -28,6 +28,9 @@ struct FrontConfig {
     std::string api_key;              ///< empty: none
     Json sampling_defaults = Json::object();   ///< the config's sampling (temperature, top_p, ...) under each request's
     std::string reasoning_effort;     ///< the config's default effort, for a request that names none
+    int thinking_loop_tokens = 256;   ///< one token repeated this often in the thinking ends it (0: off)
+    int answer_room = -1;             ///< tokens of a thinking reply's cap kept for its answer (-1: auto, 0: none)
+    int64_t reasoning_budget_tokens = 0;   ///< the default thinking budget (0: none)
 };
 
 /// A config file (version 2) as the front's settings: server host and port, the first model, its options and engine

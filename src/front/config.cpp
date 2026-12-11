@@ -148,6 +148,9 @@ bool load_config(const std::string& path, FrontConfig& cfg, std::string& err) {
                                       : n == "frequency-penalty" ? "frequency_penalty" : n == "repetition-penalty" ? "repetition_penalty"
                                       : n == "penalty-last-n" ? "penalty_last_n" : n] = v;
             else if (n == "reasoning-effort" && v.is_string()) cfg.reasoning_effort = v.str();
+            else if (n == "thinking-loop-tokens" && v.is_number()) cfg.thinking_loop_tokens = (int) v.as_int();
+            else if (n == "answer-room") cfg.answer_room = v.is_string() && v.str() == "auto" ? -1 : (int) v.as_int();
+            else if (n == "reasoning-budget-tokens" && v.is_number()) cfg.reasoning_budget_tokens = v.as_int();
             else if (n == "vision" && v.is_string() && v.str() == "dynamic") cfg.engine_args.push_back("--vision");   // the engine's own encoder
             else if (n == "vision" && (v.is_null() || (v.is_string() && v.str() == "off"))) {
             }

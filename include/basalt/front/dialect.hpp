@@ -37,6 +37,10 @@ public:
     virtual ~OutputParser() = default;
     virtual std::vector<Event> feed(const std::string& delta) = 0;
     virtual std::vector<Event> finish() = 0;
+    /// The reply is in its thinking now.
+    virtual bool reasoning() const = 0;
+    /// Text is held back (a split tag): not a clean point to close the thinking.
+    virtual bool holding() const = 0;
 };
 
 /// serve/models/decoder.py DecoderParser: state reasoning, content or call.
@@ -45,6 +49,8 @@ public:
     DecoderParser(bool thinking, bool tools, bool stream_tools, bool llama);
     std::vector<Event> feed(const std::string& delta) override;
     std::vector<Event> finish() override;
+    bool reasoning() const override { return state_ == S::Reasoning; }
+    bool holding() const override { return !buf_.empty(); }
 
 private:
     bool step(std::vector<Event>& out, bool final);
@@ -82,6 +88,8 @@ public:
     QwenParser(bool thinking, const Json& tools, bool stream_tools, bool trim_newlines = true, bool call_in_reasoning = true);
     std::vector<Event> feed(const std::string& delta) override { return feed_final(delta, false); }
     std::vector<Event> finish() override;
+    bool reasoning() const override { return state_ == S::Reasoning; }
+    bool holding() const override { return !buf_.empty(); }
 
 private:
     std::vector<Event> feed_final(const std::string& delta, bool final);
