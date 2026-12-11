@@ -1441,7 +1441,7 @@ bool Front::load_engine(std::string& err) {
     args.insert(args.end(), cfg_.engine_args.begin(), cfg_.engine_args.end());
     const double t0 = now_f();
     if (!engine_.start(cfg_.engine_exe, args, cfg_.engine_log, err)) return false;
-    ctx_ = ctx_.load();
+    ctx_ = engine_.context();
     if (!eos_merged_) {   // the first load, before any request reads them
         for (const int32_t id : engine_.eos_ids())
             if (std::find(eos_ids_.begin(), eos_ids_.end(), id) == eos_ids_.end()) eos_ids_.push_back(id);
@@ -2183,6 +2183,11 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
     std::vector<int32_t> prompt_ids, reply;   // the prompt as ids (once a pass continues the reply), and the reply so far
     GenRequest pass = g;
     bool ok = true;
+    // a prompt of ids is counted already (the engine says PT only for text): the reply starts now
+    if (!g.use_text && !ensure_begun((int64_t) g.ids.size())) {
+        o.gone = true;
+        return o;
+    }
     while (true) {
         if (thinking && !budget_ready && !pass.clip) {
             budget = budget_for(max_new);
