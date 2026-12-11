@@ -198,9 +198,9 @@ bool Engine::generate(const GenRequest& r, const std::function<bool(const GenEve
     } else {
         std::string ids;
         for (size_t i = 0; i < r.ids.size(); ++i) ids += (i ? "," : "") + std::to_string(r.ids[i]);
-        const std::string head = r.embeddings.empty() ? "GEN " : "GENI ";
+        const std::string cmd = r.embeddings.empty() ? "GEN " : "GENI ";
         const std::string emb = r.embeddings.empty() ? "" : " " + r.embeddings;
-        if (!send_line(head + std::to_string(r.max_new) + keys + emb + " " + ids + "\n")) {
+        if (!send_line(cmd + std::to_string(r.max_new) + keys + emb + " " + ids + "\n")) {
             err = "the engine is gone";
             return false;
         }
@@ -263,6 +263,7 @@ bool Engine::generate(const GenRequest& r, const std::function<bool(const GenEve
             const auto f = split_ws(line);
             lp = GenEvent{};
             lp.has_logprob = f.size() >= 3;
+            lp.a = f.size() >= 2 ? std::atoll(f[1].c_str()) : -1;   // the pick it is for
             if (lp.has_logprob) lp.logprob = std::atof(f[2].c_str());
             for (size_t i = 3; i < f.size(); ++i) {
                 const size_t c = f[i].find(':');
@@ -272,10 +273,11 @@ bool Engine::generate(const GenRequest& r, const std::function<bool(const GenEve
             continue;
         }
         if (starts(line, "T ")) {
-            e = have_lp ? lp : GenEvent{};
+            const int64_t id = std::atoll(line.c_str() + 2);
+            e = have_lp && lp.a == id ? lp : GenEvent{};   // a P line for another id is not this pick's (logprobs.py token)
             have_lp = false;
             e.kind = GenEvent::Kind::Token;
-            e.a = std::atoll(line.c_str() + 2);
+            e.a = id;
         } else if (starts(line, "PT ")) {
             const auto f = split_ws(line);
             e.kind = GenEvent::Kind::Counted;
