@@ -14,6 +14,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -56,12 +58,13 @@ public:
     void handle(const http::Request& req, http::Response& res);
 
 private:
-    void json_reply(http::Response& res, int status, const Json& body);
+    void json_reply(http::Response& res, int status, const Json& body, const http::Headers& extra = {});
     void error_reply(http::Response& res, int status, const std::string& message, const char* type = "invalid_request_error");
     void completions(const http::Request& req, http::Response& res, const Json& body);
     void chat(const http::Request& req, http::Response& res, const Json& body);
     void messages(const http::Request& req, http::Response& res, const Json& body, bool count_only);
     void responses(const http::Request& req, http::Response& res, const Json& body);
+    void answer_now(const http::Request& req, http::Response& res, const Json& body);
     // template messages, tools and keywords as the prompt (the server's default effort applied; Qwen4's encoder or the template)
     bool render_messages(const Json& messages, const Json& tools, Json kwargs, std::string& prompt, std::string& err, Json* tools_out,
                          Json* kwargs_out, std::vector<std::pair<size_t, size_t>>* plain);
@@ -102,6 +105,18 @@ private:
     bool images_ = false;              // the engine encodes images (--vision)
     bool eos_merged_ = false;
     std::string template_src_;
+    // the requests running or waiting, for answer now (serve/live.py): by id, and the ids of the last ones that finished
+    struct LiveReq {
+        std::string id, client_id, session;
+        std::string state = "queued";   // queued, prompt, thinking, answering
+        bool thinking = true;
+        uint64_t seq = 0;   // the order requests came in (a session's newest)
+        std::atomic<bool> answer_now{false};
+    };
+    uint64_t reqs_seq_ = 0;
+    std::mutex reqs_mu_;
+    std::map<std::string, std::shared_ptr<LiveReq>> reqs_;
+    std::vector<std::pair<std::string, std::string>> finished_;   // (id or client id, request id), oldest first
     std::set<std::string> host_names_;   // the names this server answers to without an API key (DNS-rebinding check)
     // the request the solo engine runs, and the last one (serve/service.py status, slot_last, last_timings)
     struct Live {

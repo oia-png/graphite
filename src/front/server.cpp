@@ -1245,6 +1245,22 @@ bool origin_allowed(const std::string& origin_in, const std::string* host, const
     return (name.size() > 10 && name.compare(name.size() - 10, 10, ".localhost") == 0) || name_in(name, names);
 }
 
+// the conversation a request belongs to (serve/handler.py _session_id): a client's session header, else session_id
+std::string session_of(const http::Request& req, const Json& body) {
+    static const char* const headers[] = {"x-opencode-session-id", "x-opencode-session", "x-llm-flow-id", "x-claude-code-session-id",
+                                          "x-session-id", "x-session-affinity", "x-grok-conv-id", "x-grok-session-id"};
+    for (const char* h : headers)
+        if (const std::string* v = req.header(h); v && !trim(*v).empty()) return trim(*v);
+    const Json* v = body.get("session_id");
+    return v && v->is_string() ? v->str() : "";
+}
+
+// the client's own id of one request (x-client-request-id), for answer now
+std::string client_id_of(const http::Request& req) {
+    const std::string* v = req.header("x-client-request-id");
+    return v ? trim(*v).substr(0, 256) : "";
+}
+
 bool json_content_type(const http::Request& req) {
     const std::string* ct = req.header("content-type");
     if (!ct) return false;
@@ -1700,7 +1716,9 @@ void Front::stop() {
     engine_.close(300000);
 }
 
-void Front::json_reply(http::Response& res, int status, const Json& body) { res.send(status, "application/json", body.dump()); }
+void Front::json_reply(http::Response& res, int status, const Json& body, const http::Headers& extra) {
+    res.send(status, "application/json", body.dump(), extra);
+}
 
 void Front::error_reply(http::Response& res, int status, const std::string& message, const char* type) {
     Json e = Json::object();
@@ -1908,6 +1926,7 @@ struct Front::ChatJob {
     bool explicit_budget = false;     // the request named a thinking budget
     int64_t req_budget = 0;
     bool stream = false;
+    std::string id, client_id, session;   // the response id, the client's x-client-request-id, the conversation (answer now)
 };
 
 struct Front::ChatSink {
@@ -1989,8 +2008,36 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
             sink.event(ev);
         }
     };
+    // the live request, for answer now (serve/live.py): queued until it has the engine
+    auto live = std::make_shared<LiveReq>();
+    live->id = job.id;
+    live->client_id = job.client_id;
+    live->session = job.session;
+    live->thinking = thinking;
+    const auto set_state = [&](const char* st) {
+        std::lock_guard<std::mutex> lk(reqs_mu_);
+        live->state = st;
+    };
+    if (!job.id.empty()) {
+        std::lock_guard<std::mutex> lk(reqs_mu_);
+        live->seq = ++reqs_seq_;
+        reqs_[job.id] = live;
+    }
+    const auto unregister = [&] {
+        if (job.id.empty()) return;
+        std::lock_guard<std::mutex> lk(reqs_mu_);
+        reqs_.erase(job.id);
+        for (const std::string& key : {job.id, job.client_id}) {
+            if (key.empty()) continue;
+            finished_.erase(std::remove_if(finished_.begin(), finished_.end(), [&](const auto& f) { return f.first == key; }), finished_.end());
+            finished_.emplace_back(key, job.id);
+        }
+        while (finished_.size() > 1024) finished_.erase(finished_.begin());
+    };
+    ScopeExit<decltype(unregister)> live_registered{unregister};
     std::lock_guard<std::mutex> lk(gen_mu_);
     if (std::string lerr; !engine_.alive() && !ensure_engine(lerr)) return fail(503, lerr);
+    set_state("prompt");
     begin_live(job.api, job.want);
     Json live_t;
     const auto live_end = [&] { end_live(live_t); };
@@ -2122,7 +2169,7 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
         if (capped) cap = std::max<int64_t>(1, budget - thought);
         pass.max_new = cap;
         const int64_t n_pass0 = generated;
-        bool wrap = false, looped = false, ended_thinking = false, resumed = false, broke = false, opens = false;
+        bool wrap = false, looped = false, ended_thinking = false, resumed = false, broke = false, opens = false, asked = false;
         ok = run_gen(pass, [&](const GenEvent& e) {
             if (e.kind == GenEvent::Kind::Counted) {
                 if (prompt_tokens == 0) prompt_tokens = e.a;
@@ -2188,6 +2235,11 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
                     return false;
                 }
             }
+            set_state(parser.reasoning() ? "thinking" : "answering");
+            if (live->answer_now.load() && parser.reasoning() && !parser.holding() && !detok.pending()) {   // the client's answer now
+                wrap = asked = broke = true;
+                return false;
+            }
             if (cfg_.thinking_loop_tokens > 0 && run_n >= cfg_.thinking_loop_tokens && parser.reasoning() && !parser.holding() && !detok.pending()) {
                 wrap = looped = broke = true;
                 return false;
@@ -2233,12 +2285,13 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
             std::printf("[front] the model ended while thinking, closing it for an answer\n");
         } else if (wrap) {
             budget = 0;
-            const std::string close = looped || wrap_text.empty() ? close_text : wrap_text;
+            const std::string close = looped || asked || wrap_text.empty() ? close_text : wrap_text;
             extra = tokens_of(close + force);
             if (close != close_text && (max_new - generated - (int64_t) extra.size() < 1 || !wrap_fits(max_new))) extra = tokens_of(close_text + force);
             force.clear();
             if (max_new - generated - (int64_t) extra.size() < 1) break;   // no room to answer: length
-            if (looped) std::printf("[front] thinking repeated one token %lld times, ending it\n", (long long) run_n);
+            if (asked) std::printf("[front] answer now: closing the thinking after %lld tokens\n", (long long) o.reasoning_tokens);
+            else if (looped) std::printf("[front] thinking repeated one token %lld times, ending it\n", (long long) run_n);
             else std::printf("[front] thinking budget reached (%lld tokens), wrapping up\n", (long long) thought);
         } else if (opens) {   // the thinking closed itself: the call opens after the blank line the template puts there
             size_t nl = 0;
@@ -2380,6 +2433,10 @@ void Front::chat(const http::Request& req, http::Response& res, const Json& body
     request_budget(body, job.explicit_budget, job.req_budget);
     const std::string cid = "chatcmpl-" + new_call_id().substr(5);
     const int64_t created = now_s();
+    job.id = cid;
+    job.client_id = client_id_of(req);
+    job.session = session_of(req, body);
+    const http::Headers rid_header{{"X-Request-Id", cid}};   // a chat response names its request (answer now)
     // the entries not yet sent with a chunk, each riding the next one (serve/api/openai.py), and all of them
     std::vector<Json> lp_content, lp_reasoning, all_content, all_reasoning;
     std::map<int, std::vector<Json>> lp_tools, all_tools;
@@ -2417,7 +2474,7 @@ void Front::chat(const http::Request& req, http::Response& res, const Json& body
     };
     sink.begin = [&](int64_t) {
         if (!stream) return true;
-        if (!res.sse_begin()) return false;
+        if (!res.sse_begin(rid_header)) return false;
         Json d = Json::object();
         d["role"] = "assistant";
         d["content"] = "";
@@ -2565,7 +2622,7 @@ void Front::chat(const http::Request& req, http::Response& res, const Json& body
     out["choices"].push_back(choice);
     out["usage"] = usage;
     out["timings"] = o.timings;
-    json_reply(res, 200, out);
+    json_reply(res, 200, out, rid_header);
 }
 
 // ---- Anthropic Messages (serve/handler.py _anthropic, serve/api/anthropic.py): the request read by
@@ -2637,6 +2694,10 @@ void Front::messages(const http::Request& req, http::Response& res, const Json& 
     request_budget(body, job.explicit_budget, job.req_budget);
     const std::string mid = "msg_" + new_call_id().substr(5);
     const int top_lp = job.top_lp;
+    job.id = mid;
+    job.client_id = client_id_of(req);
+    job.session = session_of(req, body);
+    const http::Headers rid_header{{"X-Request-Id", mid}};
 
     // the message the events build (anthropic_collect), for a reply that is not streamed
     Json msg, blocks = Json::array();
@@ -2736,7 +2797,7 @@ void Front::messages(const http::Request& req, http::Response& res, const Json& 
     int64_t input_tokens = 0;
     sink.begin = [&](int64_t prompt_tokens) {
         input_tokens = prompt_tokens;
-        if (stream && !res.sse_begin()) return false;
+        if (stream && !res.sse_begin(rid_header)) return false;
         Json m = Json::object();
         m["id"] = mid;
         m["type"] = "message";
@@ -2857,7 +2918,7 @@ void Front::messages(const http::Request& req, http::Response& res, const Json& 
     if (msg.get("stop_reason") == nullptr || msg.get("stop_reason")->is_null()) msg["stop_reason"] = "end_turn";
     msg["content"] = blocks;
     if (c_lp) msg["logprobs"] = lp_part(c_content, c_reasoning, c_tools);
-    json_reply(res, 200, msg);
+    json_reply(res, 200, msg, rid_header);
 }
 
 // ---- OpenAI Responses (serve/api/responses.py, serve/handler.py _responses), stateless, on the shared run
@@ -3795,6 +3856,11 @@ void Front::responses(const http::Request& req, http::Response& res, const Json&
     job.want = body.get_int("max_output_tokens", 0);
     sampling_keys(body, job.keys);
     request_budget(body, job.explicit_budget, job.req_budget);
+    const std::string rid = new_rid("resp");
+    job.id = rid;
+    job.client_id = client_id_of(req);
+    job.session = session_of(req, body);
+    const http::Headers rid_header{{"X-Request-Id", rid}};
     Assembler asm_;
     asm_.names = names;
     asm_.encrypted = encrypted;
@@ -3803,7 +3869,7 @@ void Front::responses(const http::Request& req, http::Response& res, const Json&
         const Json reasoning = body.get("reasoning") && body.get("reasoning")->is_object() ? *body.get("reasoning") : Json::object();
         Json& r = asm_.response;
         r = Json::object();
-        r["id"] = new_rid("resp");
+        r["id"] = rid;
         r["object"] = "response";
         r["created_at"] = now_s();
         r["status"] = "in_progress";
@@ -3852,7 +3918,7 @@ void Front::responses(const http::Request& req, http::Response& res, const Json&
         return !sink.gone;
     };
     sink.begin = [&](int64_t) {
-        if (stream && !res.sse_begin()) return false;
+        if (stream && !res.sse_begin(rid_header)) return false;
         asm_.start(evs);
         return flush();
     };
@@ -3892,7 +3958,55 @@ void Front::responses(const http::Request& req, http::Response& res, const Json&
         flush();
         return;
     }
-    json_reply(res, 200, asm_.response);
+    json_reply(res, 200, asm_.response, rid_header);
+}
+
+// POST /v1/answer_now (serve/live.py answer_now): a request named by its id (ours or the client's) or its session ends
+// its thinking at the next clean point and answers; a request still waiting or reading its prompt takes it too
+void Front::answer_now(const http::Request& req, http::Response& res, const Json& body) {
+    const Json* rid = body.get("request_id");
+    if (rid && !rid->is_null() && !rid->is_string()) return error_reply(res, 400, "request_id: a string");
+    const std::string id = rid && rid->is_string() ? rid->str() : "";
+    const std::string session = id.empty() ? session_of(req, body) : "";
+    const auto refuse = [&](int status, const char* code, const std::string& msg, const std::string& state) {
+        Json e = Json::object();
+        e["error"] = Json::object();
+        e["error"]["type"] = status == 404 ? "not_found_error" : "invalid_request_error";
+        e["error"]["code"] = code;
+        e["error"]["message"] = msg;
+        if (!state.empty()) e["error"]["state"] = state;
+        json_reply(res, status, e);
+    };
+    if (id.empty() && session.empty()) return refuse(400, "no_target", "name the request: request_id, or session_id (or a session header)", "");
+    std::lock_guard<std::mutex> lk(reqs_mu_);
+    std::shared_ptr<LiveReq> r;
+    const auto newest = [&](const std::function<bool(const LiveReq&)>& match) {
+        std::shared_ptr<LiveReq> best;
+        for (const auto& [k, v] : reqs_)
+            if (match(*v) && (!best || v->seq > best->seq)) best = v;
+        return best;
+    };
+    if (!id.empty()) {
+        const auto it = reqs_.find(id);
+        r = it != reqs_.end() ? it->second : newest([&](const LiveReq& x) { return x.client_id == id; });
+        if (!r) {
+            for (const auto& [key, of] : finished_)
+                if (key == id) return refuse(409, "not_thinking", "request " + of + " has finished", "finished");
+            return refuse(404, "unknown_request", "no running or recent request " + id, "");
+        }
+    } else {
+        r = newest([&](const LiveReq& x) { return x.session == session; });
+        if (!r) return refuse(404, "unknown_session", "no running request in session " + session, "");
+    }
+    const std::string state = r->state;
+    if (!r->thinking) return refuse(409, "not_thinking", "request " + r->id + " runs with thinking off", state);
+    if (state != "queued" && state != "prompt" && state != "thinking") return refuse(409, "not_thinking", "request " + r->id + " is already " + state, state);
+    r->answer_now = true;
+    Json out = Json::object();
+    out["object"] = "answer_now";
+    out["request_id"] = r->id;
+    out["state"] = state;
+    json_reply(res, 200, out);
 }
 
 void Front::handle(const http::Request& req, http::Response& res) {
@@ -4039,6 +4153,7 @@ void Front::handle(const http::Request& req, http::Response& res) {
     // Anthropic clients add /v1/messages to their base URL themselves: /v1/v1/messages is the same route
     if (path == "/v1/messages" || path == "/v1/v1/messages") return messages(req, res, body, false);
     if (path == "/v1/responses") return responses(req, res, body);
+    if (path == "/v1/answer_now") return answer_now(req, res, body);
     if (path == "/v1/messages/count_tokens" || path == "/v1/v1/messages/count_tokens") return messages(req, res, body, true);
     return error_reply(res, 404, "no route " + path);
 }
