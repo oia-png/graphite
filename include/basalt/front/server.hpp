@@ -3,6 +3,7 @@
 // /apply-template and /v1/completions (stream or not). Requests run one at a time on the solo engine.
 #pragma once
 
+#include "basalt/front/dialect.hpp"
 #include "basalt/front/engine.hpp"
 #include "basalt/front/http.hpp"
 #include "basalt/front/jinja.hpp"
@@ -41,8 +42,9 @@ private:
     void json_reply(http::Response& res, int status, const Json& body);
     void error_reply(http::Response& res, int status, const std::string& message, const char* type = "invalid_request_error");
     void completions(const http::Request& req, http::Response& res, const Json& body);
+    void chat(http::Response& res, const Json& body);
     void apply_template(http::Response& res, const Json& body);
-    bool render(const Json& body, std::string& prompt, std::string& err);
+    bool render(const Json& body, std::string& prompt, std::string& err, Json* tools_out = nullptr, Json* kwargs_out = nullptr);
 
     FrontConfig cfg_;
     Engine engine_;
@@ -50,6 +52,7 @@ private:
     jinja::Template tmpl_;
     std::string bos_text_, eos_text_;
     std::vector<int32_t> eos_ids_;
+    bool llama_ = false, thinks_ = false;   // the family: Llama 3 turns and calls; Qwen3 opens a <think> block
     std::mutex gen_mu_;   // the solo engine runs one request at a time
     http::Server server_;
 };

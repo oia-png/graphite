@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <random>
 
@@ -65,6 +66,65 @@ struct StopMatcher {
         return out;
     }
 };
+
+// the request's sampling as the engine reads it (serve/engine/process.py sampling_keys): a temperature of 0 is
+// greedy and not sent, penalties that change nothing are not sent
+void sampling_keys(const Json& body, std::vector<std::pair<std::string, std::string>>& keys) {
+    const auto num = [&](const char* k) -> const Json* {
+        const Json* v = body.get(k);
+        return v && v->is_number() ? v : nullptr;
+    };
+    if (const Json* t = num("temperature"); t && t->as_number() > 0) keys.emplace_back("temperature", py_float(t->as_number()));
+    if (const Json* v = num("top_p")) keys.emplace_back("top_p", py_float(v->as_number()));
+    if (const Json* v = num("top_k"); v && v->as_number() == (double) v->as_int()) keys.emplace_back("top_k", std::to_string(v->as_int()));
+    if (const Json* v = num("min_p")) keys.emplace_back("min_p", py_float(v->as_number()));
+    const Json* rp = num("repetition_penalty");
+    const Json* pf = num("frequency_penalty");
+    const Json* pp = num("presence_penalty");
+    const bool rp_on = rp && rp->as_number() != 1.0, pf_on = pf && pf->as_number() != 0.0, pp_on = pp && pp->as_number() != 0.0;
+    if (rp_on) keys.emplace_back("penalty_repeat", py_float(rp->as_number()));
+    if (pf_on) keys.emplace_back("penalty_freq", py_float(pf->as_number()));
+    if (pp_on) keys.emplace_back("penalty_present", py_float(pp->as_number()));
+    if (rp_on || pf_on || pp_on) {
+        const Json* n = num("penalty_last_n");
+        keys.emplace_back("penalty_last_n", n ? std::to_string(n->as_int()) : "64");
+    }
+    if (const Json* v = num("seed"); v && v->as_number() == (double) v->as_int()) keys.emplace_back("seed", std::to_string(v->as_int()));
+}
+
+std::vector<std::string> stop_list(const Json& body) {
+    std::vector<std::string> out;
+    const Json* s = body.get("stop");
+    if (!s) s = body.get("stop_sequences");
+    if (s && s->is_string() && !s->str().empty()) out.push_back(s->str());
+    else if (s && s->is_array())
+        for (const Json& x : s->items())
+            if (x.is_string() && !x.str().empty()) out.push_back(x.str());
+    return out;
+}
+
+// llama.cpp's timings from the DONE figures (serve/service.py request_timings)
+Json timings_of(const GenDone& d, int64_t prompt_tokens, int64_t generated) {
+    Json t = Json::object();
+    const int64_t cache_n = d.reused, prompt_n = std::max<int64_t>(0, prompt_tokens - cache_n);
+    const int64_t decoded = d.generated > 0 ? d.generated : generated;
+    const auto r1 = [](double x) { return std::round(x * 10) / 10; };
+    const auto r3 = [](double x) { return std::round(x * 1000) / 1000; };
+    t["cache_n"] = cache_n;
+    t["prompt_n"] = prompt_n;
+    t["prompt_ms"] = r1(d.prompt_ms);
+    t["prompt_per_token_ms"] = prompt_n ? Json(r3(d.prompt_ms / prompt_n)) : Json();
+    t["prompt_per_second"] = prompt_n && d.prompt_ms > 0 ? Json(r1(prompt_n / (d.prompt_ms / 1000))) : Json();
+    t["predicted_n"] = generated;
+    t["predicted_ms"] = r1(d.decode_ms);
+    t["predicted_per_token_ms"] = decoded ? Json(r3(d.decode_ms / decoded)) : Json();
+    t["predicted_per_second"] = decoded && d.decode_ms > 0 ? Json(r1(decoded / (d.decode_ms / 1000))) : Json();
+    if (d.fields.size() > 7) {
+        t["draft_n"] = d.drafts_offered;
+        t["draft_n_accepted"] = d.drafts_accepted;
+    }
+    return t;
+}
 
 }  // namespace
 
@@ -192,6 +252,8 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
         }
     }
     std::vector<std::string> stop_texts;
+    llama_ = arch == "llama";
+    thinks_ = arch == "qwen3";
     if (arch == "llama") {
         bos_text_ = "<|begin_of_text|>";
         eos_text_ = "<|eot_id|>";
@@ -240,9 +302,11 @@ void Front::error_reply(http::Response& res, int status, const std::string& mess
     json_reply(res, status, e);
 }
 
-bool Front::render(const Json& body, std::string& prompt, std::string& err) {
+bool Front::render(const Json& body, std::string& prompt, std::string& err, Json* tools_out, Json* kwargs_out) {
     Json messages, tools, kwargs;
     if (!openai_to_template(body, messages, tools, kwargs, err)) return false;
+    if (tools_out) *tools_out = tools;
+    if (kwargs_out) *kwargs_out = kwargs;
     Json vars = Json::object();
     vars["messages"] = messages;
     vars["tools"] = tools;
@@ -272,18 +336,9 @@ void Front::completions(const http::Request& req, http::Response& res, const Jso
     g.clip = want <= 0;
     g.max_new = want > 0 ? want : engine_.context();
     // sampling keys as the Python front sends them (serve/engine/process.py sampling_keys)
-    if (const Json* t = body.get("temperature"); t && t->is_number() && t->as_number() > 0) g.keys.emplace_back("temperature", py_float(t->as_number()));
-    if (const Json* v = body.get("top_p"); v && v->is_number()) g.keys.emplace_back("top_p", py_float(v->as_number()));
-    if (const Json* v = body.get("top_k"); v && v->is_number() && v->as_number() == (double) v->as_int()) g.keys.emplace_back("top_k", std::to_string(v->as_int()));
-    if (const Json* v = body.get("min_p"); v && v->is_number()) g.keys.emplace_back("min_p", py_float(v->as_number()));
-    if (const Json* v = body.get("seed"); v && v->is_number() && v->as_number() == (double) v->as_int()) g.keys.emplace_back("seed", std::to_string(v->as_int()));
+    sampling_keys(body, g.keys);
     StopMatcher stops;
-    if (const Json* s = body.get("stop")) {
-        if (s->is_string() && !s->str().empty()) stops.stops.push_back(s->str());
-        else if (s->is_array())
-            for (const Json& x : s->items())
-                if (x.is_string() && !x.str().empty()) stops.stops.push_back(x.str());
-    }
+    stops.stops = stop_list(body);
     const bool stream = body.get_bool("stream", false);
     const std::string id = random_id("cmpl-");
     const int64_t created = now_s();
@@ -374,6 +429,235 @@ void Front::completions(const http::Request& req, http::Response& res, const Jso
     json_reply(res, 200, out);
 }
 
+void Front::chat(http::Response& res, const Json& body) {
+    if (const Json* n = body.get("n"); n && !(n->is_int() && n->as_int() == 1)) return error_reply(res, 400, "n: only 1 choice per request");
+    std::string prompt, err;
+    Json tools, kwargs;
+    if (!render(body, prompt, err, &tools, &kwargs)) return error_reply(res, 400, err);
+    if (!engine_.alive()) return error_reply(res, 503, "the engine is not running", "server_error");
+    const bool off = kwargs.get("enable_thinking") && kwargs.get("enable_thinking")->is_bool() && !kwargs.get("enable_thinking")->as_bool();
+    const bool thinking = thinks_ && !off;
+    const bool has_tools = tools.is_array() && !tools.empty();
+    const bool stream = body.get_bool("stream", false);
+    bool include_usage = false;
+    if (const Json* so = body.get("stream_options"); so && so->is_object()) include_usage = stream && so->get_bool("include_usage", false);
+    GenRequest g;
+    g.text = prompt;
+    int64_t want = body.get_int("max_completion_tokens", body.get_int("max_tokens", -1));
+    g.clip = want <= 0;
+    g.max_new = want > 0 ? want : engine_.context();
+    sampling_keys(body, g.keys);
+    StopMatcher stops;
+    stops.stops = stop_list(body);
+    DecoderParser parser(thinking, has_tools, stream, llama_);
+    const std::string cid = "chatcmpl-" + new_call_id().substr(5);
+    const int64_t created = now_s();
+    const auto chunk = [&](Json delta, const char* finish) {
+        Json c = Json::object();
+        c["id"] = cid;
+        c["object"] = "chat.completion.chunk";
+        c["created"] = created;
+        c["model"] = cfg_.alias;
+        Json ch = Json::object();
+        ch["index"] = 0;
+        ch["delta"] = std::move(delta);
+        ch["finish_reason"] = finish ? Json(finish) : Json();
+        c["choices"] = Json::array();
+        c["choices"].push_back(ch);
+        return c;
+    };
+    // what the reply builds up (non-stream), and the calls
+    std::string content, reasoning;
+    Json calls = Json::array();
+    int ncalls = 0;
+    std::vector<std::string> streamed, finished;
+    bool gone = false, stop_hit = false;
+    const auto send = [&](const Json& c) {
+        if (stream && !res.sse_data(c.dump())) gone = true;
+        return !gone;
+    };
+    const auto on_events = [&](std::vector<Event> evs) {
+        for (Event& ev : evs) {
+            if (stop_hit) return;
+            Json d = Json::object();
+            switch (ev.kind) {
+            case Event::Kind::Reasoning:
+                if (ev.text.empty()) break;
+                reasoning += ev.text;
+                d["reasoning_content"] = ev.text;
+                send(chunk(d, nullptr));
+                break;
+            case Event::Kind::Content: {
+                if (ev.text.empty()) break;
+                bool hit = false;
+                const std::string text = stops.feed(ev.text, hit);   // stop strings end the answer's text only
+                if (!text.empty()) {
+                    content += text;
+                    d["content"] = text;
+                    send(chunk(d, nullptr));
+                }
+                if (hit) stop_hit = true;
+                break;
+            }
+            case Event::Kind::ToolStart: {
+                streamed.push_back(ev.call.id);
+                Json tc = Json::object();
+                tc["index"] = ncalls++;
+                tc["id"] = ev.call.id;
+                tc["type"] = "function";
+                tc["function"] = Json::object();
+                tc["function"]["name"] = ev.call.name;
+                tc["function"]["arguments"] = "";
+                d["tool_calls"] = Json::array();
+                d["tool_calls"].push_back(tc);
+                send(chunk(d, nullptr));
+                break;
+            }
+            case Event::Kind::ToolArgs: {
+                int idx = 0;
+                for (size_t k = 0; k < streamed.size(); ++k)
+                    if (streamed[k] == ev.call.id) idx = (int) k;
+                Json tc = Json::object();
+                tc["index"] = idx;
+                tc["function"] = Json::object();
+                tc["function"]["arguments"] = ev.text;
+                d["tool_calls"] = Json::array();
+                d["tool_calls"].push_back(tc);
+                send(chunk(d, nullptr));
+                break;
+            }
+            case Event::Kind::ToolCall: {
+                const bool was_streamed = std::find(streamed.begin(), streamed.end(), ev.call.id) != streamed.end();
+                Json fn = Json::object();
+                fn["name"] = ev.call.name;
+                fn["arguments"] = ev.call.arguments.dump_py(false);
+                Json tc = Json::object();
+                tc["id"] = ev.call.id;
+                tc["type"] = "function";
+                tc["function"] = fn;
+                calls.push_back(tc);
+                if (was_streamed) {
+                    finished.push_back(ev.call.id);
+                    break;
+                }
+                Json st = Json::object();
+                st["index"] = ncalls++;
+                st["id"] = ev.call.id;
+                st["type"] = "function";
+                st["function"] = fn;
+                d["tool_calls"] = Json::array();
+                d["tool_calls"].push_back(st);
+                send(chunk(d, nullptr));
+                break;
+            }
+            }
+        }
+    };
+    std::lock_guard<std::mutex> lk(gen_mu_);
+    if (stream) {
+        if (!res.sse_begin()) return;
+        Json d = Json::object();
+        d["role"] = "assistant";
+        d["content"] = "";
+        send(chunk(d, nullptr));
+    }
+    Detokenizer detok(vocab_);
+    int64_t prompt_tokens = 0, generated = 0;
+    std::string finish = "length";
+    GenDone done;
+    bool err_request = false;
+    const bool ok = engine_.generate(g, [&](const GenEvent& e) {
+        if (e.kind == GenEvent::Kind::Counted) prompt_tokens = e.a;
+        if (e.kind == GenEvent::Kind::Heartbeat) {
+            if (res.client_gone() || (stream && !res.sse_comment("keep-alive"))) gone = true;
+            return !gone;
+        }
+        if (e.kind != GenEvent::Kind::Token) return true;
+        ++generated;
+        if (std::find(eos_ids_.begin(), eos_ids_.end(), (int32_t) e.a) != eos_ids_.end()) {
+            finish = "stop";
+            return false;
+        }
+        on_events(parser.feed(detok.push((int32_t) e.a)));
+        if (stop_hit) finish = "stop";
+        return !gone && !stop_hit;
+    }, done, err, err_request);
+    if (!ok) {
+        if (stream) {
+            Json e = Json::object();
+            e["error"] = Json::object();
+            e["error"]["message"] = err;
+            res.sse_data(e.dump());
+            return;
+        }
+        return error_reply(res, err_request ? 400 : 500, err, err_request ? "invalid_request_error" : "server_error");
+    }
+    if (gone) return;
+    if (!stop_hit) {
+        on_events(parser.feed(detok.flush()));
+        on_events(parser.finish());
+        if (!stop_hit) {
+            const std::string rest = stops.flush();
+            if (!rest.empty()) {
+                content += rest;
+                Json d = Json::object();
+                d["content"] = rest;
+                send(chunk(d, nullptr));
+            }
+        }
+        if (finish != "stop") finish = done.finish == "stop" ? "stop" : "length";
+    }
+    if (prompt_tokens == 0) prompt_tokens = done.prompt;
+    // a call whose final event never came was cut off: not "tool_calls"
+    bool whole = ncalls > 0;
+    for (const auto& id : streamed) whole = whole && std::find(finished.begin(), finished.end(), id) != finished.end();
+    const std::string fin = whole && finish == "stop" ? "tool_calls" : finish == "length" ? "length" : "stop";
+    Json usage = Json::object();
+    usage["prompt_tokens"] = prompt_tokens;
+    usage["completion_tokens"] = generated;
+    usage["total_tokens"] = prompt_tokens + generated;
+    usage["prompt_tokens_details"] = Json::object();
+    usage["prompt_tokens_details"]["cached_tokens"] = std::min<int64_t>(done.reused, prompt_tokens);
+    const Json timings = timings_of(done, prompt_tokens, generated);
+    if (stream) {
+        Json last = chunk(Json::object(), fin.c_str());
+        last["usage"] = include_usage ? Json() : usage;
+        last["timings"] = timings;
+        send(last);
+        if (include_usage) {
+            Json u = Json::object();
+            u["id"] = cid;
+            u["object"] = "chat.completion.chunk";
+            u["created"] = created;
+            u["model"] = cfg_.alias;
+            u["choices"] = Json::array();
+            u["usage"] = usage;
+            send(u);
+        }
+        res.sse_data("[DONE]");
+        return;
+    }
+    Json msg = Json::object();
+    msg["role"] = "assistant";
+    msg["content"] = content.empty() ? Json() : Json(content);
+    if (!reasoning.empty()) msg["reasoning_content"] = reasoning;
+    if (!calls.empty()) msg["tool_calls"] = calls;
+    Json out = Json::object();
+    out["id"] = cid;
+    out["object"] = "chat.completion";
+    out["created"] = created;
+    out["model"] = cfg_.alias;
+    Json choice = Json::object();
+    choice["index"] = 0;
+    choice["message"] = msg;
+    choice["finish_reason"] = fin;
+    out["choices"] = Json::array();
+    out["choices"].push_back(choice);
+    out["usage"] = usage;
+    out["timings"] = timings;
+    json_reply(res, 200, out);
+}
+
 void Front::handle(const http::Request& req, http::Response& res) {
     if (!cfg_.api_key.empty() && req.method != "OPTIONS" && req.path != "/health") {
         const std::string* auth = req.header("authorization");
@@ -438,6 +722,7 @@ void Front::handle(const http::Request& req, http::Response& res) {
     }
     if (path == "/apply-template") return apply_template(res, body);
     if (path == "/v1/completions" || path == "/completions") return completions(req, res, body);
+    if (path == "/v1/chat/completions" || path == "/chat/completions") return chat(res, body);
     return error_reply(res, 404, "no route " + path);
 }
 
