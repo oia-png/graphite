@@ -319,7 +319,8 @@ kernels::KvInt8 mtp_cells(const SessionState& st) {
 }
 
 void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64_t pos, cudaStream_t s,
-              kernels::KvInt8 q8 = {}, kernels::KvFar far_kv = {}, const uint32_t* tree_mask = nullptr) {
+              kernels::KvInt8 q8 = {}, kernels::KvFar far_kv = {}, const uint32_t* tree_mask = nullptr,
+              const kernels::KittyPages* kitty = nullptr) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
@@ -334,7 +335,7 @@ void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64
     const bool k5 = q8.k8v5;
     const bool gated = g.attn_gated && on_wg(L.o.type) && !k5;
     kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, m.o.max_context, gated ? nullptr : b.ao, s, b.pos0, q8,
-                             gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv, tree_mask, g.head_dim);
+                             gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv, tree_mask, g.head_dim, kitty);
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
     win_attn_out(m, L, T, s, k5);
 }
@@ -562,7 +563,8 @@ kernels::KvInt8 prompt_cells(Model& m, const kernels::KvInt8& q8, int64_t cells,
 // and v products and the same cache write, without the queries, the attention and the output projection.  `far`: a
 // streamed cache's far cells (the chunk's rows are written there and read from the stage; stage_prefetch has run).
 void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64_t pos, cudaStream_t s,
-                kernels::KvInt8 q8 = {}, bool cells_only = false, kernels::KvFar far_kv = {}) {
+                kernels::KvInt8 q8 = {}, bool cells_only = false, kernels::KvFar far_kv = {},
+                const kernels::KittyPages* kitty = nullptr) {
     const Geometry& g = m.g;
     ChunkScratch& b = m.cs;
     const int H = g.n_embd, AQ = g.n_head * g.head_dim;
@@ -638,9 +640,11 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
     qkv_bias(L, b.qfull, b.k, b.v, T, s);
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, g.rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
                              pos, s, g.head_dim, g.attn_gated, 0, nullptr, q8, far_kv);
+    // the far tier's pages first, in parts of FarTier::kPromptRows rows, their partials in the split scratch (which the
+    // fp16 prompt kernel does not use otherwise)
     kernels::gqa_prompt_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, prompt_cells(m, q8, pos + T, s), b.attn_split,
                              kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits), stage_far(m, far_kv, pos, T, s),
-                             g.head_dim);
+                             g.head_dim, kitty, kitty ? b.attn_split : nullptr, FarTier::kPromptRows);
     if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
     if (!g.attn_gated) {   // plain attention: the output rows as they are
         chunk_residual(m, L.o, b.ao, AQ, T, s);
@@ -867,7 +871,7 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
         } else {
             const int ai = m.attn_index[(size_t) il];
             win_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], st.far_kv[(size_t) ai],
-                     tree ? tree->mask : nullptr);
+                     tree ? tree->mask : nullptr, st.far ? st.far->pages(ai) : nullptr);
         }
         win_ffn(m, L, T, s);
     }, s);
@@ -1225,7 +1229,8 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
             chunk_gdn(m, st, L, m.gdn_index[(size_t) il], T, s);
         } else {
             const int ai = m.attn_index[(size_t) il];
-            chunk_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], unread, st.far_kv[(size_t) ai]);
+            chunk_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], unread, st.far_kv[(size_t) ai],
+                       st.far ? st.far->pages(ai) : nullptr);
             if (!unread) prefetch_from(il + 1);
         }
         if (unread) break;

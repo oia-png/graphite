@@ -153,7 +153,8 @@ __global__ void __launch_bounds__(kN, 2) kitty_attn_kernel(const float* q_all, i
     const int ppc = (n_list + f.splits - 1) / f.splits;
     const int p_begin = min(pc * ppc, n_list), p_end = min(p_begin + ppc, n_list);
     const auto page_block = [&](const int ip) {
-        return f.pool + ((size_t) f.list[1 + ip] * (size_t) n_kv + (size_t) h) * (size_t) L::size;
+        const size_t slot = f.slot_bytes ? (size_t) f.slot_bytes : (size_t) n_kv * (size_t) L::size;
+        return f.pool + (size_t) f.list[1 + ip] * slot + (size_t) h * (size_t) L::size;
     };
     int ip = p_begin;
     if (ip < p_end) load_block<HD, NB>(smem, page_block(ip));
@@ -424,7 +425,27 @@ void launch(const float* q, int rows, int n_head, int n_kv, float c_l2, const Ki
     else go(kitty_attn_kernel<HD, NB, 4>);
 }
 
+template <int HD, int NB>
+void prepare_all() {
+    const int smem = Cfg<HD, NB>::nbytes;
+    cudaFuncSetAttribute(kitty_attn_kernel<HD, NB, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    cudaFuncSetAttribute(kitty_attn_kernel<HD, NB, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    cudaFuncSetAttribute(kitty_attn_kernel<HD, NB, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    cudaFuncSetAttribute(kitty_attn_kernel<HD, NB, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+}
+
 }  // namespace
+
+void kitty_attn_prepare(int head_dim, int n_boost) {
+    if (head_dim == 128) {
+        if (n_boost) prepare_all<128, 32>();
+        else prepare_all<128, 0>();
+    } else if (head_dim == 64) {
+        if (n_boost) prepare_all<64, 16>();
+        else prepare_all<64, 0>();
+    }
+    (void) cudaGetLastError();
+}
 
 void kitty_attn_partials(const float* q, int rows, int n_head, int n_kv, int head_dim, float scale_log2, const KittyPages& pages,
                          float* part, int stride, int s0, void* stream) {

@@ -110,6 +110,9 @@ struct LoadRequest {
     std::string draft_model;          ///< --draft-model: a smaller model's pack whose picks are the drafts (empty: none)
     std::string draft_table;          ///< --draft-table: a Markov table of the model's own text (empty: none)
     std::string draft_gru;            ///< --draft-gru: a GRU drafter of the model (empty: none)
+    int64_t kv_window = 0;            ///< --kv-window: exact cells behind the newest (dense: the far tier beyond; 0 off)
+    int64_t kv_magnifier = 2048;      ///< --kv-magnifier-cells: exact cells under the window
+    std::string kv_archive_dir;       ///< --kv-archive-dir: where the far tier's archive lives (empty: the temp directory)
     float draft_gru_floor = 0.2f;     ///< --draft-gru-floor: its chain stops under this probability
     int drafter_device = -1;          ///< diagnostic: the CUDA device it runs on (-1: the main card)
     std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys

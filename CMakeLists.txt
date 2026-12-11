@@ -451,9 +451,9 @@ endif()
 if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_LLAMA OR BASALT_MODEL_QWEN2 OR BASALT_MODEL_QWEN3)
 # The shared dense stack (gated or plain attention, GDN layers, dense FFN or routed experts): the Qwen3.5 family and the
 # Llama-like decoders run on it
-add_library(dense STATIC src/dense/model.cpp src/dense/forward.cpp src/dense/session.cpp src/dense/stage.cpp)
+add_library(dense STATIC src/dense/model.cpp src/dense/forward.cpp src/dense/session.cpp src/dense/stage.cpp src/dense/far_tier.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
-target_link_libraries(dense PUBLIC model kernels window_gemm mmq prefill_fp4 prefill_fp8 spec spec_gru core warnings ${_gpu_runtime_target})
+target_link_libraries(dense PUBLIC model kernels window_gemm mmq prefill_fp4 prefill_fp8 spec spec_gru kv_kitty core warnings ${_gpu_runtime_target})
 endif()
 
 if(BASALT_MODEL_LLAMA OR BASALT_MODEL_QWEN2 OR BASALT_MODEL_QWEN3)

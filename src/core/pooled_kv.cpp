@@ -26,9 +26,9 @@ bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, in
     return n == 0 || one(host, addr(at), n);
 }
 
-void* PooledKv::add(uint64_t per_cell, int64_t cells, std::string& err) {
+void* PooledKv::add(uint64_t per_cell, int64_t cells, std::string& err, bool step_extents) {
     auto a = std::make_unique<ElasticArray>();
-    if (!a->open(per_cell * (uint64_t) cells, err, 1)) return nullptr;
+    if (!a->open(per_cell * (uint64_t) cells, err, 1, step_extents)) return nullptr;
     void* p = a->data();
     arrays_.push_back(std::move(a));
     cell_.push_back(per_cell);
@@ -36,7 +36,8 @@ void* PooledKv::add(uint64_t per_cell, int64_t cells, std::string& err) {
     return p;
 }
 
-int64_t PooledKv::add_cells(const std::vector<uint64_t>& per_cell, int64_t cells, std::vector<void*>& at, std::string& err) {
+int64_t PooledKv::add_cells(const std::vector<uint64_t>& per_cell, int64_t cells, std::vector<void*>& at, std::string& err,
+                            bool step_extents) {
     std::vector<uint64_t> off;
     uint64_t pos = 0;
     for (const uint64_t c : per_cell) {
@@ -45,7 +46,7 @@ int64_t PooledKv::add_cells(const std::vector<uint64_t>& per_cell, int64_t cells
     }
     at.clear();
     if (pos == 0) return 0;
-    uint8_t* base = static_cast<uint8_t*>(add(pos, cells, err));
+    uint8_t* base = static_cast<uint8_t*>(add(pos, cells, err, step_extents));
     if (!base) return 0;
     if (stride_ == 0) stride_ = (int64_t) pos;
     for (const uint64_t o : off) at.push_back(base + o);
@@ -73,7 +74,7 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     refused = false;
     if (arrays_.empty() || positions <= backed_) return true;
     const std::lock_guard<std::mutex> lk(shared.mu);
-    uint64_t grow = backed_ == 0 ? unmapped_ : 0;
+    uint64_t grow = held_ ? 0 : unmapped_;
     const uint64_t extra = grow;
     for (size_t i = 0; i < arrays_.size(); ++i) grow += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
     if (!shared.pool.take(grow)) {
@@ -91,39 +92,107 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
     }
     if (got + extra < grow) shared.pool.give(grow - got - extra);
     if (!ok) {
-        if (backed_ == 0) shared.pool.give(extra);
+        if (!held_) shared.pool.give(extra);
         refused = true;
         err = "the KV cells could not be mapped (" + err + ")";
         return false;
     }
+    held_ = true;
     backed_ = positions;
     return true;
 }
 
 void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
-    if (arrays_.empty() || positions >= backed_) return;
     if (positions < 0) positions = 0;
+    if (arrays_.empty() || (positions >= backed_ && (positions > 0 || !held_))) return;
+    // the cells below a released front are not backed: a trim into the front keeps no cell
+    const int64_t cells = positions <= front() ? 0 : positions;
     const std::lock_guard<std::mutex> lk(shared.mu);
     uint64_t freed = 0;
     for (size_t i = 0; i < arrays_.size(); ++i) {
-        const uint64_t before = arrays_[i]->backed();
-        arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
-        freed += before - arrays_[i]->backed();
+        const uint64_t before = arrays_[i]->mapped();
+        arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], cell_[i] > 0 ? cells : positions, arrays_[i]->capacity()));
+        freed += before - arrays_[i]->mapped();
     }
-    shared.pool.give(freed + (positions == 0 ? unmapped_ : 0));
-    backed_ = positions;
+    shared.pool.give(freed + (positions == 0 && held_ ? unmapped_ : 0));
+    if (positions == 0) held_ = false;
+    backed_ = std::min(backed_, cells);
+}
+
+void PooledKv::drop_cells(SharedKvPool& shared) {
+    if (arrays_.empty()) return;
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    uint64_t freed = 0;
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        if (cell_[i] == 0) continue;
+        const uint64_t before = arrays_[i]->mapped();
+        arrays_[i]->trim(0);
+        freed += before - arrays_[i]->mapped();
+    }
+    shared.pool.give(freed);
+    backed_ = 0;
+}
+
+void PooledKv::release_front(int64_t positions, SharedKvPool& shared) {
+    if (arrays_.empty() || positions <= 0) return;
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    uint64_t freed = 0;
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        if (cell_[i] == 0) continue;
+        const uint64_t before = arrays_[i]->mapped();
+        arrays_[i]->release_front(std::min<uint64_t>((uint64_t) positions * cell_[i], arrays_[i]->capacity()));
+        freed += before - arrays_[i]->mapped();
+    }
+    shared.pool.give(freed);
+}
+
+bool PooledKv::restore_front(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err) {
+    refused = false;
+    if (arrays_.empty()) return true;
+    if (positions < 0) positions = 0;
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    uint64_t grow = 0;
+    for (size_t i = 0; i < arrays_.size(); ++i)
+        if (cell_[i] > 0) grow += arrays_[i]->front_growth((uint64_t) positions * cell_[i]);
+    if (grow == 0) return true;
+    if (!shared.pool.take(grow)) {
+        refused = true;
+        err = "the KV pool has no room to bring back positions from " + std::to_string((long long) positions);
+        return false;
+    }
+    uint64_t got = 0;
+    bool ok = true;
+    for (size_t i = 0; i < arrays_.size() && ok; ++i) {
+        if (cell_[i] == 0) continue;
+        const uint64_t before = arrays_[i]->mapped();
+        ok = arrays_[i]->restore_front((uint64_t) positions * cell_[i], err, stream);
+        got += arrays_[i]->mapped() - before;
+    }
+    if (got < grow) shared.pool.give(grow - got);
+    if (!ok) {
+        refused = true;
+        err = "the KV cells could not be mapped again (" + err + ")";
+    }
+    return ok;
+}
+
+int64_t PooledKv::front() const {
+    int64_t f = 0;
+    for (size_t i = 0; i < arrays_.size(); ++i)
+        if (cell_[i] > 0) f = std::max<int64_t>(f, (int64_t) (arrays_[i]->front() / cell_[i]));
+    return f;
 }
 
 uint64_t PooledKv::backing() const {
     uint64_t n = 0;
-    for (const auto& a : arrays_) n += a->backed();
+    for (const auto& a : arrays_) n += a->mapped();
     return n;
 }
 
 uint64_t PooledKv::cell_backing() const {
     uint64_t n = 0;
     for (size_t i = 0; i < arrays_.size(); ++i)
-        if (cell_[i] > 0) n += arrays_[i]->backed();
+        if (cell_[i] > 0) n += arrays_[i]->mapped();
     return n;
 }
 
@@ -140,7 +209,7 @@ uint64_t PooledKv::least_backing() const {
 }
 
 uint64_t PooledKv::growth(int64_t positions) const {
-    uint64_t n = backed_ == 0 && positions > 0 ? unmapped_ : 0;
+    uint64_t n = !held_ && positions > 0 ? unmapped_ : 0;
     for (size_t i = 0; i < arrays_.size(); ++i) n += arrays_[i]->growth(want_bytes(cell_[i], fixed_[i], positions, arrays_[i]->capacity()));
     return n;
 }

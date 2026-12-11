@@ -3,6 +3,7 @@
 
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/dense/model.hpp"
+#include "far_tier.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -271,6 +272,8 @@ struct SessionState {
     // per attention layer, with K/V streaming: the cells from Options::kv_resident on, in page-locked host memory
     // (device-mapped); {} without.  kc/vc/kq then hold only the first kv_resident cells
     std::vector<kernels::KvFar> far_kv;
+    // the far tier (Options::far_window): coded pages, the residency map in far_kv[].res
+    std::unique_ptr<FarTier> far;
     void* far_host = nullptr;
     // the row of the window scratch's GDN rows (WindowScratch::rec_qkv ...) where the last window put its rows, until its commit
     int rec_row = 0;

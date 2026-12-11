@@ -145,6 +145,11 @@ struct Options {
     bool lookup = false;
     /// GGUF products of windows of up to 8 rows on MMVQ (forward.cpp on_mmvq); false keeps them on MMQ's 8-row tile.
     bool mmvq = true;
+    /// The far tier (src/dense/far_tier.hpp): positions more than far_window (+ far_mag) cells behind the newest become
+    /// Kitty pages, their cells archived in far_dir and given back to the pool. 0: off. One session, the fp16 cache.
+    int64_t far_window = 0;
+    int64_t far_mag = 2048;
+    std::string far_dir;
     /// A smaller model of the same vocabulary whose greedy picks are the drafts: each session holds a session of it, fed the
     /// tokens this one accepts before it drafts (its own cells, not the pool's).
     Model* draft_model = nullptr;
@@ -189,6 +194,12 @@ using ModelPtr = std::unique_ptr<Model, ModelDeleter>;
 /// The model's shared state: geometry, weights, and what its sessions use one at a time (scratch, the image encoder).
 /// Sessions run one after another on the serving thread; each call leaves its stream idle. The decode windows of several
 /// sessions (at most kWindow rows in all) run as one batch through `ModelSession::decode_batch`.
+/// The positions whose exact cells one conversation holds at most: the whole context, or with the far tier its window, the
+/// magnifier's cells, a prompt chunk and two pages.
+int64_t exact_positions(const Options& o);
+/// The device bytes of the far tier's pages and tables for one conversation of the whole context (0 without it).
+uint64_t far_bytes(const Geometry& g, const Options& o);
+
 ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::string& err);
 /// Once the weights have landed (make_model takes them still to be read): the forms decode windows read made from them
 /// (the block drafter's planes and copies).

@@ -31,13 +31,15 @@ class PooledKv {
 public:
     /// A cache of `per_cell` bytes a position over `cells` positions, reserved on the current device and backed on demand;
     /// its fixed address (null with `err` when the range cannot be reserved).
-    void* add(uint64_t per_cell, int64_t cells, std::string& err);
+    void* add(uint64_t per_cell, int64_t cells, std::string& err, bool step_extents = false);
     /// Caches of `per_cell[i]` bytes a position over `cells` positions in one range, a position's cells side by side (each
     /// at a 16-byte offset): cache i's cell p at at[i] + p * stride. The range maps whole allocation granules as the
     /// conversation grows, so a sequence's cells cost one granule of every stride x granule positions, not a granule of
     /// every cache. A range of fewer cells than the context (a sliding window's ring, cell p % cells) maps at most its
     /// cells. Returns the stride, 0 with `err` when the range cannot be reserved.
-    int64_t add_cells(const std::vector<uint64_t>& per_cell, int64_t cells, std::vector<void*>& at, std::string& err);
+    /// `step_extents`: the range maps each step as an allocation of its own (release_front gives back whole steps).
+    int64_t add_cells(const std::vector<uint64_t>& per_cell, int64_t cells, std::vector<void*>& at, std::string& err,
+                      bool step_extents = false);
     /// The stride of the first add_cells range (0: none).
     int64_t stride() const { return stride_; }
     /// A region of `bytes` (a session's recurrent state and window buffers) backed whole while any position is: by the
@@ -48,6 +50,16 @@ public:
     bool back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err, uint64_t keep_free = 0);
     /// Every cache past `positions` given back to `shared` (the device is synchronised first: ElasticArray::trim).
     void trim(int64_t positions, SharedKvPool& shared);
+    /// The per-position caches' allocations wholly before `positions` given back to `shared` (the K/V archive's far tier:
+    /// those positions live as coded pages); the fixed regions stay. The device is synchronised first.
+    void release_front(int64_t positions, SharedKvPool& shared);
+    /// The per-position caches backed again from `positions` (rounded down to a step) up to their front, zeroed on
+    /// `stream`; false with nothing counted when the pool is short (`refused`) or a map failed (`err`).
+    bool restore_front(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err);
+    /// The first position every per-position cache backs (0 until release_front).
+    int64_t front() const;
+    /// Every per-position cache unmapped (the fixed regions stay): the next back maps cells from position 0 again.
+    void drop_cells(SharedKvPool& shared);
     bool empty() const { return arrays_.empty(); }
     int64_t backed() const { return backed_; }
     /// The device bytes the caches map now.
@@ -75,6 +87,8 @@ private:
     std::vector<uint64_t> cell_, fixed_;   // per array: its bytes a position, or (cell 0) its whole bytes
     int64_t backed_ = 0, stride_ = 0;
     uint64_t unmapped_ = 0;
+    bool held_ = false;   // the fixed regions and unmapped_ are taken from the pool (backed_ may be 0 when a trim into a
+                          // released front left no cell backed)
 };
 
 }  // namespace basalt::core

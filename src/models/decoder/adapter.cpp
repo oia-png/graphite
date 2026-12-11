@@ -293,6 +293,12 @@ private:
             basalt::log::info("basalt decoder", "GRU drafter %s: %d entries, its chains are the drafts (floor %.2f)",
                               req.draft_gru.c_str(), gru_.vocab(), (double) req.draft_gru_floor);
         }
+        if (req.kv_window > 0) {   // the far tier: one conversation (the batched windows read no pages)
+            o.far_window = req.kv_window;
+            o.far_mag = req.kv_magnifier;
+            o.far_dir = req.kv_archive_dir;
+            o.sessions = 1;
+        }
         if (draft_) o.sessions = 1;
         o.arch = arch_;
         o.kv_pool = req.kv_pool && !as_draft_;   // a draft model's sessions keep their own cells
@@ -399,7 +405,8 @@ private:
         o.host_embedding_bytes = embd_bf16;
         o.gpu_weight_bytes = used_;
         const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident) +
-                                dense::session_bytes(g, o.max_context, false, o.kv_format(), o.kv_resident, 0, 0);
+                                dense::session_bytes(g, dense::exact_positions(o), false, o.kv_format(), o.kv_resident, 0, 0) +
+                                dense::far_bytes(g, o);
         const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 0) << 20;
         if (need_b + reserve + (256ull << 20) > free_b) {
             err = "decoder: a session of " + std::to_string((long long) o.max_context) + " cells needs " +
@@ -608,7 +615,7 @@ public:
     int max_slots() const override { return kMaxRunning; }
     int quality_window() const override { return 0; }
     // the slots cost their buffers alone while every cell backs from the KV pool
-    int pool_slots(const program::CommonOptions& o) const override { return o.kv_pool ? kMaxRunning : 1; }
+    int pool_slots(const program::CommonOptions& o) const override { return o.kv_pool && o.kv_window <= 0 ? kMaxRunning : 1; }
     program::GpuModes gpu_modes() const override { return {}; }
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
         (void) code;
@@ -619,6 +626,9 @@ public:
         else if (a == "--draft-model") o.draft_model = args.next("--draft-model");
         else if (a == "--draft-table") o.draft_table = args.next("--draft-table");
         else if (a == "--draft-gru") o.draft_gru = args.next("--draft-gru");
+        else if (a == "--kv-window") o.kv_window = std::max(0LL, std::atoll(args.next("--kv-window")));
+        else if (a == "--kv-magnifier-cells") o.kv_magnifier = std::max(0LL, std::atoll(args.next("--kv-magnifier-cells")));
+        else if (a == "--kv-archive-dir") o.kv_archive_dir = args.next("--kv-archive-dir");
         else if (a == "--draft-gru-floor") o.draft_gru_floor = (float) std::atof(args.next("--draft-gru-floor"));
         else return false;
         return true;

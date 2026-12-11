@@ -33,7 +33,7 @@ ElasticArray::~ElasticArray() {
     vmm::release_range(base_, reserved_);
 }
 
-bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules) {
+bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules, bool step_extents) {
     if (bytes == 0) bytes = 1;
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -51,6 +51,7 @@ bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules
                 device_ = dev;
                 gran_ = g;
                 step_ = step;
+                step_extents_ = step_extents;
                 reserved_ = res;
                 base_ = va;
                 return true;
@@ -112,40 +113,103 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
             return false;
         }
     }
-    const unsigned long long h = vmm::map(base_ + backed_, n, &out_of_memory_);
+    if (extents_.empty()) front_ = backed_;
+    while (backed_ < want) {   // what a failed step leaves backed stays
+        const uint64_t m = step_extents_ ? std::min(step_, want - backed_) : want - backed_;
+        if (!map_extent(backed_, m, false, err, stream)) return false;
+        backed_ += m;
+    }
+    return true;
+}
+
+bool ElasticArray::map_extent(uint64_t off, uint64_t n, bool at_front, std::string& err, void* stream) {
+    const auto record = [&](unsigned long long h) {
+        if (at_front) extents_.insert(extents_.begin(), Extent{off, n, h});
+        else extents_.push_back(Extent{off, n, h});
+    };
+    const unsigned long long h = vmm::map(base_ + off, n, &out_of_memory_);
     if (!h) {   // any failure but a clean out-of-memory may leave the range mapped untracked
         unusable_ = !out_of_memory_;
         err = out_of_memory_ ? "out of device memory for the array" : "the array's new backing could not be mapped";
         return false;
     }
     bool idle = false;
-    if (!clear_extent(base_ + backed_, n, idle, (cudaStream_t) stream)) {
-        if (!idle) extents_.push_back({backed_, n, h});
-        unusable_ = !idle || !vmm::unmap(base_ + backed_, n, h);
+    if (!clear_extent(base_ + off, n, idle, (cudaStream_t) stream)) {
+        // not idle: the range stays mapped and recorded (the destructor unmaps it), though outside [front_, backed_)
+        if (!idle) record(h);
+        unusable_ = !idle || !vmm::unmap(base_ + off, n, h);
         err = "cannot initialize the array's new backing";
         return false;
     }
-    extents_.push_back({backed_, n, h});
-    backed_ = want;
+    record(h);
     return true;
 }
 
-void ElasticArray::trim(uint64_t bytes) {
-    if (unusable_ || plain_ || !base_ || extents_.empty() || extents_.back().off < bytes) return;
+uint64_t ElasticArray::front_growth(uint64_t bytes) const {
+    if (!base_ || plain_ || step_ == 0) return 0;
+    const uint64_t lo = bytes / step_ * step_;
+    return lo < front_ ? front_ - lo : 0;
+}
+
+bool ElasticArray::restore_front(uint64_t bytes, std::string& err, void* stream) {
+    out_of_memory_ = false;
+    if (unusable_) {
+        err = "the array's backing is uncertain";
+        return false;
+    }
+    if (front_growth(bytes) == 0) return true;
+    const OnDevice on_device(device_);
+    const uint64_t lo = bytes / step_ * step_;
+    while (front_ > lo) {   // downwards from the front, so what a failed step leaves backed is one run
+        const uint64_t at = step_extents_ ? std::max(lo, (front_ - 1) / step_ * step_) : lo;
+        if (!map_extent(at, front_ - at, true, err, stream)) return false;
+        front_ = at;
+    }
+    return true;
+}
+
+void ElasticArray::release_front(uint64_t bytes) {
+    if (unusable_ || plain_ || !base_ || extents_.empty() || extents_.front().off + extents_.front().bytes > bytes) return;
     const OnDevice on_device(device_);
     if (cudaDeviceSynchronize() != cudaSuccess) {   // a reader may still use what would go
         unusable_ = true;
         return;
     }
-    while (!extents_.empty() && extents_.back().off >= bytes) {
-        const Extent& e = extents_.back();
+    size_t n = 0;
+    while (n < extents_.size() && extents_[n].off + extents_[n].bytes <= bytes) {
+        const Extent& e = extents_[n];
         if (!vmm::unmap(base_ + e.off, e.bytes, e.handle)) {   // its record stays: the range is not reused
             unusable_ = true;
             break;
         }
-        extents_.pop_back();
+        ++n;
     }
-    backed_ = std::min(backed_, extents_.empty() ? 0 : extents_.back().off + extents_.back().bytes);
+    extents_.erase(extents_.begin(), extents_.begin() + (ptrdiff_t) n);
+    front_ = extents_.empty() ? backed_ : extents_.front().off;
+}
+
+void ElasticArray::trim(uint64_t bytes) {
+    if (unusable_ || plain_ || !base_) return;
+    if (!extents_.empty() && extents_.back().off >= bytes) {
+        const OnDevice on_device(device_);
+        if (cudaDeviceSynchronize() != cudaSuccess) {   // a reader may still use what would go
+            unusable_ = true;
+            return;
+        }
+        while (!extents_.empty() && extents_.back().off >= bytes) {
+            const Extent& e = extents_.back();
+            if (!vmm::unmap(base_ + e.off, e.bytes, e.handle)) {   // its record stays: the range is not reused
+                unusable_ = true;
+                return;
+            }
+            extents_.pop_back();
+        }
+    }
+    if (extents_.empty()) {   // nothing is backed: the next grow starts where the trim ends (0 unless a front was released)
+        front_ = backed_ = std::min(front_, step_ ? bytes / step_ * step_ : 0);
+        return;
+    }
+    backed_ = std::min(backed_, extents_.back().off + extents_.back().bytes);
 }
 
 }  // namespace basalt::core

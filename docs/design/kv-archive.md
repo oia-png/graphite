@@ -94,3 +94,44 @@ per model instance (not a global), and a small interface each model family imple
    idle keep would have to read its archived blocks from the part (or the part be replaced when it is kept again).
 4. A second family: standard-attention MoE (Qwen3.6-35B-A3B) with the lossless codec and key summaries.
 5. Dense standard attention, then MLA.
+
+## The dense family: the far tier (Kitty pages)
+
+Done for the decoder family (llama, qwen2, qwen3 GGUFs) with the pooled fp16 cache at head widths 64 and 128
+(`src/dense/far_tier.*`, flags `--kv-window`, `--kv-magnifier-cells`, `--kv-archive-dir`).
+
+- The newest `--kv-window` cells and `--kv-magnifier-cells` under them stay exact in the pooled range. Every older page
+  of 128 positions is coded as Kitty blocks (keys per channel at 2 bits with the loudest quarter of the channels at 4,
+  values per row at 2 bits: 22.5 KiB a position against 144 for Qwen3-8B) into a pool beside the KV pool, and its
+  exact cells go to an archive file (`graphite-far-*.bin`, removed when the session ends). The front of the pooled
+  range is then given back to the KV pool (`PooledKv::release_front`, one VMM extent a step).
+- Attention reads the pages straight from the coded blocks with tensor cores (`kitty_attn_partials`): the decode
+  window kernel merges them as one more split, the prompt kernel starts its online softmax from them (parts of 512
+  rows). A residency map (`KvFar::res`, a byte a page) makes both kernels skip the archived cells.
+- Rewinds: a write below what was coded brings the pages back from the archive (`FarTier::rewind`); a new conversation
+  drops every cell (`PooledKv::drop_cells`) and the next chunk backs what it writes. A trim into a released front keeps
+  no cell (`PooledKv::trim`), and the pool is credited with the mapped bytes only.
+- A conversation whose front is coded is not captured by the conversation cache (it is read again when it comes back);
+  a cached conversation longer than the exact cells is read again rather than restored.
+- One conversation at a time (`--max-running` 1); the batched windows read no pages.
+
+Measured on the RTX 5070 Laptop (8 GB), window 2048 + 1024 under it:
+
+| Model | Prompt | Full cache | Far tier |
+| --- | --- | --- | --- |
+| Qwen3-8B Q4_K_M | 28k tokens | does not fit (about 11k at most) | 3 of 3 codes found; 1377 tok/s read, 49 tok/s decode, 53 with nothing coded |
+| Qwen3-8B + GRU drafter | 21k | does not fit | 3 of 3; 81-86 tok/s on a long answer (52 without drafts) |
+| Qwen3-8B | 8.4k | 3 of 3, follow-ups right | 3 of 3; one follow-up of two wrong |
+| Llama-3.2-1B Q8_0 | 25k | 3 of 3 | 1 of 3 (window 8192: 3 of 3, a follow-up wrong) |
+
+The loss is the codec's, not the kernels' (they match the codec's own decoding, `kitty_attn_parity`; the part size
+of the prompt path changes nothing): small models need the magnifier proper.
+
+Open:
+
+1. The magnifier proper: per chunk and every few windows, score the coded pages against the queries (the attention mass
+   the Kitty kernel already computes per page) and bring the hottest pages back exact from the archive into magnifier
+   slots, so a question about one fact reads that fact's page exactly.
+2. KL and top-1 agreement against the full cache on long prompts (teacher-forced), per model, in `docs/precision/`.
+3. The conversation cache through the archive: capture the coded front from the archive file rather than refusing.
+4. The quantized caches (q8, k8v5) and width 256.

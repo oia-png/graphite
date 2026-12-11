@@ -128,7 +128,9 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
             else per.insert(per.end(), {kv_row * 2, kv_row * 2});
         }
         if (mtp) per.insert(per.end(), {kv_row * 2, kv_row * 2});
-        if (!per.empty() && st.pooled.add_cells(per, m.o.max_context, cells_at, err) == 0) return false;
+        // the far tier gives the front of the range back a step at a time: each step its own allocation
+        const bool far = m.o.far_window > 0 && head && !m.o.kv_quantized();
+        if (!per.empty() && st.pooled.add_cells(per, m.o.max_context, cells_at, err, far) == 0) return false;
     }
     // a per-position cache of `per_cell` bytes a cell: from the arena (its first n_near cells), or the pool range's next
     const auto cache = [&](uint64_t per_cell, uint64_t n_cells) -> void* {
@@ -214,6 +216,29 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     if (!st.n_keep || (ng && !st.gdn) || (!st.kc.empty() && !m.o.kv_quantized() && !st.vc.back())) {
         err = m.o.arch + ": a session's buffers do not fit its arena";
         return false;
+    }
+    if (m.o.far_window > 0) {   // the far tier: the pooled fp16 cells only, one range of every layer's K and V
+        if (!pooled || m.o.kv_quantized() || !head || st.kc.empty() || !st.kc[0] || !m.o.kv_pool) {
+            err = m.o.arch + ": --kv-window needs the pooled fp16 cache";
+            return false;
+        }
+        const uint8_t* base = nullptr;
+        for (size_t ai = 0; ai < st.kc.size(); ++ai)
+            for (const uint16_t* p : {st.kc[ai], st.vc[ai]})
+                if (!base || (const uint8_t*) p < base) base = (const uint8_t*) p;
+        std::vector<int64_t> k_off, v_off;
+        for (size_t ai = 0; ai < st.kc.size(); ++ai) {
+            k_off.push_back((const uint8_t*) st.kc[ai] - base);
+            v_off.push_back((const uint8_t*) st.vc[ai] - base);
+        }
+        st.far = std::make_unique<FarTier>();
+        if (!st.far->init(m.o.far_window, m.o.far_mag, m.o.far_dir, (int) st.kc.size(), g.n_kv, g.head_dim, m.o.max_context, base,
+                          st.pooled.stride(), k_off, v_off, err))
+            return false;
+        for (kernels::KvFar& f : st.far_kv) {
+            f.res = st.far->res();
+            f.res_shift = FarTier::kResShift;
+        }
     }
     if (pooled) {   // what a running slot takes from the pool at least: its own region, a step of every cache, its graphs
         st.pooled.set_unmapped(kSessionGraphs);
@@ -729,8 +754,13 @@ public:
         if (r.n_tokens < 1 || r.n_tokens > kWindow) return fail(m_.o.arch + ": a decode window of " + std::to_string(r.n_tokens) + " rows");
         note_tokens(r.tokens, r.n_tokens, r.pos);
         if (r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the window passes the context");
+        if (Result f = far_rewind(r.pos); !f.ok()) return f;
         if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
         if (Result s = settle(r.pos); !s.ok()) return s;
+        if (st_.far) {
+            std::string ferr;
+            if (!st_.far->advance(r.pos, st_.pooled, m_.kv_pool, st_.stream, ferr)) return fail(m_.o.arch + ": " + ferr);
+        }
         const int T = r.n_tokens;
         const bool use_tree = has_tree_ && r.tree_accepted != nullptr && T >= 2 && T <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
         bool branch_tree = false;
@@ -1103,6 +1133,7 @@ public:
         if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
         if (r.n_tokens < 0 || r.pos < 0 || r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the prompt passes the context");
         if (Result s = settle(r.pos); !s.ok()) return s;
+        if (Result f = far_rewind(r.pos); !f.ok()) return f;
         if (m_.split && !drafter_) {   // the layer split: the chunks pipelined over the two cards
             std::string err;
             if (!split_read(m_, st_, r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) return fail(err);
@@ -1139,8 +1170,11 @@ public:
             pos3.resize((size_t) n * 3);
             for (int t = 0; t < n; ++t) pos3[(size_t) t * 3] = pos3[(size_t) t * 3 + 1] = pos3[(size_t) t * 3 + 2] = (int32_t) (p + t + st_.rope_delta);
             std::string err;
+            if (st_.far)
+                if (Result b = kv_back(p + n); !b.ok()) return b;
             if (!forward_chunk(m_, st_, r.tokens + at, nullptr, n, p, pos3.data(), err, r.beside)) return fail(err);
             if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
+            if (st_.far && !st_.far->advance(p + n, st_.pooled, m_.kv_pool, st_.stream, err)) return fail(m_.o.arch + ": " + err);
             at += n;
             if (r.progress) r.progress(at);
             if (at < r.n_tokens && r.stop && r.stop()) break;
@@ -1331,9 +1365,20 @@ public:
         return {};
     }
 
+    // the far tier before a window or chunk at pos: a new conversation clears it, a write below what it coded rewinds it
+    Result far_rewind(int64_t pos) {
+        if (!st_.far) return {};
+        std::string err;
+        const bool ok = pos == 0 ? st_.far->reset(st_.pooled, m_.kv_pool, st_.stream, err)
+                                 : pos < st_.far->coded() ? st_.far->rewind(pos, st_.pooled, m_.kv_pool, st_.stream, err) : true;
+        return ok ? Result{} : fail(m_.o.arch + ": " + err);
+    }
+
     Result kv_back(int64_t positions) override {
         if (st_.pooled.empty()) return {};
         const core::OnDevice on(m_.dev);
+        // the far tier holds exact cells from its floor on only: a long prompt is backed a chunk at a time as it is read
+        if (st_.far) positions = std::min<int64_t>(positions, std::max<int64_t>(st_.pooled.backed(), st_.far->floor() + exact_positions(m_.o)));
         bool refused = false;
         std::string err;
         // new pages are cleared on the model's clear stream (the greatest priority, nothing queued on it)
@@ -1368,6 +1413,9 @@ public:
 
     Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override {
         if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": invalid cell count");
+        // the far tier's pages hold the older cells (their exact copies in its archive): such a conversation is not
+        // captured, it is read again if it comes back
+        if (st_.far && st_.far->floor() > 0) return {Status::NotImplemented, m_.o.arch + ": the far tier holds this conversation's older cells"};
         if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
         kv.clear();
         // a layer's array: its first `split` bytes on the card (`dev`, cells cs_now apart), the rest streamed (`far`, host memory)
@@ -1421,6 +1469,10 @@ public:
         if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
         if (kv.size() != kv_layers() + (drafter_ ? 1 : 0)) return fail(m_.o.arch + ": a parked conversation has other caches");
         if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": a parked conversation is longer than the context");
+        if (st_.far) {   // the far tier backs its exact cells only: a longer conversation is read again
+            if (positions > exact_positions(m_.o)) return fail(m_.o.arch + ": a parked conversation is longer than the far tier's exact cells");
+            if (Result f = far_rewind(0); !f.ok()) return f;
+        }
         if (Result b = kv_back(positions); !b.ok()) return b;
         int64_t cs_now = 0;
         const auto up = [&](void* dev, void* far_buf, size_t split, const core::ConversationBuffer& from, size_t bytes, size_t row) {

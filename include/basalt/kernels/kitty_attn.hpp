@@ -17,6 +17,9 @@ struct KittyPages {
     int cap = 0;        ///< the most entries the list holds
     int splits = 0;     ///< the chunks the listed pages are dealt into (the call's extra split slots); 0: no far part
     int n_boost = 0;    ///< 0 or head_dim / 4
+    /// Bytes from one slot to the next (0: n_kv blocks, the pool holding this layer alone; the far tier interleaves the
+    /// layers, [slot][layer][n_kv]).
+    uint64_t slot_bytes = 0;
 };
 
 /// For each of `rows` rows (q [rows][n_head][head_dim], fp32, unscaled) and each query head, chunk c of the listed pages into
@@ -25,5 +28,7 @@ struct KittyPages {
 /// exp2(logit - largest) v. A chunk with no page gives (-1e30, 0, zeros). head_dim 64 or 128, n_head / n_kv at most 16.
 void kitty_attn_partials(const float* q, int rows, int n_head, int n_kv, int head_dim, float scale_log2, const KittyPages& pages,
                          float* part, int stride, int s0, void* stream);
+/// The kernels' shared-memory opt-in for head_dim and n_boost, done before a call is captured into a graph.
+void kitty_attn_prepare(int head_dim, int n_boost);
 
 }  // namespace basalt::kernels

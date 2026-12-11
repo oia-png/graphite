@@ -16,8 +16,9 @@ public:
     ElasticArray& operator=(const ElasticArray&) = delete;
 
     /// Reserves `bytes` of address space; a grow maps whole steps of `step_granules` allocation granules. Without virtual
-    /// memory management the whole array is allocated at once.
-    bool open(uint64_t bytes, std::string& err, uint32_t step_granules = 4);
+    /// memory management the whole array is allocated at once. `step_extents`: each step is an allocation of its own, so
+    /// release_front can give the array's first steps back one by one (the K/V archive's far tier).
+    bool open(uint64_t bytes, std::string& err, uint32_t step_granules = 4, bool step_extents = false);
     /// Backs at least the first `bytes` bytes (rounded up to the allocation granularity; the new bytes are zeroed, on
     /// `stream`, which this waits for: null is the legacy stream, whose work queues behind whatever else runs on the card).
     /// False with `err` when the device has no memory for them with `keep_free` left; what was backed stays.
@@ -27,12 +28,23 @@ public:
     /// Gives back the whole allocations that lie past `bytes` (the device is synchronised first); the address range stays.
     /// Nothing is released when the device cannot be confirmed idle or the array's backing is uncertain.
     void trim(uint64_t bytes);
+    /// Gives back the whole allocations that lie before `bytes` (the device is synchronised first): the bytes before
+    /// front() are not backed any more. The allocation that holds `bytes` and everything after it stay.
+    void release_front(uint64_t bytes);
+    /// Backs the bytes from `bytes` (rounded down to a step) up to front() again, zeroed on `stream`. False with `err`.
+    bool restore_front(uint64_t bytes, std::string& err, void* stream = nullptr);
+    /// The device bytes restore_front(bytes) would back.
+    uint64_t front_growth(uint64_t bytes) const;
     /// False once a new extent's map, clear or release could not be confirmed: the array is not grown or trimmed again.
     bool usable() const { return !unusable_; }
     /// The last ensure failed only because the device lacked the memory (nothing was mapped).
     bool out_of_memory() const { return out_of_memory_; }
     uint8_t* data() const { return base_; }
+    /// The end of the backed bytes: they are [front(), backed()), and front() is 0 until release_front.
     uint64_t backed() const { return backed_; }
+    uint64_t front() const { return front_; }
+    /// The device bytes the array maps.
+    uint64_t mapped() const { return backed_ - front_; }
     uint64_t capacity() const { return reserved_; }
 
 private:
@@ -41,7 +53,10 @@ private:
         unsigned long long handle;
     };
     uint8_t* base_ = nullptr;
-    uint64_t reserved_ = 0, backed_ = 0, gran_ = 0, step_ = 0;
+    uint64_t reserved_ = 0, backed_ = 0, front_ = 0, gran_ = 0, step_ = 0;
+    bool step_extents_ = false;
+    // Maps and clears [off, off + n) as one allocation, recorded at the back or the front of extents_.
+    bool map_extent(uint64_t off, uint64_t n, bool at_front, std::string& err, void* stream);
     int device_ = -1;
     bool unusable_ = false;   // a map, clear or release could not be confirmed: the range's backing is not known
     bool out_of_memory_ = false;

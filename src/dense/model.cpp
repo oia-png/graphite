@@ -146,10 +146,10 @@ void wgemm_need(const Geometry& g, size_t& partial, size_t& tickets) {
         }
 }
 
-size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_context) {
+size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_context, int far_splits = 0) {
     const size_t W = kBatch, H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim;
     size_t f = 4 * W * H + W * g.value_width() + W * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) + 3 * W * g.n_ff;
-    if (g.attn_layers() > 0) f += kernels::gqa_decode_scratch_floats(max_context, kBatch, g.n_head, g.head_dim);
+    if (g.attn_layers() > 0) f += kernels::gqa_decode_scratch_floats(max_context, kBatch, g.n_head, g.head_dim, far_splits);
     f += W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads) + (sizeof(BatchTable) + 3) / 4;
     f += (std::max<size_t>(1, (size_t) g.attn_layers()) * W * sizeof(kernels::AttnSegKv) + 3) / 4;
     f += (size_t) g.gdn_layers() * W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads);   // the rows until their commit
@@ -787,17 +787,33 @@ uint64_t pool_room(const Model& m, uint64_t reserve) {
 }
 }  // namespace
 
+int64_t exact_positions(const Options& o) {
+    if (o.far_window <= 0) return o.max_context;
+    const int64_t page = FarTier::kPage, mag = (o.far_mag + page - 1) / page * page;
+    return std::min<int64_t>(o.max_context, o.far_window + mag + kChunk + 2 * page);
+}
+
+uint64_t far_bytes(const Geometry& g, const Options& o) {
+    if (o.far_window <= 0 || g.attn_layers() == 0) return 0;
+    const kernels::kitty::Layout L = kernels::kitty::layout(g.head_dim, kernels::kitty::boost(g.head_dim));
+    const uint64_t pages = (uint64_t) ((o.max_context + FarTier::kPage - 1) / FarTier::kPage);
+    const uint64_t slot = ((uint64_t) g.attn_layers() * g.n_kv * L.size + 255) / 256 * 256;
+    return pages * slot + 5 * pages + 4096;
+}
+
 bool room_for_session(Model& m, uint64_t reserve) {
     if (!m.o.kv_pool) return true;
     const core::OnDevice on(m.dev);
-    return pool_room(m, reserve) >= m.last_fixed + pool_position_bytes(m) * (uint64_t) m.o.max_context;
+    return pool_room(m, reserve) >= m.last_fixed + pool_position_bytes(m) * (uint64_t) exact_positions(m.o) + far_bytes(m.g, m.o);
 }
 
 bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
     if (!m.o.kv_pool) return true;
     const core::OnDevice on(m.dev);
     const uint64_t pos_bytes = pool_position_bytes(m);
-    const uint64_t full = m.last_fixed + pos_bytes * (uint64_t) m.o.max_context;
+    // one conversation: its exact cells (all of them without the far tier) and the far tier's pages beside the pool
+    const uint64_t far = far_bytes(m.g, m.o);
+    const uint64_t full = m.last_fixed + pos_bytes * (uint64_t) exact_positions(m.o) + far;
     // the prompt workspaces before the pool takes what is left, smaller when the full ones would leave it short of one
     // conversation (pool_room's spare once the chunk is placed: the reserve and the graphs' room)
     m.chunk_keep = full + reserve + graph_spare(m);
@@ -808,7 +824,7 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
               std::to_string(full >> 20) + " MiB); lower --max-context or --max-running";
         return false;
     }
-    m.kv_pool.pool.set_budget(budget);
+    m.kv_pool.pool.set_budget(budget - far);   // the far tier's pages are allocated beside the pool
     basalt::log::info("basalt dense", "KV pool: %.2f GiB for the running slots' own buffers (%.0f MiB each at least) and cells, %lld positions in all (%.1f KiB each)",
                       (double) budget / 1073741824.0, (double) m.last_fixed / 1048576.0,
                       (long long) (budget / std::max<uint64_t>(pos_bytes, 1)), (double) pos_bytes / 1024.0);
@@ -889,7 +905,8 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         err = o.arch + ": out of device memory for the routed experts' scratch";
         return nullptr;
     }
-    if (!m->dec_arena.reserve(window_bytes(g, o.drafter == Drafter::Block ? w.dflash : BlockDrafter{}, o.max_context))) {
+    if (!m->dec_arena.reserve(window_bytes(g, o.drafter == Drafter::Block ? w.dflash : BlockDrafter{}, o.max_context,
+                                           o.far_window > 0 ? FarTier::kSplits : 0))) {
         err = o.arch + ": out of device memory for the decode scratch";
         return nullptr;
     }
@@ -916,7 +933,9 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     b.g = a.take<float>(W * g.n_ff);
     b.u = a.take<float>(W * g.n_ff);
     b.h = a.take<float>(W * g.n_ff);
-    if (g.attn_layers() > 0) b.attn = a.take<float>(kernels::gqa_decode_scratch_floats(o.max_context, kBatch, g.n_head, g.head_dim));
+    if (g.attn_layers() > 0)
+        b.attn = a.take<float>(kernels::gqa_decode_scratch_floats(o.max_context, kBatch, g.n_head, g.head_dim,
+                                                                  o.far_window > 0 ? FarTier::kSplits : 0));
     b.tok = a.take<int32_t>(W);
     b.pos = a.take<int32_t>(W * 3);
     b.cat = a.take<float>(W * 2 * H);
