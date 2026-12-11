@@ -3,8 +3,11 @@
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/front/qwen4.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <memory>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -126,6 +129,34 @@ Json timings_of(const GenDone& d, int64_t prompt_tokens, int64_t generated) {
     return t;
 }
 
+// a client's reasoning effort as template kwargs (serve/frontend.py effort_kwargs); false on an unknown value
+bool effort_kwargs(const Json& value, Json& kw, std::string& err) {
+    if (value.is_null() || (value.is_string() && value.str().empty())) return true;
+    if (value.is_bool() && !value.as_bool()) {
+        kw["enable_thinking"] = false;
+        return true;
+    }
+    std::string key = value.is_string() ? value.str() : value.is_bool() ? "true" : value.dump();
+    while (!key.empty() && (key.back() == ' ' || key.back() == '\t' || key.back() == '\n')) key.pop_back();
+    while (!key.empty() && (key.front() == ' ' || key.front() == '\t' || key.front() == '\n')) key.erase(0, 1);
+    for (char& c : key) c = (char) std::tolower((unsigned char) c);
+    if (!key.empty() && key.size() <= 3 && std::all_of(key.begin(), key.end(), ::isdigit) && std::stoi(key) >= 1 && std::stoi(key) <= 100) {
+        kw["reasoning_effort"] = (int64_t) std::stoi(key);
+        return true;
+    }
+    static const std::pair<const char*, const char*> levels[] = {{"none", ""}, {"off", ""}, {"minimal", "minimal"}, {"disabled", ""},
+        {"false", ""}, {"no_think", ""}, {"low", "low"}, {"medium", "medium"}, {"high", "high"}, {"xhigh", "max"}, {"max", "max"},
+        {"maximum", "max"}};
+    for (const auto& [k, lv] : levels)
+        if (key == k) {
+            if (*lv) kw["reasoning_effort"] = lv;
+            else kw["enable_thinking"] = false;
+            return true;
+        }
+    err = "unknown reasoning effort " + (value.is_string() ? "'" + value.str() + "'" : value.dump()) + ": use none, low, medium, high or max";
+    return false;
+}
+
 }  // namespace
 
 bool openai_to_template(const Json& req, Json& messages, Json& tools, Json& kwargs, std::string& err) {
@@ -214,18 +245,58 @@ bool openai_to_template(const Json& req, Json& messages, Json& tools, Json& kwar
         tools = Json::array();
         for (const Json& t : ts->items()) tools.push_back(t.get_string("type") == "function" && t.get("function") ? *t.get("function") : t);
     }
-    // thinking: off from any switch; on is the template's default and is not passed
-    const Json* tk = req.get("chat_template_kwargs");
-    bool off = req.get("enable_thinking") && req.get("enable_thinking")->is_bool() && !req.get("enable_thinking")->as_bool();
-    if (const Json* r = req.get("reasoning"); r && r->is_object() && r->get("enabled") && r->get("enabled")->is_bool() && !r->get("enabled")->as_bool())
-        off = true;
-    if (tk && tk->is_object()) {
-        const Json* th = tk->get("thinking");
-        const Json* et = tk->get("enable_thinking");
-        if (th) off = off || (th->is_bool() && !th->as_bool());
-        else if (et) off = off || (et->is_bool() && !et->as_bool());
+    // thinking, strongest first (serve/frontend.py openai_to_messages): off from any switch, then the template's
+    // reasoning_effort, the request's or the Responses-style one, and the level a reasoning_budget implies
+    const Json reasoning = req.get("reasoning") && req.get("reasoning")->is_object() ? *req.get("reasoning") : Json::object();
+    const Json tk = req.get("chat_template_kwargs") ? *req.get("chat_template_kwargs") : Json::object();
+    if (!tk.is_object() && !tk.is_null()) {
+        err = "chat_template_kwargs must be an object";
+        return false;
     }
-    if (off) kwargs["enable_thinking"] = false;
+    if (const Json* b = req.get("reasoning_budget"); b && !b->is_null()) {
+        if (!b->is_number() || b->is_bool() || b->as_number() != (double) b->as_int()) {
+            err = "reasoning_budget: expected a whole number (0 = off, -1 = unbounded)";
+            return false;
+        }
+        const int64_t n = b->as_int();
+        if (n == 0) kwargs["enable_thinking"] = false;
+        else kwargs["reasoning_effort"] = n < 0 ? "max" : n <= 2048 ? "low" : n <= 8192 ? "medium" : "high";
+    }
+    {
+        const Json* re = req.get("reasoning_effort");
+        const bool re_truthy = re && !re->is_null() && !(re->is_string() && re->str().empty()) && !(re->is_bool() && !re->as_bool());
+        const Json pick = re_truthy ? *re : reasoning.get("effort") ? *reasoning.get("effort") : Json();
+        Json kw = Json::object();
+        if (!effort_kwargs(pick, kw, err)) return false;
+        for (const auto& [k, v] : kw.members()) kwargs[k] = v;
+    }
+    if (const Json* en = reasoning.get("enabled"); en && en->is_bool() && !en->as_bool()) kwargs["enable_thinking"] = false;
+    if (const Json* en = req.get("enable_thinking"); en && en->is_bool() && !en->as_bool()) kwargs["enable_thinking"] = false;
+    if (tk.is_object()) {
+        if (const Json* re = tk.get("reasoning_effort")) {
+            Json kw = Json::object();
+            if (!effort_kwargs(*re, kw, err)) return false;
+            for (const auto& [k, v] : kw.members()) kwargs[k] = v;
+        }
+        const Json* et = tk.get("enable_thinking");
+        const Json* th = tk.get("thinking");
+        const auto falsy = [](const Json* v) { return v->is_null() || (v->is_bool() && !v->as_bool()) || (v->is_number() && v->as_number() == 0) ||
+                                                      (v->is_string() && v->str().empty()); };
+        if (et && !th && falsy(et)) kwargs["enable_thinking"] = false;
+        else if (th && falsy(th)) kwargs["enable_thinking"] = false;
+    }
+    if (const Json* et = kwargs.get("enable_thinking"); et && et->is_bool() && !et->as_bool()) {
+        kwargs = Json::object();
+        kwargs["enable_thinking"] = false;
+    }
+    if (tk.is_object())
+        if (const Json* pr = tk.get("preserve_reasoning"); pr && !pr->is_null()) {
+            if (!pr->is_bool()) {
+                err = "preserve_reasoning: expected true or false";
+                return false;
+            }
+            kwargs["preserve_reasoning"] = *pr;
+        }
     return true;
 }
 
@@ -234,23 +305,26 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
     if (!vocab_.load_pack(cfg.pack, err)) return false;
     core::ModelFile m;
     std::vector<uint8_t> tbytes;
-    if (!m.open(cfg.pack, err) || !m.read("tokenizer/chat_template.jinja", tbytes, err)) {
-        err = cfg.pack + ": no chat template (" + err + ")";
-        return false;
-    }
-    if (!tmpl_.parse(std::string((const char*) tbytes.data(), tbytes.size()), err)) {
+    if (!m.open(cfg.pack, err)) return false;
+    std::string terr;
+    const bool has_template = m.read("tokenizer/chat_template.jinja", tbytes, terr);
+    if (has_template && !tmpl_.parse(std::string((const char*) tbytes.data(), tbytes.size()), err)) {
         err = "the chat template: " + err;
         return false;
     }
-    // the family: llama writes Llama 3's turns, the others ChatML (serve/models/decoder.py)
-    std::string arch;
+    // the family: llama writes Llama 3's turns, the others ChatML (serve/models/decoder.py); Qwen4 by its chat
+    // protocol or its pre-tokenizer (serve/models chat_protocol)
+    std::string arch, protocol;
     {
         std::string src, e2;
         if (m.load_meta(e2) && m.tensor_source(src, e2)) {
             const GgufFile g(src);
             if (const MetaValue* a = g.get("general.architecture")) arch = a->s;
+            if (const MetaValue* p = g.get("tokenizer.chat_protocol")) protocol = p->s;
+            else if (const MetaValue* pre = g.get("tokenizer.ggml.pre"); pre && pre->s == "qwen4") protocol = "qwen4";
         }
     }
+    qwen4_ = protocol == "qwen4" || vocab_.pre() == "qwen4";
     std::vector<std::string> stop_texts;
     llama_ = arch == "llama";
     thinks_ = arch == "qwen3";
@@ -267,6 +341,10 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
         std::vector<int32_t> ids;
         std::string e2;
         if (vocab_.encode(s, true, ids, e2) && ids.size() == 1) eos_ids_.push_back(ids[0]);
+    }
+    if (!qwen4_ && !has_template) {
+        err = cfg.pack + ": no chat template (" + terr + ")";
+        return false;
     }
     if (cfg.engine_exe.empty()) return true;   // the routes that need no engine only (tests)
     std::vector<std::string> args{"--model", cfg.pack};
@@ -302,11 +380,36 @@ void Front::error_reply(http::Response& res, int status, const std::string& mess
     json_reply(res, status, e);
 }
 
-bool Front::render(const Json& body, std::string& prompt, std::string& err, Json* tools_out, Json* kwargs_out) {
+bool Front::render(const Json& body, std::string& prompt, std::string& err, Json* tools_out, Json* kwargs_out,
+                   std::vector<std::pair<size_t, size_t>>* plain) {
     Json messages, tools, kwargs;
     if (!openai_to_template(body, messages, tools, kwargs, err)) return false;
+    // minimal is thinking off for a template without that level (serve/service.py minimal_off)
+    if (kwargs.get_string("reasoning_effort") == "minimal") {
+        kwargs.erase("reasoning_effort");
+        kwargs["enable_thinking"] = false;
+    }
     if (tools_out) *tools_out = tools;
     if (kwargs_out) *kwargs_out = kwargs;
+    if (qwen4_) {
+        // the frontend's level as the encoder takes it (serve/models/qwen4.py effort_level): xhigh, high, low
+        std::string effort;
+        if (const Json* e = kwargs.get("reasoning_effort")) {
+            if (!e->is_string()) {
+                err = "unknown reasoning effort " + e->dump() + ": use none, low, medium, high or max";
+                return false;
+            }
+            const std::string lv = e->str();
+            effort = lv == "max" || lv == "xhigh" ? "xhigh" : lv == "high" || lv == "medium" ? "high" : lv;
+        }
+        const Json et = kwargs.get("enable_thinking") ? *kwargs.get("enable_thinking") : Json();
+        const bool preserve = kwargs.get("preserve_reasoning") ? kwargs.get_bool("preserve_reasoning", true) : true;
+        Rendered r;
+        if (!qwen4_render(messages, tools, true, et, effort, preserve, r, err)) return false;
+        prompt = std::move(r.text);
+        if (plain) *plain = std::move(r.plain);
+        return true;
+    }
     Json vars = Json::object();
     vars["messages"] = messages;
     vars["tools"] = tools;
@@ -433,23 +536,28 @@ void Front::chat(http::Response& res, const Json& body) {
     if (const Json* n = body.get("n"); n && !(n->is_int() && n->as_int() == 1)) return error_reply(res, 400, "n: only 1 choice per request");
     std::string prompt, err;
     Json tools, kwargs;
-    if (!render(body, prompt, err, &tools, &kwargs)) return error_reply(res, 400, err);
+    std::vector<std::pair<size_t, size_t>> plain;
+    if (!render(body, prompt, err, &tools, &kwargs, &plain)) return error_reply(res, 400, err);
     if (!engine_.alive()) return error_reply(res, 503, "the engine is not running", "server_error");
     const bool off = kwargs.get("enable_thinking") && kwargs.get("enable_thinking")->is_bool() && !kwargs.get("enable_thinking")->as_bool();
-    const bool thinking = thinks_ && !off;
+    const bool thinking = (thinks_ || qwen4_) && !off;
     const bool has_tools = tools.is_array() && !tools.empty();
     const bool stream = body.get_bool("stream", false);
     bool include_usage = false;
     if (const Json* so = body.get("stream_options"); so && so->is_object()) include_usage = stream && so->get_bool("include_usage", false);
     GenRequest g;
     g.text = prompt;
+    g.plain = plain;
     int64_t want = body.get_int("max_completion_tokens", body.get_int("max_tokens", -1));
     g.clip = want <= 0;
     g.max_new = want > 0 ? want : engine_.context();
     sampling_keys(body, g.keys);
     StopMatcher stops;
     stops.stops = stop_list(body);
-    DecoderParser parser(thinking, has_tools, stream, llama_);
+    std::unique_ptr<OutputParser> parser_owner;
+    if (qwen4_) parser_owner = std::make_unique<QwenParser>(thinking, tools, stream, false, false);
+    else parser_owner = std::make_unique<DecoderParser>(thinking, has_tools, stream, llama_);
+    OutputParser& parser = *parser_owner;
     const std::string cid = "chatcmpl-" + new_call_id().substr(5);
     const int64_t created = now_s();
     const auto chunk = [&](Json delta, const char* finish) {

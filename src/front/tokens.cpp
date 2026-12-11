@@ -91,13 +91,16 @@ bool Vocab::load_pack(const std::string& pack, std::string& err) {
     const std::string_view cfg((const char*) cj.data(), cj.size());
     // the pre-tokenizer the pack names; the families' splitters (llama-bpe is GLM-4's rule with ignore_merges)
     pre_ = "qwen2";
-    for (const char* name : {"llama-bpe", "qwen2", "qwen35", "glm4"})
+    for (const char* name : {"llama-bpe", "qwen2", "qwen35", "glm4", "qwen4"})
         if (cfg.find("\"pre\": \"" + std::string(name) + "\"") != std::string_view::npos) pre_ = name;
     if (pre_ == "llama-bpe") {
         tok_.set_pretokenize(program::tokenizer::pretok_glm4);
         tok_.set_ignore_merges(true);
     } else if (pre_ == "glm4") {
         tok_.set_pretokenize(program::tokenizer::pretok_glm4);
+    } else if (pre_ == "qwen4") {   // Qwen3.5's split with ignore_merges (src/models/qwen4exp/adapter.cpp)
+        tok_.set_pretokenize(program::tokenizer::pretok_qwen35);
+        tok_.set_ignore_merges(true);
     } else if (pre_ == "qwen35") {
         tok_.set_pretokenize(program::tokenizer::pretok_qwen35);
     } else {

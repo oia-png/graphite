@@ -44,7 +44,8 @@ private:
     void completions(const http::Request& req, http::Response& res, const Json& body);
     void chat(http::Response& res, const Json& body);
     void apply_template(http::Response& res, const Json& body);
-    bool render(const Json& body, std::string& prompt, std::string& err, Json* tools_out = nullptr, Json* kwargs_out = nullptr);
+    bool render(const Json& body, std::string& prompt, std::string& err, Json* tools_out = nullptr, Json* kwargs_out = nullptr,
+                std::vector<std::pair<size_t, size_t>>* plain = nullptr);
 
     FrontConfig cfg_;
     Engine engine_;
@@ -53,6 +54,7 @@ private:
     std::string bos_text_, eos_text_;
     std::vector<int32_t> eos_ids_;
     bool llama_ = false, thinks_ = false;   // the family: Llama 3 turns and calls; Qwen3 opens a <think> block
+    bool qwen4_ = false;                    // Qwen4: its own encoder (front/qwen4.hpp) and the Qwen parser
     std::mutex gen_mu_;   // the solo engine runs one request at a time
     http::Server server_;
 };
