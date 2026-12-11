@@ -126,5 +126,8 @@ bool openai_to_template(const Json& req, Json& messages, Json& tools, Json& kwar
 std::string companion_path(const std::string& gguf);
 /// Make it (src/front/companion.cpp): the tokenizer, chat template and metadata; the weights stay in the GGUF
 bool make_companion(const std::string& gguf, const std::string& out, std::string& err);
+/// A pack's cache folder (serve/engine/modelfile.py cache_dir): ~/.cache/basalt/<its meta section's sha256, 16 hex>; empty
+/// when the file is not a pack
+std::string pack_cache_dir(const std::string& pack);
 
 }  // namespace basalt::front

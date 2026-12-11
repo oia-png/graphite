@@ -237,6 +237,31 @@ std::string companion_path(const std::string& gguf) {
     return (fs::path(home.empty() ? "." : home) / ".cache" / "basalt" / "gguf" / (src.stem().string() + "-" + key + ".basalt")).string();
 }
 
+std::string pack_cache_dir(const std::string& pack) {
+    std::ifstream f(pack, std::ios::binary);
+    std::string head(core::kHeaderBytes, '\0');
+    f.read(head.data(), (std::streamsize) head.size());
+    if (!f) return {};
+    core::FileHeader h;
+    std::memcpy(&h, head.data(), sizeof h);
+    if (std::memcmp(h.magic, core::kModelMagic, 8) != 0 || h.n_sections > core::kMaxSections) return {};
+    for (uint32_t i = 0; i < h.n_sections; ++i) {
+        core::SectionEntry e;
+        std::memcpy(&e, head.data() + sizeof h + (size_t) i * sizeof e, sizeof e);
+        if (std::strncmp(e.name, "meta", sizeof e.name) != 0) continue;
+        static const char* hexd = "0123456789abcdef";
+        std::string key;
+        for (int k = 0; k < 8; ++k) {
+            key += hexd[e.sha256[k] >> 4];
+            key += hexd[e.sha256[k] & 15];
+        }
+        std::string home = env("USERPROFILE");
+        if (home.empty()) home = env("HOME");
+        return (fs::path(home.empty() ? "." : home) / ".cache" / "basalt" / key).string();
+    }
+    return {};
+}
+
 bool make_companion(const std::string& gguf, const std::string& out, std::string& err) {
     try {
         std::error_code ec;

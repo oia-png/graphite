@@ -25,6 +25,18 @@ std::string random_id(const char* prefix) {
     return b;
 }
 
+// a GGUF float32 as the shortest decimal that is the same float32 (serve/engine/modelfile.py _short: 0.949999988079071 -> 0.95)
+double short_float(double v) {
+    const float f = (float) v;
+    for (int digits = 1; digits < 10; ++digits) {
+        char b[48];
+        std::snprintf(b, sizeof b, "%.*g", digits, v);
+        const double s = std::strtod(b, nullptr);
+        if ((float) s == f) return s;
+    }
+    return v;
+}
+
 double now_f() {
     return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
@@ -504,6 +516,23 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
             if (const MetaValue* a = g.get("general.architecture")) arch = a->s;
             if (const MetaValue* p = g.get("tokenizer.chat_protocol")) protocol = p->s;
             else if (const MetaValue* pre = g.get("tokenizer.ggml.pre"); pre && pre->s == "qwen4") protocol = "qwen4";
+            // the model's own sampling defaults (serve/engine/modelfile.py sampling_defaults: its general.sampling.*
+            // keys), the config's over them (serve/server.py)
+            static const std::pair<const char*, const char*> keys[] = {
+                {"general.sampling.temp", "temperature"}, {"general.sampling.top_p", "top_p"}, {"general.sampling.top_k", "top_k"},
+                {"general.sampling.min_p", "min_p"}, {"general.sampling.penalty_repeat", "repetition_penalty"},
+                {"general.sampling.penalty_last_n", "penalty_last_n"}};
+            Json model_defaults = Json::object();
+            for (const auto& [key, field] : keys) {
+                const MetaValue* v = g.get(key);
+                if (!v || !v->is_num()) continue;
+                const bool real = v->type == MetaType::F32 || v->type == MetaType::F64;
+                const Json value = real ? Json(short_float(v->f)) : Json((int64_t) v->num());
+                if (std::string(field) == "top_k" && value.as_number() == 0) continue;   // 0: no top-k cut
+                model_defaults[field] = value;
+            }
+            for (const auto& [k, v] : cfg_.sampling_defaults.members()) model_defaults[k] = v;
+            cfg_.sampling_defaults = model_defaults;
         }
     }
     qwen4_ = protocol == "qwen4" || vocab_.pre() == "qwen4";
@@ -533,6 +562,13 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
     for (size_t i = 0; i + 1 < cfg.engine_args.size(); ++i)
         if (cfg.engine_args[i] == "--max-context") configured_ctx_ = std::atoll(cfg.engine_args[i + 1].c_str());
     images_ = std::find(cfg.engine_args.begin(), cfg.engine_args.end(), "--vision") != cfg.engine_args.end();
+    {   // the model's line (serve/server.py model_line): its engine words and sampling defaults
+        std::string line = "[front] " + cfg_.alias + " ";
+        for (const std::string& a : cfg_.engine_args) line += " " + a;
+        for (const auto& [k, v] : cfg_.sampling_defaults.members()) line += " " + k + "=" + (v.is_string() ? v.str() : v.dump());
+        std::printf("%s\n", line.c_str());
+        std::fflush(stdout);
+    }
     if (cfg.engine_exe.empty()) return true;   // the routes that need no engine only (tests)
     // the model loads while the server already answers (serve/service.py start_load); requests wait for it, and a
     // failed load at start ends the server

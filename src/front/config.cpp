@@ -143,6 +143,22 @@ bool load_config(const std::string& path, FrontConfig& cfg, std::string& err) {
         }
         if (!engine_words(n, v, cfg.engine_args, err)) return false;
     }
+    // the default conversation folder (serve/engine/modelfile.py with_conversation_dir): in the model's cache folder,
+    // when the disk budget is above zero and no folder is named
+    const auto flag = [&](const char* name) {
+        std::string v;
+        for (size_t i = 0; i + 1 < cfg.engine_args.size(); ++i)
+            if (cfg.engine_args[i] == name) v = cfg.engine_args[i + 1];
+        return v;
+    };
+    const std::string budget = flag("--conversation-cache-disk-mib");
+    if (!budget.empty() && budget.find_first_not_of("0123456789") == std::string::npos && std::atoll(budget.c_str()) > 0 &&
+        flag("--conversation-cache-dir").empty()) {
+        const std::string dir = pack_cache_dir(cfg.pack);
+        std::error_code ec;
+        if (!dir.empty()) fs::create_directories(dir, ec);
+        if (!dir.empty()) cfg.engine_args.insert(cfg.engine_args.end(), {"--conversation-cache-dir", (fs::path(dir) / "conversations").string()});
+    }
     if (std::find(cfg.engine_args.begin(), cfg.engine_args.end(), "--gpu") == cfg.engine_args.end())
         cfg.engine_args.insert(cfg.engine_args.end(), {"--gpu", "0"});
     cfg.engine_args.insert(cfg.engine_args.end(), {"--grammar", "on"});
