@@ -11,7 +11,11 @@
 #include "basalt/front/tokens.hpp"
 #include "basalt/front/vision.hpp"
 
+#include <atomic>
+#include <condition_variable>
+#include <functional>
 #include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -40,9 +44,10 @@ bool load_config(const std::string& path, FrontConfig& cfg, std::string& err);
 
 class Front {
 public:
-    /// Loads the tokenizer and template, starts the engine; false with `err`.
+    /// Loads the tokenizer and template and starts loading the model in the background (serve/service.py start_load);
+    /// false with `err`.
     bool start(const FrontConfig& cfg, std::string& err);
-    /// Serves HTTP until stop().
+    /// Serves HTTP until stop(); false with `err` when the model could not be loaded at start.
     bool serve(std::string& err);
     void stop();
 
@@ -58,6 +63,46 @@ private:
     bool render(const Json& body, std::string& prompt, std::string& err, Json* tools_out = nullptr, Json* kwargs_out = nullptr,
                 std::vector<std::pair<size_t, size_t>>* plain = nullptr, Json* images = nullptr);
 
+    // the model's lifecycle (serve/service.py load, unload, ensure_loaded): loaded in the background at start, ended
+    // between requests by POST /unload (QUIT: the engine writes what it holds first), loaded again by the next request
+    enum class Load { Unloaded, Loading, Loaded, Failed };
+    bool load_engine(std::string& err);     // starts the engine (life_mu_ not held, no other start or end running)
+    bool ensure_engine(std::string& err);   // waits for a load under way; loads an unloaded or dead engine
+    std::string unload_engine();            // "unloaded", "not loaded" or "busy"
+    Json model_row();
+    Json slot_rows();
+    Json status_json();
+    Json props_json();
+    // one solo run, its events counted into the live request's figures
+    bool run_gen(const GenRequest& g, const std::function<bool(const GenEvent&)>& on_event, GenDone& done, std::string& err,
+                 bool& err_request);
+    void begin_live(const char* api, int64_t max_tokens);
+    void end_live(const Json& timings);
+    std::mutex life_mu_;
+    std::condition_variable life_cv_;
+    Load load_ = Load::Unloaded;
+    std::string load_err_;
+    bool boot_failed_ = false;
+    std::thread loader_;
+    std::atomic<int64_t> ctx_{0};      // the engine's context (the same for every load of one config)
+    int64_t configured_ctx_ = 0;       // the config's, before the first load
+    double started_at_ = 0;
+    bool images_ = false;              // the engine encodes images (--vision)
+    bool eos_merged_ = false;
+    std::string template_src_;
+    // the request the solo engine runs, and the last one (serve/service.py status, slot_last, last_timings)
+    struct Live {
+        bool busy = false;
+        std::string api;
+        double started = 0, first_token = -1;
+        int64_t prompt = 0, prefill_done = 0, generated = 0, max_tokens = -1, reused = -1;
+    };
+    std::mutex live_mu_;
+    Live live_;
+    int64_t ctx_held_ = 0;
+    Json last_timings_;
+    int64_t requests_done_ = 0;
+    double last_request_at_ = 0;
     FrontConfig cfg_;
     Engine engine_;
     Vocab vocab_;

@@ -25,6 +25,17 @@ std::string random_id(const char* prefix) {
     return b;
 }
 
+double now_f() {
+    return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// runs `f` when the scope ends
+template <class F>
+struct ScopeExit {
+    F f;
+    ~ScopeExit() { f(); }
+};
+
 int64_t now_s() {
     return (int64_t) std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
@@ -517,27 +528,334 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
         err = cfg.pack + ": no chat template (" + terr + ")";
         return false;
     }
+    started_at_ = now_f();
+    if (has_template) template_src_.assign((const char*) tbytes.data(), tbytes.size());
+    for (size_t i = 0; i + 1 < cfg.engine_args.size(); ++i)
+        if (cfg.engine_args[i] == "--max-context") configured_ctx_ = std::atoll(cfg.engine_args[i + 1].c_str());
+    images_ = std::find(cfg.engine_args.begin(), cfg.engine_args.end(), "--vision") != cfg.engine_args.end();
     if (cfg.engine_exe.empty()) return true;   // the routes that need no engine only (tests)
-    std::vector<std::string> args{"--model", cfg.pack};
-    args.insert(args.end(), cfg.engine_args.begin(), cfg.engine_args.end());
-    if (!engine_.start(cfg.engine_exe, args, cfg.engine_log, err)) return false;
-    for (const int32_t id : engine_.eos_ids())
-        if (std::find(eos_ids_.begin(), eos_ids_.end(), id) == eos_ids_.end()) eos_ids_.push_back(id);
+    // the model loads while the server already answers (serve/service.py start_load); requests wait for it, and a
+    // failed load at start ends the server
+    load_ = Load::Loading;
+    loader_ = std::thread([this] {
+        std::string e;
+        const bool ok = load_engine(e);
+        {
+            std::lock_guard<std::mutex> lk(life_mu_);
+            load_ = ok ? Load::Loaded : Load::Failed;
+            load_err_ = e;
+            boot_failed_ = !ok;
+        }
+        life_cv_.notify_all();
+        if (!ok) {
+            std::fprintf(stderr, "[front] the model could not be loaded: %s\n", e.c_str());
+            server_.stop();
+        }
+    });
     return true;
+}
+
+bool Front::load_engine(std::string& err) {
+    engine_.close(1000);   // a dead engine's process and reader go first
+    std::vector<std::string> args{"--model", cfg_.pack};
+    args.insert(args.end(), cfg_.engine_args.begin(), cfg_.engine_args.end());
+    const double t0 = now_f();
+    if (!engine_.start(cfg_.engine_exe, args, cfg_.engine_log, err)) return false;
+    ctx_ = ctx_.load();
+    if (!eos_merged_) {   // the first load, before any request reads them
+        for (const int32_t id : engine_.eos_ids())
+            if (std::find(eos_ids_.begin(), eos_ids_.end(), id) == eos_ids_.end()) eos_ids_.push_back(id);
+        eos_merged_ = true;
+    }
+    std::printf("[front] model loaded in %.1f s  ctx=%lld\n", now_f() - t0, (long long) ctx_.load());
+    std::fflush(stdout);
+    return true;
+}
+
+bool Front::ensure_engine(std::string& err) {
+    std::unique_lock<std::mutex> lk(life_mu_);
+    life_cv_.wait(lk, [&] { return load_ != Load::Loading; });
+    if (load_ == Load::Loaded && engine_.alive()) return true;
+    if (boot_failed_) {
+        err = "the model could not be loaded: " + load_err_;
+        return false;
+    }
+    load_ = Load::Loading;   // unloaded or dead: this request loads it (serve/service.py ensure_loaded)
+    lk.unlock();
+    std::string e;
+    const bool ok = load_engine(e);
+    lk.lock();
+    load_ = ok ? Load::Loaded : Load::Failed;
+    load_err_ = ok ? std::string() : e;
+    life_cv_.notify_all();
+    if (!ok) err = "the model could not be loaded: " + e;
+    return ok;
+}
+
+std::string Front::unload_engine() {
+    std::unique_lock<std::mutex> g(gen_mu_, std::try_to_lock);
+    if (!g.owns_lock()) return "busy";
+    {
+        std::lock_guard<std::mutex> lk(live_mu_);
+        if (live_.busy) return "busy";
+    }
+    std::unique_lock<std::mutex> lk(life_mu_);
+    if (load_ == Load::Loading) return "busy";
+    if (load_ != Load::Loaded || !engine_.alive()) return "not loaded";
+    load_ = Load::Loading;   // ending: a request that comes meanwhile waits, then loads it again
+    lk.unlock();
+    engine_.close(300000);   // QUIT; with a disk tier it writes the conversations it holds first
+    lk.lock();
+    load_ = Load::Unloaded;
+    life_cv_.notify_all();
+    std::printf("[front] model unloaded, the next request loads it\n");
+    std::fflush(stdout);
+    return "unloaded";
+}
+
+bool Front::run_gen(const GenRequest& g, const std::function<bool(const GenEvent&)>& on_event, GenDone& done, std::string& err,
+                    bool& err_request) {
+    return engine_.generate(g, [&](const GenEvent& e) {
+        {
+            std::lock_guard<std::mutex> lk(live_mu_);
+            switch (e.kind) {
+            case GenEvent::Kind::Counted:
+                if (live_.prompt == 0) live_.prompt = e.a;
+                break;
+            case GenEvent::Kind::Progress:
+                live_.prefill_done = e.a;
+                break;
+            case GenEvent::Kind::Resume:
+                if (live_.reused < 0) live_.reused = e.a;
+                break;
+            case GenEvent::Kind::Token:
+                if (live_.first_token < 0) live_.first_token = now_f();
+                ++live_.generated;
+                break;
+            default:
+                break;
+            }
+        }
+        return on_event(e);
+    }, done, err, err_request);
+}
+
+void Front::begin_live(const char* api, int64_t max_tokens) {
+    std::lock_guard<std::mutex> lk(live_mu_);
+    live_ = Live{};
+    live_.busy = true;
+    live_.api = api;
+    live_.started = now_f();
+    live_.max_tokens = max_tokens;
+}
+
+void Front::end_live(const Json& timings) {
+    std::lock_guard<std::mutex> lk(live_mu_);
+    ctx_held_ = live_.prompt + live_.generated;
+    if (!timings.is_null()) last_timings_ = timings;
+    live_.busy = false;
+    ++requests_done_;
+    last_request_at_ = now_f();
+}
+
+Json Front::model_row() {
+    Load st;
+    {
+        std::lock_guard<std::mutex> lk(life_mu_);
+        st = load_;
+    }
+    const char* value = st == Load::Loading ? "loading" : st == Load::Loaded && engine_.alive() ? "loaded" : "unloaded";
+    Json m = Json::object();
+    m["id"] = cfg_.alias;
+    m["object"] = "model";
+    m["created"] = (int64_t) started_at_;
+    m["owned_by"] = "graphite";
+    m["status"] = Json::object();
+    m["status"]["value"] = value;
+    if (st == Load::Failed) {
+        m["status"]["value"] = "failed";
+        std::lock_guard<std::mutex> lk(life_mu_);
+        m["status"]["error"] = load_err_;
+    }
+    m["asleep"] = false;
+    m["meta"] = Json::object();
+    m["meta"]["n_ctx"] = ctx_.load() > 0 ? ctx_.load() : configured_ctx_;
+    m["architecture"] = Json::object();
+    Json in = Json::array();
+    in.push_back("text");
+    if (images_) in.push_back("image");
+    m["architecture"]["input_modalities"] = in;
+    Json outm = Json::array();
+    outm.push_back("text");
+    m["architecture"]["output_modalities"] = outm;
+    return m;
+}
+
+// /slots: the solo engine's one slot, as serve/service.py slot_table writes a row
+Json Front::slot_rows() {
+    std::lock_guard<std::mutex> lk(live_mu_);
+    const double now = now_f();
+    Json row = Json::object();
+    row["id"] = 0;
+    row["n_ctx"] = ctx_.load();
+    row["is_processing"] = live_.busy;
+    row["state"] = "idle";
+    row["api"] = Json();
+    row["model"] = Json();
+    row["tok_s"] = 0.0;
+    row["generated"] = 0;
+    row["max_tokens"] = Json();
+    row["prompt_tokens"] = 0;
+    row["prefill_done"] = 0;
+    row["reused"] = Json();
+    row["ttft_s"] = Json();
+    row["draft_len"] = Json();
+    row["ctx_used"] = ctx_held_;
+    row["drafts_offered"] = Json();
+    row["drafts_accepted"] = Json();
+    row["started"] = Json();
+    row["path"] = Json();
+    row["prompt_ms"] = Json();
+    row["accept_pos"] = Json();
+    row["accept_hist"] = Json();
+    row["hit"] = Json();
+    if (live_.busy) {
+        const bool decoding = live_.first_token >= 0;
+        row["state"] = decoding ? "decoding" : "prefill";
+        row["api"] = live_.api;
+        row["model"] = cfg_.alias;
+        const double dt = now - live_.first_token;
+        row["tok_s"] = decoding && dt > 0 ? std::round(live_.generated / dt * 10) / 10 : 0.0;
+        row["generated"] = live_.generated;
+        row["max_tokens"] = live_.max_tokens > 0 ? Json(live_.max_tokens) : Json();
+        row["prompt_tokens"] = live_.prompt;
+        row["prefill_done"] = decoding ? live_.prompt : std::min(live_.prefill_done, live_.prompt);
+        row["ctx_used"] = live_.prompt + live_.generated;
+        row["reused"] = live_.reused >= 0 ? Json(live_.reused) : Json();
+        row["ttft_s"] = decoding ? Json(std::round((live_.first_token - live_.started) * 100) / 100) : Json();
+        row["started"] = live_.started;
+    }
+    Json rows = Json::array();
+    rows.push_back(row);
+    return rows;
+}
+
+// /v1/status (serve/service.py v1_status): model, context, APIs, activity and the last timings
+Json Front::status_json() {
+    Json s = Json::object();
+    Load st;
+    {
+        std::lock_guard<std::mutex> lk(life_mu_);
+        st = load_;
+    }
+    s["service"] = "basalt";
+    s["model"] = cfg_.alias;
+    s["loaded"] = st == Load::Loaded && engine_.alive();
+    s["loading"] = st == Load::Loading;
+    s["load"] = Json();
+    s["asleep"] = false;
+    s["auto_load"] = true;
+    s["external_sleep"] = false;
+    s["structured_output"] = Json::object();
+    Json formats = Json::array();
+    formats.push_back("json_object");
+    formats.push_back("json_schema");
+    s["structured_output"]["formats"] = formats;
+    s["structured_output"]["method"] = "grammar";
+    s["structured_output"]["constrained_decoding"] = cfg_.grammar;
+    s["structured_output"]["stream_buffered"] = false;
+    const Json& info = engine_.info();
+    s["engine"] = info.get("version") ? *info.get("version") : Json();
+    s["started"] = (int64_t) started_at_;
+    s["uptime_s"] = (int64_t) (now_f() - started_at_);
+    const int64_t ctx = ctx_.load();
+    s["cache_max_tokens"] = ctx;
+    s["context"] = Json::object();
+    s["context"]["native"] = ctx;
+    s["context"]["max_positions"] = ctx;
+    s["context"]["elastic_kv_ceiling"] = info.get("elastic_kv_ceiling") ? *info.get("elastic_kv_ceiling") : Json();
+    s["concurrency"] = Json::object();
+    s["concurrency"]["serving"] = 1;
+    s["concurrency"]["requested"] = 1;
+    Json dialects = Json::array();
+    dialects.push_back("/v1/chat/completions");
+    dialects.push_back("/v1/completions");
+    s["dialects"] = dialects;
+    s["vision"] = Json::object();
+    s["vision"]["enabled"] = images_;
+    s["vision"]["available"] = images_;
+    s["vision"]["error"] = Json();
+    {
+        std::lock_guard<std::mutex> lk(live_mu_);
+        s["activity"] = Json::object();
+        s["activity"]["requests"] = requests_done_ + (live_.busy ? 1 : 0);
+        s["activity"]["in_flight"] = live_.busy ? 1 : 0;
+        s["activity"]["last_request_at"] = last_request_at_ > 0 ? Json((int64_t) last_request_at_) : Json();
+        s["last_timings"] = last_timings_;
+    }
+    s["machine"] = Json();
+    return s;
+}
+
+// /props (serve/handler.py _props): llama.cpp's shape
+Json Front::props_json() {
+    Json params = Json::object();
+    static const std::pair<const char*, const char*> names[] = {{"temperature", "temperature"}, {"top_p", "top_p"}, {"top_k", "top_k"},
+                                                                {"min_p", "min_p"}, {"seed", "seed"}, {"repetition_penalty", "repeat_penalty"},
+                                                                {"presence_penalty", "presence_penalty"}, {"frequency_penalty", "frequency_penalty"},
+                                                                {"penalty_last_n", "repeat_last_n"}};
+    for (const auto& [k, v] : cfg_.sampling_defaults.members())
+        for (const auto& [from, to] : names)
+            if (k == from) params[to] = v;
+    params["n_predict"] = -1;
+    Json p = Json::object();
+    p["default_generation_settings"] = Json::object();
+    p["default_generation_settings"]["n_ctx"] = ctx_.load();
+    p["default_generation_settings"]["params"] = params;
+    p["total_slots"] = 1;
+    p["model_alias"] = cfg_.alias;
+    p["chat_template"] = template_src_;
+    p["modalities"] = Json::object();
+    p["modalities"]["vision"] = images_;
+    p["modalities"]["video"] = false;
+    p["models_autoload"] = true;
+    {
+        std::lock_guard<std::mutex> lk(life_mu_);
+        p["is_sleeping"] = !(load_ == Load::Loaded && engine_.alive());
+    }
+    Json caps = Json::object();   // serve/models: qwen.py for Qwen4, decoder.py for the decoder family
+    caps["supports_tool_calls"] = true;
+    caps["supports_parallel_tool_calls"] = qwen4_ || !llama_;
+    caps["supports_reasoning_effort"] = qwen4_;
+    caps["supports_system_role"] = true;
+    caps["supports_preserve_reasoning"] = qwen4_;
+    p["chat_template_caps"] = caps;
+    p["model_path"] = cfg_.pack;
+    const Json& info = engine_.info();
+    if (const Json* v = info.get("version")) p["build_info"] = "basalt " + (v->is_string() ? v->str() : v->dump());
+    p["basalt"] = Json::object();
+    p["basalt"]["version"] = info.get("version") ? *info.get("version") : Json();
+    p["basalt"]["capabilities"] = Json::array();
+    return p;
 }
 
 bool Front::serve(std::string& err) {
     if (!server_.listen(cfg_.host, cfg_.port, err)) return false;
-    std::printf("[front] ready    http://%s:%d/v1  model %s  ctx=%lld\n", cfg_.host.c_str(), server_.port(), cfg_.alias.c_str(),
-                (long long) engine_.context());
+    std::printf("[front] listening http://%s:%d/v1  model %s\n", cfg_.host.c_str(), server_.port(), cfg_.alias.c_str());
     std::fflush(stdout);
     server_.serve([this](const http::Request& rq, http::Response& rs) { handle(rq, rs); });
+    std::lock_guard<std::mutex> lk(life_mu_);
+    if (boot_failed_) {
+        err = "the model could not be loaded: " + load_err_;
+        return false;
+    }
     return true;
 }
 
 void Front::stop() {
     server_.stop();
-    engine_.close();
+    if (loader_.joinable()) loader_.join();
+    engine_.close(300000);
 }
 
 void Front::json_reply(http::Response& res, int status, const Json& body) { res.send(status, "application/json", body.dump()); }
@@ -615,12 +933,12 @@ void Front::completions(const http::Request& req, http::Response& res, const Jso
     const Json body = with_defaults(body_in, cfg_.sampling_defaults);
     const Json* p = body.get("prompt");
     if (!p || !p->is_string()) return error_reply(res, 400, "prompt must be a string");
-    if (!engine_.alive()) return error_reply(res, 503, "the engine is not running", "server_error");
+    if (std::string lerr; !ensure_engine(lerr)) return error_reply(res, 503, lerr, "server_error");
     GenRequest g;
     g.text = p->str();
     const int64_t want = body.get_int("max_tokens", body.get_int("max_completion_tokens", -1));
     g.clip = want <= 0;
-    g.max_new = want > 0 ? want : engine_.context();
+    g.max_new = want > 0 ? want : ctx_.load();
     // sampling keys as the Python front sends them (serve/engine/process.py sampling_keys)
     sampling_keys(body, g.keys);
     StopMatcher stops;
@@ -648,11 +966,16 @@ void Front::completions(const http::Request& req, http::Response& res, const Jso
         return c;
     };
     std::lock_guard<std::mutex> lk(gen_mu_);
+    if (std::string lerr; !engine_.alive() && !ensure_engine(lerr)) return error_reply(res, 503, lerr, "server_error");
+    begin_live("completions", want);
+    Json live_t;
+    const auto live_end = [&] { end_live(live_t); };
+    ScopeExit<decltype(live_end)> live_guard{live_end};
     if (stream && !res.sse_begin()) return;
     GenDone done;
     std::string err;
     bool err_request = false;
-    const bool ok = engine_.generate(g, [&](const GenEvent& e) {
+    const bool ok = run_gen(g, [&](const GenEvent& e) {
         if (e.kind == GenEvent::Kind::Counted) prompt_tokens = e.a;
         if (e.kind == GenEvent::Kind::Heartbeat) {
             if (res.client_gone() || (stream && !res.sse_comment("keep-alive"))) {
@@ -699,6 +1022,7 @@ void Front::completions(const http::Request& req, http::Response& res, const Jso
         finish = done.finish == "stop" ? "stop" : "length";
     }
     if (prompt_tokens == 0) prompt_tokens = done.prompt;
+    live_t = timings_of(done, prompt_tokens, generated);
     Json usage = Json::object();
     usage["prompt_tokens"] = prompt_tokens;
     usage["completion_tokens"] = generated;
@@ -759,7 +1083,7 @@ void Front::chat(http::Response& res, const Json& body_in) {
         if (!vision_.read(part, bytes, err)) return error_reply(res, 400, err);
         images.push_back(std::move(bytes));
     }
-    if (!engine_.alive()) return error_reply(res, 503, "the engine is not running", "server_error");
+    if (std::string lerr; !ensure_engine(lerr)) return error_reply(res, 503, lerr, "server_error");
     const bool off = kwargs.get("enable_thinking") && kwargs.get("enable_thinking")->is_bool() && !kwargs.get("enable_thinking")->as_bool();
     const bool thinking = (thinks_ || qwen4_) && !off;
     const bool has_tools = tools.is_array() && !tools.empty();
@@ -771,7 +1095,7 @@ void Front::chat(http::Response& res, const Json& body_in) {
     g.plain = plain;
     int64_t want = body.get_int("max_completion_tokens", body.get_int("max_tokens", -1));
     g.clip = want <= 0;
-    g.max_new = want > 0 ? want : engine_.context();
+    g.max_new = want > 0 ? want : ctx_.load();
     sampling_keys(body, g.keys);
     if (!spec.is_null()) g.keys.emplace_back("grammar", grammar_key(spec));
     StopMatcher stops;
@@ -884,6 +1208,11 @@ void Front::chat(http::Response& res, const Json& body_in) {
         }
     };
     std::lock_guard<std::mutex> lk(gen_mu_);
+    if (std::string lerr; !engine_.alive() && !ensure_engine(lerr)) return error_reply(res, 503, lerr, "server_error");
+    begin_live("openai", want);
+    Json live_t;
+    const auto live_end = [&] { end_live(live_t); };
+    ScopeExit<decltype(live_end)> live_guard{live_end};
     if (!images.empty()) {   // the prompt as ids: each image's pad as many pads as it has tokens (serve/service.py _expand_images)
         std::vector<int32_t> ids, pad, start, literal;
         std::string e2;
@@ -907,12 +1236,12 @@ void Front::chat(http::Response& res, const Json& body_in) {
             }
         }
         if (k != counts.size()) return error_reply(res, 400, "the prompt and its images do not match");
-        if ((int64_t) out.size() >= engine_.context()) return error_reply(res, 400, "the prompt with its images does not fit the context");
+        if ((int64_t) out.size() >= ctx_.load()) return error_reply(res, 400, "the prompt with its images does not fit the context");
         g.use_text = false;
         g.ids = std::move(out);
         g.embeddings = path;
         g.clip = false;
-        g.max_new = std::min<int64_t>(want > 0 ? want : engine_.context(), engine_.context() - (int64_t) g.ids.size());
+        g.max_new = std::min<int64_t>(want > 0 ? want : ctx_.load(), ctx_.load() - (int64_t) g.ids.size());
     }
     if (stream) {
         if (!res.sse_begin()) return;
@@ -934,10 +1263,10 @@ void Front::chat(http::Response& res, const Json& body_in) {
             const int64_t gp = (int64_t) ids.size() - (int64_t) tail.size();
             if (gp > 0 && gp < (int64_t) ids.size()) g.keys.emplace_back("gprompt", std::to_string(gp));
             if (g.use_text) {
-                const int64_t want_cap = g.clip ? engine_.context() : g.max_new;
+                const int64_t want_cap = g.clip ? ctx_.load() : g.max_new;
                 g.use_text = false;
                 g.clip = false;
-                g.max_new = std::min<int64_t>(want_cap, engine_.context() - (int64_t) ids.size());
+                g.max_new = std::min<int64_t>(want_cap, ctx_.load() - (int64_t) ids.size());
             }
             g.ids = std::move(ids);
         } else if (g.use_text) {
@@ -1013,7 +1342,7 @@ void Front::chat(http::Response& res, const Json& body_in) {
         pass.max_new = cap;
         const int64_t n_pass0 = generated;
         bool wrap = false, looped = false, ended_thinking = false, resumed = false, broke = false, opens = false;
-        ok = engine_.generate(pass, [&](const GenEvent& e) {
+        ok = run_gen(pass, [&](const GenEvent& e) {
             if (e.kind == GenEvent::Kind::Counted) {
                 if (prompt_tokens == 0) prompt_tokens = e.a;
                 if (pass.clip && e.b > 0 && e.b < cap) {   // the context's room cuts the pass's cap and the reply's
@@ -1206,6 +1535,7 @@ void Front::chat(http::Response& res, const Json& body_in) {
     usage["prompt_tokens_details"] = Json::object();
     usage["prompt_tokens_details"]["cached_tokens"] = std::min<int64_t>(done.reused, prompt_tokens);
     const Json timings = timings_of(done, prompt_tokens, generated);
+    live_t = timings;
     if (stream) {
         Json last = chunk(Json::object(), fin.c_str());
         last["usage"] = include_usage ? Json() : usage;
@@ -1255,27 +1585,69 @@ void Front::handle(const http::Request& req, http::Response& res) {
     std::string path = req.path;
     while (path.size() > 1 && path.back() == '/') path.pop_back();
     if (req.method == "GET") {
-        if (path == "/health") {
+        if (path == "/health") {   // serve/handler.py: the load's state with the model's facts
             Json h = Json::object();
+            Load st;
+            {
+                std::lock_guard<std::mutex> lk(life_mu_);
+                st = load_;
+            }
             h["status"] = "ok";
+            h["max_context"] = ctx_.load();
+            h["model"] = cfg_.alias;
+            h["images"] = images_;
+            h["api_key"] = !cfg_.api_key.empty();
+            h["loaded"] = st == Load::Loaded && engine_.alive();
+            h["loading"] = st == Load::Loading;
+            h["service"] = "basalt";
+            h["percent"] = Json();
+            h["swap"] = Json();
             return json_reply(res, 200, h);
         }
-        if (path == "/v1/models" || path == "/models") {
-            Json m = Json::object();
-            m["id"] = cfg_.alias;
-            m["object"] = "model";
-            m["created"] = now_s();
-            m["owned_by"] = "graphite";
-            m["context_length"] = engine_.context();
+        if (path == "/v1/models" || path == "/models") {   // "models" is what newer Codex builds decode
+            Json rows = Json::array();
+            rows.push_back(model_row());
             Json out = Json::object();
             out["object"] = "list";
-            out["data"] = Json::array();
-            out["data"].push_back(m);
+            out["data"] = rows;
+            out["models"] = rows;
             return json_reply(res, 200, out);
+        }
+        if (path == "/slots") return json_reply(res, 200, slot_rows());
+        if (path == "/props") return json_reply(res, 200, props_json());
+        if (path == "/v1/status") {
+            Json s = status_json();
+            Json rows = Json::array();
+            rows.push_back(model_row());
+            s["models"] = rows;
+            s["swap"] = Json();
+            return json_reply(res, 200, s);
+        }
+        if (path == "/unload" || path == "/load" || path == "/v1/chat/completions" || path == "/v1/completions" || path == "/tokenize" ||
+            path == "/detokenize" || path == "/apply-template") {
+            Json e = Json::object();
+            e["error"] = Json::object();
+            e["error"]["type"] = "invalid_request_error";
+            e["error"]["message"] = path + " answers a POST, not a GET";
+            res.send(405, "application/json", e.dump(), {{"Allow", "POST"}});
+            return;
         }
         return error_reply(res, 404, "no route " + path);
     }
     if (req.method != "POST") return error_reply(res, 405, "method not allowed");
+    if (path == "/unload") {   // between requests (serve/handler.py): 409 while one runs
+        Json out = Json::object();
+        const std::string r = unload_engine();
+        out["status"] = r;
+        return json_reply(res, r == "busy" ? 409 : 200, out);
+    }
+    if (path == "/load") {   // ahead of a request
+        std::string lerr;
+        if (!ensure_engine(lerr)) return error_reply(res, 503, lerr, "server_error");
+        Json out = Json::object();
+        out["status"] = "loaded";
+        return json_reply(res, 200, out);
+    }
     Json body;
     std::string err;
     if (!Json::parse(req.body, body, err) || !body.is_object()) return error_reply(res, 400, "the body is not a JSON object: " + err);
