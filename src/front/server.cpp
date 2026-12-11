@@ -536,6 +536,11 @@ bool logit_bias_key(const Json& body, const Json& info, std::vector<std::pair<st
         err = "logit_bias: this engine build cannot apply token biases";
         return false;
     }
+    // an engine with batch slots applies a bias only with its slot_bias (serve/api/logit_bias.py checked)
+    if (!bias.empty() && std::atoll(info.get_string("batch_slots").c_str()) > 0 && !info.get("slot_bias")) {
+        err = "logit_bias: not supported beside other slots on this model";
+        return false;
+    }
     if (bias.empty()) return true;
     std::string k;
     for (const auto& [id, b] : bias) {
@@ -2404,6 +2409,7 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
         for (const int32_t t : extra) {
             ++generated;
             reply.push_back(t);
+            if (parser.reasoning()) ++o.reasoning_tokens;   // the close the server writes counts as thinking until it closes
             on_events(feed_server(detok.push(t)));
         }
         if (stop_hit) {
