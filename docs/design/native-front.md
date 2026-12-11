@@ -1,0 +1,78 @@
+# The native front: the HTTP server in C++, no Python
+
+Status: design and order of work; phase 0 in progress.
+
+## What the front does today (serve/, Python)
+
+`basalt serve` runs `python -m serve.server`, which spawns the engine (`basalt --serve`) per model and drives it over a
+line protocol on the engine's stdin/stdout (`serve/engine/process.py`, `src/program/serve/protocol.cpp`,
+`commands.cpp`). About 22 thousand lines of Python besides the tests:
+
+| Part | Python | What it does |
+| --- | --- | --- |
+| HTTP | handler.py, server.py, security.py | `ThreadingHTTPServer` (HTTP/1.0, a thread a connection), routes, API key, Host/Origin checks, CORS, SSE, client-gone watch |
+| APIs | api/*.py, handler.py | OpenAI chat/completions, Anthropic messages, OpenAI Responses (stateless), llama.cpp routes, KoboldCpp routes |
+| Prompts | frontend.py, prompt.py, models/*.py | chat templates in jinja2; hand-written encoders for Qwen4 and DeepSeek 4.1; literal-tag protection |
+| Output | frontend.py, models/*.py, util/text.py | detokenizing, reasoning / content / tool-call parsing per model, stop strings |
+| Generation | service.py | the run loop: thinking budgets, answer-now, forced tool choice, heartbeats, accounting |
+| Engine | engine/process.py, slots.py, lifeline.py | spawn, READY/INFO, line pump, GEN/GENT/BGEN, STOP, restarts, batch admission |
+| Router | router.py, parking.py, startup.py | one model loaded at a time, a turn queue, swaps, sleep/park |
+| Status | monitor.py, prometheus.py, totals.py, util/telemetry.py, util/ui_state.py, web/ | the stats page (a dashboard, not a chat), /metrics, request monitor, totals |
+| Media | engine/vision.py, image_source.py, api/documents.py | image fetch and normalisation (Pillow for rotated JPEG and odd formats), PDF text (pypdf) |
+
+Already in C++: the tokenizer (`include/basalt/program/tokenizer.hpp`, text prompts are tokenized by the engine), the
+sampler chain, grammars from JSON schemas and tools (`src/program/grammar`), logprobs, image and video decoding and
+resizing, the vision encoders. Third-party Python in the front: jinja2, regex (the Python BPE), Pillow, pypdf, psutil.
+
+## End state
+
+`basalt serve` is the front itself, in C++, in the same executable. It keeps the process split: the front spawns one
+engine child per model (`basalt --serve`) and speaks the existing line protocol, so an engine crash does not take the
+server down and the engine needs no change. Code under `src/front/` (headers `include/basalt/front/`):
+
+| Module | Job |
+| --- | --- |
+| `json` | a JSON value with member order kept; strict parser with a depth limit; compact writer (ASCII-escaped or UTF-8) |
+| `http` | sockets (Winsock / BSD), a thread a connection, HTTP/1.1 with keep-alive for plain answers, bodies by length or chunks with a size cap, SSE, a client-gone probe |
+| `jinja` | a Jinja2 interpreter for chat templates over `json` values: the statements, filters, tests and methods the shipped and GGUF templates use (list below), sandboxed (no attribute access beyond data) |
+| `engine_client` | spawn and supervise an engine, READY/INFO, the stdout pump, GENT/GEN with the sampling keys, T/P/PP/RESUME/DONE/ERR, STOP, QUIT, restarts; batch slots later |
+| `dialect` | per model family: prompt rendering (a template, or a hand-written encoder for Qwen4), the output parser (reasoning, content, tool calls), stop texts, thinking controls |
+| `service` | the run loop: render, generate, detokenize (UTF-8 safe), parse, stop strings, budgets, accounting |
+| `api_*` | OpenAI chat and completions, Anthropic messages, Responses, the llama.cpp routes, models/health/metrics |
+| `server` | config v2, flags, routing, auth, the router (one model loaded at a time), the stats page's feeds, static files |
+
+The web pages (serve/web: HTML, JS, CSS) stay as they are, served by the C++ front.
+
+### Jinja features to support
+
+From `serve/chat_template.jinja` and the pack and GGUF templates (llama 3, Qwen 2.5/3, Gemma, GLM, Hy4, Inkling):
+`if/elif/else`, `for` with `loop.index0/index/first/last/length/previtem/nextitem` and `else`, `set` (also block set),
+`namespace()` with attribute set, `macro` (called as an expression, piped), `break`/`continue`, `{% generation %}`
+(a no-op), whitespace control (`-`), `trim_blocks` and `lstrip_blocks`; operators `in`, `not in`, `~`, `+`, `-`, `*`,
+`/`, `//`, `%`, comparisons, `and/or/not`, conditional expressions, slicing `[a:b:c]`, attribute and item access;
+filters `trim, tojson, string, safe, items, default/d, length/count, upper, lower, capitalize, title, dictsort, map,
+list, first, last, join, replace, float, int, round, abs, select, reject, selectattr, rejectattr, unique, reverse, sort,
+indent, wordcount`; tests `string, iterable, mapping, sequence, number, integer, boolean, none, undefined, defined,
+true, false, even, odd, in`; methods `startswith, endswith, strip, lstrip, rstrip, split, upper, lower, replace, get,
+items, keys, values, format`; globals `raise_exception, strftime_now, range, namespace, bos_token, eos_token`.
+
+## Verification
+
+- C++ tests for `json`, `jinja` (the shipped templates rendered over fixed conversations) and the output parsers.
+- A differential run against the Python front while it exists: the same requests (chat, tools, streaming, reasoning,
+  Anthropic, apply-template, tokenize) to both fronts over one model at temperature 0; the token ids, texts and event
+  sequences must match. When everything matches for the decoder family and Qwen4, `basalt serve` switches and the Python
+  front goes.
+
+## Order of work
+
+0. `json`, `http`, `engine_client`; routes `/v1/completions` (raw prompt), `/tokenize`, `/detokenize`, `/v1/models`,
+   `/health`.
+1. `jinja`, the decoder family's dialect (Hermes JSON and Llama 3 tool calls, `<think>`), `/apply-template`,
+   `/v1/chat/completions` with SSE, stop strings; the differential run on Qwen3-8B and Llama-3.2-1B.
+2. Tools and `tool_choice`, structured output (the grammar spec the engine already reads), logprobs, logit bias;
+   `/v1/messages`, `/v1/responses`.
+3. Qwen4 (its encoder and parser), images, the batch slots (BGEN), the router and model swaps, `/metrics`, the stats
+   page's SSE feeds, config completeness; then `basalt serve` runs the native front and the Python front is removed.
+4. The rest by need: other dialects (Gemma 4, GLM, Hy4, DeepSeek, ERNIE, Inkling), documents, KoboldCpp routes,
+   Prometheus text, sleep/park.

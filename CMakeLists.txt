@@ -451,6 +451,11 @@ endif()
 if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_LLAMA OR BASALT_MODEL_QWEN2 OR BASALT_MODEL_QWEN3)
 # The shared dense stack (gated or plain attention, GDN layers, dense FFN or routed experts): the Qwen3.5 family and the
 # Llama-like decoders run on it
+# the native front (docs/design/native-front.md): JSON, HTTP, chat templates, the engine client, the APIs
+add_library(front STATIC src/front/json.cpp src/front/jinja.cpp)
+target_include_directories(front PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(front PUBLIC warnings)
+
 add_library(dense STATIC src/dense/model.cpp src/dense/forward.cpp src/dense/session.cpp src/dense/stage.cpp src/dense/far_tier.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(dense PUBLIC model kernels window_gemm mmq prefill_fp4 prefill_fp8 spec spec_gru kv_kitty core warnings ${_gpu_runtime_target})
@@ -2284,6 +2289,15 @@ if(BUILD_TESTING)
   add_executable(kitty_test tests/kernels/kitty_test.cpp)
   target_link_libraries(kitty_test PRIVATE kv_kitty warnings)
   basalt_cpu_test(NAME kitty_test COMMAND kitty_test)
+  add_executable(front_json_test tests/front/json_test.cpp)
+  add_executable(front_jinja_render tests/front/jinja_render.cpp)
+  target_link_libraries(front_jinja_render PRIVATE front core warnings)
+  target_link_libraries(front_json_test PRIVATE front warnings)
+  basalt_cpu_test(NAME front_json_test COMMAND front_json_test)
+  add_executable(text_state_test tests/spec/text_state_test.cpp)
+  target_link_libraries(text_state_test PRIVATE warnings)
+  target_include_directories(text_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  basalt_cpu_test(NAME text_state_test COMMAND text_state_test)
   # attention to Kitty pages against a CPU reference over the decoded pages
   add_executable(kitty_attn_parity tests/kernels/kitty_attn_parity.cpp)
   target_link_libraries(kitty_attn_parity PRIVATE kernels kv_kitty warnings ${_gpu_runtime_target})
