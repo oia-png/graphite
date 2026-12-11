@@ -59,6 +59,12 @@ private:
     void error_reply(http::Response& res, int status, const std::string& message, const char* type = "invalid_request_error");
     void completions(const http::Request& req, http::Response& res, const Json& body);
     void chat(http::Response& res, const Json& body);
+    // the run every chat API shares (src/front/server.cpp): a request as its API read it, how the API shapes the output,
+    // and what the run came to
+    struct ChatJob;
+    struct ChatSink;
+    struct ChatOutcome;
+    ChatOutcome run_chat(ChatJob& job, ChatSink& sink);
     void apply_template(http::Response& res, const Json& body);
     bool render(const Json& body, std::string& prompt, std::string& err, Json* tools_out = nullptr, Json* kwargs_out = nullptr,
                 std::vector<std::pair<size_t, size_t>>* plain = nullptr, Json* images = nullptr);
