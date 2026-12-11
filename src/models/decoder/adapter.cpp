@@ -332,9 +332,10 @@ private:
                     err = "decoder: --draft-gru by kind needs the model's vocabulary";
                     return false;
                 }
-                token_classes_.resize(tt->items.size());
+                const std::vector<std::string> vocab = tg.string_array("tokenizer.ggml.tokens");   // all of it, not get()'s sample
+                token_classes_.resize(vocab.size());
                 int marks = 0;
-                for (size_t i = 0; i < tt->items.size(); ++i) marks += (token_classes_[i] = spec::token_class(tt->items[i].s)) != 0;
+                for (size_t i = 0; i < vocab.size(); ++i) marks += (token_classes_[i] = spec::token_class(vocab[i])) != 0;
                 o.token_classes = token_classes_.data();
                 o.n_token_classes = (int64_t) token_classes_.size();
                 basalt::log::info("basalt decoder", "GRU drafters by kind of text: prose%s%s (%d tokens mark a kind's start or end)",

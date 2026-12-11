@@ -507,6 +507,34 @@ public:
         auto it = meta_.find(key);
         return it == meta_.end() ? nullptr : &it->second;
     }
+    /// A string array whole (get() keeps a sample of 64 items of each array; a vocabulary needs all of them): read
+    /// again from the header. Empty when the key is missing or not an array of strings.
+    std::vector<std::string> string_array(const std::string& key) const {
+        std::vector<std::string> out;
+        if (virtual_) {   // a pack's metadata: what it carries
+            if (const MetaValue* v = get(key); v && v->type == MetaType::ARRAY)
+                for (const MetaValue& x : v->items) out.push_back(x.s);
+            return out;
+        }
+        Cursor c(base_, size_);
+        c.skip(4 + 4 + 8);   // magic, version, tensors
+        const uint64_t n_kv = c.read<uint64_t>();
+        for (uint64_t i = 0; i < n_kv; ++i) {
+            const std::string k = c.str();
+            const MetaType t = (MetaType) c.read<uint32_t>();
+            if (k != key || t != MetaType::ARRAY) {
+                skip_value(c, t);
+                continue;
+            }
+            const MetaType elem = (MetaType) c.read<uint32_t>();
+            const uint64_t n = c.read<uint64_t>();
+            if (elem != MetaType::STRING || n > (1u << 26)) return out;
+            out.reserve((size_t) n);
+            for (uint64_t j = 0; j < n; ++j) out.push_back(c.str());
+            return out;
+        }
+        return out;
+    }
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
 
 private:
