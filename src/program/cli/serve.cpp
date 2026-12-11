@@ -1,5 +1,6 @@
 #include "serve.hpp"
 
+#include "basalt/front/server.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
@@ -8,13 +9,85 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 
 namespace basalt::program::cli {
 
 /// `basalt serve --config FILE` or `basalt serve MODEL.basalt [--python PY] [server args...]`: runs the Python server
 /// over this binary.  The server gets `--engine-bin` and what was typed; a MODEL.basalt argument stands for `--model MODEL.basalt`.
 /// Only returns on failure.
+namespace {
+
+/// `basalt serve --native --config FILE [--host H] [--port P] [--api-key K]`: the server in this process, in C++
+/// (docs/design/native-front.md), over an engine child of this binary.
+int serve_native(int argc, char** argv) {
+    basalt::front::FrontConfig cfg;
+    std::string config, err;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto value = [&]() -> std::string {
+            if (i + 1 >= argc) { basalt::log::error("basalt serve", "%s needs a value", a.c_str()); std::exit(2); }
+            return argv[++i];
+        };
+        if (a == "--native") continue;
+        if (a == "--config") config = value();
+        else if (a == "--host") cfg.host = value();
+        else if (a == "--port") cfg.port = std::atoi(value().c_str());
+        else if (a == "--api-key") cfg.api_key = value();
+        else if (a == "--api-key-file") {
+            const std::string path = value();
+            FILE* f = std::fopen(path.c_str(), "rb");
+            char buf[512] = {0};
+            const size_t n = f ? std::fread(buf, 1, sizeof buf - 1, f) : 0;
+            if (f) std::fclose(f);
+            cfg.api_key.assign(buf, n);
+            while (!cfg.api_key.empty() && (cfg.api_key.back() == '\n' || cfg.api_key.back() == '\r' || cfg.api_key.back() == ' ')) cfg.api_key.pop_back();
+        } else if (a == "--python") value();   // the Python server's interpreter: not used here
+        else { basalt::log::error("basalt serve", "--native: unknown option %s", a.c_str()); return 2; }
+    }
+    if (config.empty()) {
+        basalt::log::error("basalt", "usage: basalt serve --native --config FILE [--host H] [--port P] [--api-key K]");
+        return 2;
+    }
+    const std::string host = cfg.host;
+    const int port = cfg.port;
+    if (!basalt::front::load_config(config, cfg, err)) {
+        basalt::log::error("basalt serve", "%s", err.c_str());
+        return 1;
+    }
+    for (int i = 2; i < argc; ++i) {   // the command line wins over the file
+        if (std::strcmp(argv[i], "--host") == 0) cfg.host = host;
+        if (std::strcmp(argv[i], "--port") == 0) cfg.port = port;
+    }
+    cfg.engine_exe = basalt::platform::module_path();
+    const char* home = std::getenv("USERPROFILE");
+    if (!home) home = std::getenv("HOME");
+    const std::filesystem::path logs = std::filesystem::path(home ? home : ".") / ".cache" / "basalt";
+    std::error_code ec;
+    std::filesystem::create_directories(logs, ec);
+    cfg.engine_log = (logs / ("native-" + cfg.alias + ".log")).string();
+    std::printf("[front] model    %s (%s)\n[front] engine   %s, log %s\n", cfg.alias.c_str(), cfg.pack.c_str(), cfg.engine_exe.c_str(),
+                cfg.engine_log.c_str());
+    std::fflush(stdout);
+    basalt::front::Front front;
+    if (!front.start(cfg, err)) {
+        basalt::log::error("basalt serve", "%s", err.c_str());
+        return 1;
+    }
+    if (!front.serve(err)) {
+        basalt::log::error("basalt serve", "%s", err.c_str());
+        front.stop();
+        return 1;
+    }
+    front.stop();
+    return 0;
+}
+
+}  // namespace
+
 int serve_subcommand(int argc, char** argv) {
+    for (int i = 2; i < argc; ++i)
+        if (std::strcmp(argv[i], "--native") == 0) return serve_native(argc, argv);
     std::string python;
     std::vector<std::string> extra;
     bool have_model = false;

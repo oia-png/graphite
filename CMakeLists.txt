@@ -452,7 +452,7 @@ if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_LLAMA OR BASALT
 # The shared dense stack (gated or plain attention, GDN layers, dense FFN or routed experts): the Qwen3.5 family and the
 # Llama-like decoders run on it
 # the native front (docs/design/native-front.md): JSON, HTTP, chat templates, the engine client, the APIs
-add_library(front STATIC src/front/json.cpp src/front/jinja.cpp src/front/http.cpp src/front/engine.cpp src/front/tokens.cpp src/front/dialect.cpp src/front/qwen_parser.cpp src/front/qwen4.cpp src/front/server.cpp)
+add_library(front STATIC src/front/json.cpp src/front/jinja.cpp src/front/http.cpp src/front/engine.cpp src/front/tokens.cpp src/front/dialect.cpp src/front/qwen_parser.cpp src/front/qwen4.cpp src/front/server.cpp src/front/config.cpp)
 target_include_directories(front PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(front PUBLIC core tokenizer platform warnings)
 if(WIN32)
@@ -1154,7 +1154,7 @@ if(BUILD_TESTING AND NOT WIN32)
   set_tests_properties(list_flags_test PROPERTIES PASS_REGULAR_EXPRESSION "(^|\n)--list-flags\r?\n")
 endif()
 target_include_directories(basalt PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
-target_link_libraries(basalt PRIVATE models serve_shared engine_session ${_gpu_runtime_target})
+target_link_libraries(basalt PRIVATE models serve_shared engine_session front ${_gpu_runtime_target})
 basalt_embed_manifest(basalt)
 # `basalt serve` runs the Python server from the directory above bin/; the engine reads its expert profiles from data/profiles
 

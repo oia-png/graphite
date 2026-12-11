@@ -24,6 +24,13 @@ int main(int argc, char** argv) {
         else if (k == "--port") cfg.port = std::stoi(v);
         else if (k == "--log") cfg.engine_log = v;
         else if (k == "--api-key") cfg.api_key = v;
+        else if (k == "--config") {
+            std::string err;
+            if (!basalt::front::load_config(v, cfg, err)) {
+                std::fprintf(stderr, "[front] error: %s\n", err.c_str());
+                return 1;
+            }
+        }
     }
     for (; i < argc; ++i) cfg.engine_args.push_back(argv[i]);
     if (cfg.pack.empty()) {   // without --engine only the routes that need no engine answer

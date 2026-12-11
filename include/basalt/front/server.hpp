@@ -25,7 +25,13 @@ struct FrontConfig {
     std::string host = "127.0.0.1";
     int port = 8080;
     std::string api_key;              ///< empty: none
+    Json sampling_defaults = Json::object();   ///< the config's sampling (temperature, top_p, ...) under each request's
+    std::string reasoning_effort;     ///< the config's default effort, for a request that names none
 };
+
+/// A config file (version 2) as the front's settings: server host and port, the first model, its options and engine
+/// flags; a GGUF model stands for its companion pack. False with `err`.
+bool load_config(const std::string& path, FrontConfig& cfg, std::string& err);
 
 class Front {
 public:

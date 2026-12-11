@@ -157,6 +157,21 @@ bool effort_kwargs(const Json& value, Json& kw, std::string& err) {
     return false;
 }
 
+// the request's sampling with the config's defaults in the fields it leaves out; a greedy request takes no default
+// penalty (serve/service.py with_defaults)
+Json with_defaults(const Json& body, const Json& defaults) {
+    if (defaults.empty()) return body;
+    Json out = body;
+    const Json* t = body.get("temperature");
+    const bool greedy = t && t->is_number() && t->as_number() == 0;
+    for (const auto& [k, v] : defaults.members()) {
+        if (greedy && (k == "repetition_penalty" || k == "frequency_penalty" || k == "presence_penalty" || k == "penalty_last_n")) continue;
+        const Json* have = body.get(k);
+        if (!have || have->is_null()) out[k] = v;
+    }
+    return out;
+}
+
 }  // namespace
 
 bool openai_to_template(const Json& req, Json& messages, Json& tools, Json& kwargs, std::string& err) {
@@ -384,6 +399,12 @@ bool Front::render(const Json& body, std::string& prompt, std::string& err, Json
                    std::vector<std::pair<size_t, size_t>>* plain) {
     Json messages, tools, kwargs;
     if (!openai_to_template(body, messages, tools, kwargs, err)) return false;
+    // the server's default effort when the request names no effort and no thinking switch (serve/service.py thinking_kwargs)
+    if (!cfg_.reasoning_effort.empty() && !kwargs.contains("reasoning_effort") && !kwargs.contains("enable_thinking")) {
+        Json kw = Json::object();
+        if (effort_kwargs(Json(cfg_.reasoning_effort), kw, err))
+            for (const auto& [k, v] : kw.members()) kwargs[k] = v;
+    }
     // minimal is thinking off for a template without that level (serve/service.py minimal_off)
     if (kwargs.get_string("reasoning_effort") == "minimal") {
         kwargs.erase("reasoning_effort");
@@ -428,8 +449,9 @@ void Front::apply_template(http::Response& res, const Json& body) {
     json_reply(res, 200, out);
 }
 
-void Front::completions(const http::Request& req, http::Response& res, const Json& body) {
+void Front::completions(const http::Request& req, http::Response& res, const Json& body_in) {
     (void) req;
+    const Json body = with_defaults(body_in, cfg_.sampling_defaults);
     const Json* p = body.get("prompt");
     if (!p || !p->is_string()) return error_reply(res, 400, "prompt must be a string");
     if (!engine_.alive()) return error_reply(res, 503, "the engine is not running", "server_error");
@@ -532,7 +554,8 @@ void Front::completions(const http::Request& req, http::Response& res, const Jso
     json_reply(res, 200, out);
 }
 
-void Front::chat(http::Response& res, const Json& body) {
+void Front::chat(http::Response& res, const Json& body_in) {
+    const Json body = with_defaults(body_in, cfg_.sampling_defaults);
     if (const Json* n = body.get("n"); n && !(n->is_int() && n->as_int() == 1)) return error_reply(res, 400, "n: only 1 choice per request");
     std::string prompt, err;
     Json tools, kwargs;

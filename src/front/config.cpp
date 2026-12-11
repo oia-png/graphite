@@ -1,0 +1,162 @@
+// src/front/config.cpp - a config file (version 2, serve/config.py) as the native front's settings: the server's host
+// and port, the first model entry, its model options and its engine flags (include/basalt/front/server.hpp).
+#include "basalt/front/server.hpp"
+
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+namespace basalt::front {
+namespace {
+
+namespace fs = std::filesystem;
+
+std::string config_name(const std::string& key) {
+    std::string n;
+    for (char c : key) n += c == '_' ? '-' : (char) std::tolower((unsigned char) c);
+    while (n.rfind("--", 0) == 0) n.erase(0, 2);
+    return n;
+}
+
+std::string value_text(const Json& v) {
+    if (v.is_string()) return v.str();
+    if (v.is_int()) return std::to_string(v.as_int());
+    return py_float(v.as_number());
+}
+
+// the engine words of one entry (serve/config.py engine_words): a switch is its flag or nothing, a value or a list
+bool engine_words(const std::string& key, const Json& v, std::vector<std::string>& out, std::string& err) {
+    const std::string flag = "--" + config_name(key);
+    if (v.is_bool()) {
+        if (v.as_bool()) out.push_back(flag);
+        return true;
+    }
+    std::vector<Json> items = v.is_array() ? v.items() : std::vector<Json>{v};
+    for (const Json& x : items)
+        if (!(x.is_string() || x.is_number()) || (x.is_string() && x.str().empty())) {
+            err = "engine." + key + ": expected a string or number, or true/false for a switch";
+            return false;
+        }
+    out.push_back(flag);
+    for (const Json& x : items) out.push_back(value_text(x));
+    return true;
+}
+
+// the companion pack of a GGUF model (serve/engine/modelfile.py companion_pack): ~/.cache/basalt/gguf/<stem>-<key>.basalt,
+// the key the head of sha256(path|size|mtime_ns); found by its name's head when the key differs
+std::string companion(const std::string& gguf, std::string& err) {
+    const char* home = std::getenv("USERPROFILE");
+    if (!home) home = std::getenv("HOME");
+    const fs::path dir = fs::path(home ? home : ".") / ".cache" / "basalt" / "gguf";
+    const std::string stem = fs::path(gguf).stem().string();
+    std::error_code ec;
+    fs::path best;
+    fs::file_time_type best_t{};
+    for (const auto& e : fs::directory_iterator(dir, ec)) {
+        const std::string name = e.path().filename().string();
+        if (name.size() == stem.size() + 1 + 12 + 7 && name.rfind(stem + "-", 0) == 0 && e.path().extension() == ".basalt") {
+            const auto t = e.last_write_time(ec);
+            if (best.empty() || t > best_t) {
+                best = e.path();
+                best_t = t;
+            }
+        }
+    }
+    if (best.empty()) {
+        err = gguf + ": no companion pack in " + dir.string() + " (convert the GGUF once: tools/convert --companion)";
+        return {};
+    }
+    return best.string();
+}
+
+}  // namespace
+
+bool load_config(const std::string& path, FrontConfig& cfg, std::string& err) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        err = "cannot read " + path;
+        return false;
+    }
+    std::stringstream ss;
+    ss << f.rdbuf();
+    Json c;
+    if (!Json::parse(ss.str(), c, err) || !c.is_object()) {
+        err = path + ": " + (err.empty() ? "not a JSON object" : err);
+        return false;
+    }
+    if (c.get_int("version", 1) < 2) {
+        err = path + ": a version 1 config; convert it to version 2";
+        return false;
+    }
+    const fs::path here = fs::absolute(fs::path(path)).parent_path();
+    if (const Json* server = c.get("server"); server && server->is_object())
+        for (const auto& [k, v] : server->members()) {
+            const std::string n = config_name(k);
+            if (n == "host" && v.is_string()) cfg.host = v.str();
+            else if (n == "port" && v.is_number()) cfg.port = (int) v.as_int();
+            else if (n == "api-key") {
+                err = "api-key can't be set in a config file; pass --api-key on the command line";
+                return false;
+            }
+        }
+    const Json* models = c.get("models");
+    if (!models || !models->is_array() || models->empty() || !models->at(0).is_object()) {
+        err = path + ": models must list at least one model entry";
+        return false;
+    }
+    if (models->size() > 1) std::fprintf(stderr, "[front] warning: %zu models in %s; the native front serves the first\n", models->size(), path.c_str());
+    // model options the server reads, the rest the engine's own flags (the entry's own win over the shared ones)
+    static const char* model_options[] = {"gpu", "gpu-mode", "gpu-share", "vision", "max-running", "kv-pool", "idle-sleep", "idle-unload",
+        "min-free-vram-mib", "fit-max-tokens", "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens",
+        "answer-room", "temperature", "top-p", "top-k", "min-p", "presence-penalty", "frequency-penalty", "repetition-penalty",
+        "penalty-last-n", "seed", "video-max-tokens"};
+    const auto is_model_option = [&](const std::string& n) {
+        for (const char* o : model_options)
+            if (n == o) return true;
+        return false;
+    };
+    Json merged = Json::object();   // name -> value, the entry's over the shared engine section's
+    if (const Json* shared = c.get("engine"); shared && shared->is_object())
+        for (const auto& [k, v] : shared->members()) merged[config_name(k)] = v;
+    const Json& entry = models->at(0);
+    for (const auto& [k, v] : entry.members()) merged[config_name(k)] = v;
+    std::string model = merged.get_string("model");
+    if (model.empty()) {
+        err = "models[0]: \"model\" names the model file";
+        return false;
+    }
+    fs::path mp(model);
+    if (mp.is_relative()) mp = here / mp;
+    model = fs::absolute(mp).lexically_normal().string();
+    if (fs::path(model).extension() == ".gguf") {
+        model = companion(model, err);
+        if (model.empty()) return false;
+    }
+    cfg.pack = model;
+    cfg.alias = merged.get_string("alias", fs::path(model).stem().string());
+    for (const auto& [n, v] : merged.members()) {
+        if (n == "model" || n == "alias") continue;
+        if (is_model_option(n)) {
+            if (n == "gpu") cfg.engine_args.insert(cfg.engine_args.end(), {"--gpu", value_text(v)});
+            else if (n == "max-running" && v.is_number() && v.as_int() > 0) cfg.engine_args.insert(cfg.engine_args.end(), {"--max-running", std::to_string(v.as_int())});
+            else if (n == "kv-pool" && v.is_bool() && !v.as_bool()) cfg.engine_args.insert(cfg.engine_args.end(), {"--kv-pool", "off"});
+            else if (n == "temperature" || n == "top-p" || n == "top-k" || n == "min-p" || n == "presence-penalty" || n == "frequency-penalty" ||
+                     n == "repetition-penalty" || n == "penalty-last-n" || n == "seed")
+                cfg.sampling_defaults[n == "top-p" ? "top_p" : n == "top-k" ? "top_k" : n == "min-p" ? "min_p" : n == "presence-penalty" ? "presence_penalty"
+                                      : n == "frequency-penalty" ? "frequency_penalty" : n == "repetition-penalty" ? "repetition_penalty"
+                                      : n == "penalty-last-n" ? "penalty_last_n" : n] = v;
+            else if (n == "reasoning-effort" && v.is_string()) cfg.reasoning_effort = v.str();
+            else if (n != "grammar") std::fprintf(stderr, "[front] note: the model option %s is not read by the native front yet\n", n.c_str());
+            continue;
+        }
+        if (!engine_words(n, v, cfg.engine_args, err)) return false;
+    }
+    if (std::find(cfg.engine_args.begin(), cfg.engine_args.end(), "--gpu") == cfg.engine_args.end())
+        cfg.engine_args.insert(cfg.engine_args.end(), {"--gpu", "0"});
+    cfg.engine_args.insert(cfg.engine_args.end(), {"--grammar", "on"});
+    return true;
+}
+
+}  // namespace basalt::front
