@@ -76,4 +76,10 @@ private:
 /// object}, _call_id}, flat tools; and the template keywords (enable_thinking passed only when off). False with `err`.
 bool openai_to_template(const Json& req, Json& messages, Json& tools, Json& kwargs, std::string& err, Json* images = nullptr);
 
+/// A GGUF model's companion pack in the cache (serve/engine/modelfile.py companion_pack): ~/.cache/basalt/gguf/<stem>-<key>.basalt,
+/// the key the head of sha256(path|size|mtime_ns)
+std::string companion_path(const std::string& gguf);
+/// Make it (src/front/companion.cpp): the tokenizer, chat template and metadata; the weights stay in the GGUF
+bool make_companion(const std::string& gguf, const std::string& out, std::string& err);
+
 }  // namespace basalt::front

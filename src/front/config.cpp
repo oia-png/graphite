@@ -44,31 +44,14 @@ bool engine_words(const std::string& key, const Json& v, std::vector<std::string
     return true;
 }
 
-// the companion pack of a GGUF model (serve/engine/modelfile.py companion_pack): ~/.cache/basalt/gguf/<stem>-<key>.basalt,
-// the key the head of sha256(path|size|mtime_ns); found by its name's head when the key differs
+// the companion pack of a GGUF model (serve/engine/modelfile.py companion_pack), made once when the cache lacks it
 std::string companion(const std::string& gguf, std::string& err) {
-    const char* home = std::getenv("USERPROFILE");
-    if (!home) home = std::getenv("HOME");
-    const fs::path dir = fs::path(home ? home : ".") / ".cache" / "basalt" / "gguf";
-    const std::string stem = fs::path(gguf).stem().string();
-    std::error_code ec;
-    fs::path best;
-    fs::file_time_type best_t{};
-    for (const auto& e : fs::directory_iterator(dir, ec)) {
-        const std::string name = e.path().filename().string();
-        if (name.size() == stem.size() + 1 + 12 + 7 && name.rfind(stem + "-", 0) == 0 && e.path().extension() == ".basalt") {
-            const auto t = e.last_write_time(ec);
-            if (best.empty() || t > best_t) {
-                best = e.path();
-                best_t = t;
-            }
-        }
-    }
-    if (best.empty()) {
-        err = gguf + ": no companion pack in " + dir.string() + " (convert the GGUF once: tools/convert --companion)";
-        return {};
-    }
-    return best.string();
+    const std::string out = companion_path(gguf);
+    std::error_code ec0;
+    if (fs::is_regular_file(out, ec0)) return out;
+    if (!make_companion(gguf, out, err)) return {};
+    std::fprintf(stderr, "[server] %s: companion pack %s (the weights stay in the GGUF)\n", fs::path(gguf).filename().string().c_str(), out.c_str());
+    return out;
 }
 
 }  // namespace
