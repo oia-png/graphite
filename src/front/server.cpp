@@ -44,6 +44,21 @@ double now_f() {
     return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+// a stream's keep-alive: the heartbeats come every second, a comment goes out after 10 s without a write
+struct KeepAlive {
+    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+    void wrote() { last = std::chrono::steady_clock::now(); }
+    bool due(double s = 10.0) const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count() >= s; }
+};
+
+// the engine ended a request itself (DONE error or room): an error, as serve/service.py raises it
+const char* engine_end_error(const std::string& finish) {
+    if (finish == "room")
+        return "the KV pool had no room for this conversation to grow while every running request waited for room; the conversation is kept, so asking again continues it";
+    if (finish == "error") return "the grammar allowed no token to continue the reply; the engine log has the state";
+    return nullptr;
+}
+
 // runs `f` when the scope ends
 template <class F>
 struct ScopeExit {
@@ -1454,10 +1469,26 @@ bool Front::load_engine(std::string& err) {
     return true;
 }
 
-bool Front::ensure_engine(std::string& err) {
+bool Front::ensure_engine(std::string& err, bool holding_gen) {
+    {
+        std::unique_lock<std::mutex> lk(life_mu_);
+        life_cv_.wait(lk, [&] { return load_ != Load::Loading; });
+        if (load_ == Load::Loaded && engine_.alive()) return true;
+        if (boot_failed_) {
+            err = "the model could not be loaded: " + load_err_;
+            return false;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(live_mu_);
+        last_request_at_ = now_f();   // a load is a request's start: the idle unload waits for it
+    }
+    // a (re)load holds the solo engine, as serve/service.py loads under its fifo (lock order: gen_mu_, then life_mu_)
+    std::unique_lock<std::mutex> g(gen_mu_, std::defer_lock);
+    if (!holding_gen) g.lock();
     std::unique_lock<std::mutex> lk(life_mu_);
     life_cv_.wait(lk, [&] { return load_ != Load::Loading; });
-    if (load_ == Load::Loaded && engine_.alive()) return true;
+    if (load_ == Load::Loaded && engine_.alive()) return true;   // another request loaded it meanwhile
     if (boot_failed_) {
         err = "the model could not be loaded: " + load_err_;
         return false;
@@ -1480,6 +1511,10 @@ std::string Front::unload_engine() {
     {
         std::lock_guard<std::mutex> lk(live_mu_);
         if (live_.busy) return "busy";
+    }
+    {
+        std::lock_guard<std::mutex> lk(reqs_mu_);
+        if (!reqs_.empty()) return "busy";   // a request waits for the engine (serve/service.py: queued is busy)
     }
     std::unique_lock<std::mutex> lk(life_mu_);
     if (load_ == Load::Loading) return "busy";
@@ -1739,6 +1774,14 @@ void Front::stop() {
     stopping_ = true;
     if (idle_.joinable()) idle_.join();
     if (loader_.joinable()) loader_.join();
+    // the running request ends first (its connection thread still uses the engine), for at most a minute
+    for (int i = 0; i < 600; ++i) {
+        if (gen_mu_.try_lock()) {
+            gen_mu_.unlock();
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
     engine_.close(300000);
 }
 
@@ -1829,7 +1872,8 @@ void Front::completions(const http::Request& req, http::Response& res, const Jso
     if (std::string lerr; !ensure_engine(lerr)) return error_reply(res, 503, lerr, "server_error");
     GenRequest g;
     g.text = p->str();
-    const int64_t want = body.get_int("max_tokens", body.get_int("max_completion_tokens", -1));
+    int64_t want = 0;
+    if (std::string merr; !checked_max_tokens(body, {"max_tokens", "max_completion_tokens"}, want, merr)) return error_reply(res, 400, merr);
     g.clip = want <= 0;
     g.max_new = want > 0 ? want : ctx_.load();
     // sampling keys as the Python front sends them (serve/engine/process.py sampling_keys)
@@ -1859,7 +1903,7 @@ void Front::completions(const http::Request& req, http::Response& res, const Jso
         return c;
     };
     std::lock_guard<std::mutex> lk(gen_mu_);
-    if (std::string lerr; !engine_.alive() && !ensure_engine(lerr)) return error_reply(res, 503, lerr, "server_error");
+    if (std::string lerr; !engine_.alive() && !ensure_engine(lerr, true)) return error_reply(res, 503, lerr, "server_error");
     begin_live("completions", want);
     Json live_t;
     const auto live_end = [&] { end_live(live_t); };
@@ -1868,26 +1912,33 @@ void Front::completions(const http::Request& req, http::Response& res, const Jso
     GenDone done;
     std::string err;
     bool err_request = false;
+    KeepAlive ka;
+    bool eos = false;
     const bool ok = run_gen(g, [&](const GenEvent& e) {
         if (e.kind == GenEvent::Kind::Counted) prompt_tokens = e.a;
         if (e.kind == GenEvent::Kind::Heartbeat) {
-            if (res.client_gone() || (stream && !res.sse_comment("keep-alive"))) {
+            if (res.client_gone() || (stream && ka.due() && !res.sse_comment("keep-alive"))) {
                 client_gone = true;
                 return false;
             }
+            if (stream && ka.due()) ka.wrote();
             return true;
         }
         if (e.kind != GenEvent::Kind::Token) return true;
-        ++generated;
-        if (std::find(eos_ids_.begin(), eos_ids_.end(), (int32_t) e.a) != eos_ids_.end()) {
+        if (std::find(eos_ids_.begin(), eos_ids_.end(), (int32_t) e.a) != eos_ids_.end()) {   // not part of the reply
             finish = "stop";
+            eos = true;
             return false;
         }
+        ++generated;
         bool hit = false;
         const std::string piece = stops.feed(detok.push((int32_t) e.a), hit);
-        if (stream && !piece.empty() && !res.sse_data(chunk(piece, nullptr).dump())) {
-            client_gone = true;
-            return false;
+        if (stream && !piece.empty()) {
+            if (!res.sse_data(chunk(piece, nullptr).dump())) {
+                client_gone = true;
+                return false;
+            }
+            ka.wrote();
         }
         text += piece;
         if (hit) {
@@ -1897,22 +1948,24 @@ void Front::completions(const http::Request& req, http::Response& res, const Jso
         }
         return true;
     }, done, err, err_request);
-    if (!ok) {
+    if (ok && !client_gone && engine_end_error(done.finish)) err = engine_end_error(done.finish);
+    if (!ok || (!client_gone && engine_end_error(done.finish))) {
         if (stream) {
             Json e = Json::object();
             e["error"] = Json::object();
             e["error"]["message"] = err;
             res.sse_data(e.dump());
+            res.sse_data("[DONE]");
             return;
         }
         return error_reply(res, err_request ? 400 : 500, err, err_request ? "invalid_request_error" : "server_error");
     }
     if (client_gone) return;
-    if (!stopped_by_text && finish != "stop") {   // the run's own end: what is held is text
+    if (!stopped_by_text && (finish != "stop" || eos)) {   // the run's own end, or its end token: what is held is text
         std::string rest = detok.flush() + stops.flush();
         if (stream && !rest.empty()) res.sse_data(chunk(rest, nullptr).dump());
         text += rest;
-        finish = done.finish == "stop" ? "stop" : "length";
+        if (!eos) finish = done.finish == "stop" ? "stop" : "length";
     }
     if (prompt_tokens == 0) prompt_tokens = done.prompt;
     live_t = timings_of(done, prompt_tokens, generated);
@@ -2028,8 +2081,12 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
                     o.stop_matched = stops.matched;
                 }
                 if (ev.text.empty()) continue;
-            } else if (ev.kind == Event::Kind::Reasoning && ev.text.empty()) {
-                continue;
+            } else {   // a stop string does not span a tool call or thinking (serve/service.py cut): what it held is text
+                Event held;
+                held.kind = Event::Kind::Content;
+                held.text = stops.flush();
+                if (!held.text.empty()) sink.event(held);
+                if (ev.kind == Event::Kind::Reasoning && ev.text.empty()) continue;
             }
             sink.event(ev);
         }
@@ -2049,6 +2106,10 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
         live->seq = ++reqs_seq_;
         reqs_[job.id] = live;
     }
+    {
+        std::lock_guard<std::mutex> lk(live_mu_);
+        last_request_at_ = now_f();   // the idle unload counts from a request's start too
+    }
     const auto unregister = [&] {
         if (job.id.empty()) return;
         std::lock_guard<std::mutex> lk(reqs_mu_);
@@ -2062,7 +2123,7 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
     };
     ScopeExit<decltype(unregister)> live_registered{unregister};
     std::lock_guard<std::mutex> lk(gen_mu_);
-    if (std::string lerr; !engine_.alive() && !ensure_engine(lerr)) return fail(503, lerr);
+    if (std::string lerr; !engine_.alive() && !ensure_engine(lerr, true)) return fail(503, lerr);
     set_state("prompt");
     begin_live(job.api, job.want);
     Json live_t;
@@ -2091,12 +2152,13 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
             }
         }
         if (k != counts.size()) return fail(400, "the prompt and its images do not match");
-        if ((int64_t) out.size() >= ctx_.load()) return fail(400, "the prompt with its images does not fit the context");
+        // the engine keeps 8 positions of slack (serve/prompt.py CTX_SLACK): prompt + max_new + 8 <= context
+        if (ctx_.load() - 8 - (int64_t) out.size() < 1) return fail(400, "the prompt with its images does not fit the context");
         g.use_text = false;
         g.ids = std::move(out);
         g.embeddings = path;
         g.clip = false;
-        g.max_new = std::min<int64_t>(job.want > 0 ? job.want : ctx_.load(), ctx_.load() - (int64_t) g.ids.size());
+        g.max_new = std::min<int64_t>(job.want > 0 ? job.want : ctx_.load(), ctx_.load() - 8 - (int64_t) g.ids.size());
     }
     // a forced call with thinking off: the prompt ends with its opening; with a grammar the engine is told where the
     // prompt ends (gprompt)
@@ -2115,7 +2177,8 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
                 const int64_t want_cap = g.clip ? ctx_.load() : g.max_new;
                 g.use_text = false;
                 g.clip = false;
-                g.max_new = std::min<int64_t>(want_cap, ctx_.load() - (int64_t) ids.size());
+                g.max_new = std::min<int64_t>(want_cap, ctx_.load() - 8 - (int64_t) ids.size());
+                if (g.max_new < 1) return fail(400, "the prompt does not fit the context");
             }
             g.ids = std::move(ids);
         } else if (g.use_text) {
@@ -2284,6 +2347,12 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
             }
             return !sink.gone;
         }, done, err, err_request);
+        if (ok && engine_end_error(done.finish)) {   // the engine ended the request itself
+            ok = false;
+            err = engine_end_error(done.finish);
+            err_request = false;
+            std::fprintf(stderr, "[server] error: engine reported %s\n", err.c_str());
+        }
         if (!ok) break;
         if (!have_first) {
             first_done = done;
@@ -2425,7 +2494,9 @@ void request_budget(const Json& body, bool& explicit_budget, int64_t& req_budget
 
 void Front::chat(const http::Request& req, http::Response& res, const Json& body_in) {
     const Json body = with_defaults(body_in, cfg_.sampling_defaults);
-    if (const Json* n = body.get("n"); n && !(n->is_int() && n->as_int() == 1)) return error_reply(res, 400, "n: only 1 choice per request");
+    if (const Json* n = body.get("n"); n && !n->is_null() && !(n->is_int() && n->as_int() == 1)) return error_reply(res, 400, "n: only 1 choice per request");
+    int64_t want_checked = 0;
+    if (std::string merr; !checked_max_tokens(body, {"max_completion_tokens", "max_tokens"}, want_checked, merr)) return error_reply(res, 400, merr);
     std::string err;
     ChatJob job;
     job.api = "openai";
@@ -2457,7 +2528,7 @@ void Front::chat(const http::Request& req, http::Response& res, const Json& body
     const bool stream = job.stream;
     bool include_usage = false;
     if (const Json* so = body.get("stream_options"); so && so->is_object()) include_usage = stream && so->get_bool("include_usage", false);
-    job.want = body.get_int("max_completion_tokens", body.get_int("max_tokens", -1));
+    job.want = want_checked;   // the first non-zero of max_completion_tokens, max_tokens; 0: the rest of the context
     sampling_keys(body, job.keys);
     if (!logit_bias_key(body, engine_.info(), job.keys, err)) return error_reply(res, 400, err);
     job.stops = stop_list(body);
@@ -2499,8 +2570,10 @@ void Front::chat(const http::Request& req, http::Response& res, const Json& body
     int ncalls = 0;
     std::vector<std::string> streamed, finished;
     ChatSink sink;
+    KeepAlive ka;
     const auto send = [&](const Json& c) {
         if (stream && !res.sse_data(c.dump())) sink.gone = true;
+        ka.wrote();
         return !sink.gone;
     };
     sink.begin = [&](int64_t) {
@@ -2511,7 +2584,12 @@ void Front::chat(const http::Request& req, http::Response& res, const Json& body
         d["content"] = "";
         return send(chunk(d, nullptr));
     };
-    sink.ping = [&] { return !res.client_gone() && (!stream || res.sse_comment("keep-alive")); };
+    sink.ping = [&] {
+        if (res.client_gone()) return false;
+        if (!stream || !ka.due()) return true;
+        ka.wrote();
+        return res.sse_comment("keep-alive");
+    };
     sink.lp = [&](std::vector<LpChannels::Item> items) {
         for (auto& it : items) {
             if (it.channel == LpChannels::Content) {
@@ -2599,6 +2677,7 @@ void Front::chat(const http::Request& req, http::Response& res, const Json& body
             e["error"] = Json::object();
             e["error"]["message"] = o.err;
             res.sse_data(e.dump());
+            res.sse_data("[DONE]");
             return;
         }
         const int status = o.status ? o.status : o.err_request ? 400 : 500;
@@ -2738,10 +2817,12 @@ void Front::messages(const http::Request& req, http::Response& res, const Json& 
     int tool_n = -1;
     std::vector<std::string> json_of;   // a tool_use block's input pieces, parsed when it closes
     ChatSink sink;
+    KeepAlive ka;
     // one event: written to the stream, or taken into the message
     const auto emit = [&](const char* name, const Json& e) {
         if (stream) {
             if (!res.sse_data(e.dump(), name)) sink.gone = true;
+            ka.wrote();
             return;
         }
         const std::string n = name;
@@ -2846,7 +2927,12 @@ void Front::messages(const http::Request& req, http::Response& res, const Json& 
         emit("message_start", e);
         return !sink.gone;
     };
-    sink.ping = [&] { return !res.client_gone() && (!stream || res.sse_comment("keep-alive")); };
+    sink.ping = [&] {
+        if (res.client_gone()) return false;
+        if (!stream || !ka.due()) return true;
+        ka.wrote();
+        return res.sse_comment("keep-alive");
+    };
     sink.lp = [&](std::vector<LpChannels::Item> items) {
         for (auto& it : items) {
             if (it.channel == LpChannels::Content) lp_content.push_back(std::move(it.entry));
@@ -3937,6 +4023,7 @@ void Front::responses(const http::Request& req, http::Response& res, const Json&
     ChatSink sink;
     std::vector<Json> evs;
     auto last_sent = std::chrono::steady_clock::now();
+    bool commented = false;
     const auto flush = [&] {
         if (stream)
             for (const Json& e : evs)
@@ -3944,7 +4031,10 @@ void Front::responses(const http::Request& req, http::Response& res, const Json&
                     sink.gone = true;
                     break;
                 }
-        if (!evs.empty()) last_sent = std::chrono::steady_clock::now();
+        if (!evs.empty()) {
+            last_sent = std::chrono::steady_clock::now();
+            commented = false;
+        }
         evs.clear();
         return !sink.gone;
     };
@@ -3956,10 +4046,13 @@ void Front::responses(const http::Request& req, http::Response& res, const Json&
     sink.ping = [&] {   // clients' idle timers count events, not SSE comments: in_progress every 15 s
         if (res.client_gone()) return false;
         if (!stream) return true;
-        if (std::chrono::steady_clock::now() - last_sent >= std::chrono::seconds(15)) {
+        const auto quiet = std::chrono::steady_clock::now() - last_sent;
+        if (quiet >= std::chrono::seconds(15)) {
             evs.push_back(asm_.with_response("response.in_progress"));
             return flush();
         }
+        if (quiet < std::chrono::seconds(10) || commented) return true;
+        commented = true;   // one comment between events; in_progress at 15 s
         return res.sse_comment("keep-alive");
     };
     sink.lp = [&](std::vector<LpChannels::Item> items) {
@@ -4054,7 +4147,15 @@ void Front::handle(const http::Request& req, http::Response& res) {
     if (!cfg_.api_key.empty() && req.method != "OPTIONS" && req.path != "/health") {
         const std::string* auth = req.header("authorization");
         const std::string* xkey = req.header("x-api-key");
-        const bool ok = (auth && *auth == "Bearer " + cfg_.api_key) || (xkey && *xkey == cfg_.api_key);
+        // "Bearer" in any case, the key compared in constant time (serve/security.py)
+        const auto same = [](const std::string& a, const std::string& b) {
+            unsigned diff = (unsigned) (a.size() ^ b.size());
+            for (size_t i = 0; i < b.size(); ++i) diff |= (unsigned) ((i < a.size() ? (unsigned char) a[i] : 0u) ^ (unsigned char) b[i]);
+            return diff == 0;
+        };
+        std::string bearer;
+        if (auth && auth->size() > 7 && lower(auth->substr(0, 7)) == "bearer ") bearer = trim(auth->substr(7));
+        const bool ok = (auth && same(bearer, cfg_.api_key)) || (xkey && same(trim(*xkey), cfg_.api_key));
         if (!ok) return error_reply(res, 401, "a valid API key is required", "authentication_error");
     }
     std::string path = req.path;
@@ -4145,7 +4246,9 @@ void Front::handle(const http::Request& req, http::Response& res) {
     // without an API key, another site's page may not use the model (_foreign_page): its Origin must be allowed, and a
     // request with an Origin sends JSON; the controls only from the server's own page (_own_page)
     const std::string* origin = req.header("origin");
-    if ((path.rfind("/v1/", 0) == 0 || path == "/tokenize" || path == "/detokenize") && cfg_.api_key.empty() && origin && !origin->empty()) {
+    const bool model_route = path.rfind("/v1/", 0) == 0 || path == "/tokenize" || path == "/detokenize" || path == "/chat/completions" ||
+                             path == "/completions" || path == "/apply-template";
+    if (model_route && cfg_.api_key.empty() && origin && !origin->empty()) {
         if (!origin_allowed(*origin, req.header("host"), host_names_)) {
             std::fprintf(stderr, "[server] error: refused a request from web page '%s' (--api-key KEY)\n", origin->c_str());
             Json e = Json::object();

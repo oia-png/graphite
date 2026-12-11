@@ -63,7 +63,10 @@ bool Engine::start(const std::string& exe, const std::vector<std::string>& args,
         err = "the engine could not be started: " + err;
         return false;
     }
-    proc_ = pc;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        proc_ = pc;
+    }
     {
         std::lock_guard<std::mutex> lk(mu_);
         eof_ = false;
@@ -91,6 +94,7 @@ bool Engine::start(const std::string& exe, const std::vector<std::string>& args,
         }
         if (starts(line, "INFO ")) {
             const auto f = split_ws(line);
+            std::lock_guard<std::mutex> lk(mu_);   // /v1/status reads it meanwhile
             for (size_t i = 1; i < f.size(); ++i) {
                 const size_t eq = f[i].find('=');
                 if (eq != std::string::npos) info_[f[i].substr(0, eq)] = f[i].substr(eq + 1);
@@ -111,7 +115,7 @@ bool Engine::alive() const {
 
 std::vector<int32_t> Engine::eos_ids() const {
     std::vector<int32_t> out;
-    const std::string s = info_.get_string("eos_ids");
+    const std::string s = info().get_string("eos_ids");
     size_t i = 0;
     while (i < s.size()) {
         size_t j = s.find(',', i);
@@ -213,28 +217,35 @@ bool Engine::generate(const GenRequest& r, const std::function<bool(const GenEve
         if (!stopped) send_line("STOP\n");
         stopped = true;
     };
+    // a heartbeat every beat_s whatever the engine says (the caller checks its client there, as the Python front's
+    // watcher does), not only after a quiet spell: during a long prompt read the engine talks twice a second
+    const auto heartbeat = [&]() {
+        if (stopped || std::chrono::duration<double>(Clock::now() - beat).count() < beat_s) return;
+        beat = Clock::now();
+        GenEvent e;
+        e.kind = GenEvent::Kind::Heartbeat;
+        if (!on_event(e)) stop();
+    };
     while (true) {
         std::string line;
         bool eof = false;
-        if (!next_line(line, 500, eof)) {
+        if (!next_line(line, 250, eof)) {
             if (eof) {
                 err = "the engine died during the request";
                 return false;
             }
             const double quiet = std::chrono::duration<double>(Clock::now() - heard).count();
             if (silence_s > 0 && quiet > silence_s) {
-                err = "the engine said nothing for " + std::to_string((int) quiet) + " s during the request";
+                // ended, as serve/engine/process.py does: its late lines must not become the next request's reply
+                err = "the engine said nothing for " + std::to_string((int) quiet) + " s during the request; it was stopped";
+                kill();
                 return false;
             }
-            if (!stopped && std::chrono::duration<double>(Clock::now() - beat).count() >= beat_s) {
-                beat = Clock::now();
-                GenEvent e;
-                e.kind = GenEvent::Kind::Heartbeat;
-                if (!on_event(e)) stop();
-            }
+            heartbeat();
             continue;
         }
-        heard = beat = Clock::now();
+        heard = Clock::now();
+        heartbeat();
         if (starts(line, "DONE")) {
             const auto f = split_ws(line);
             done = GenDone{};
@@ -346,6 +357,19 @@ bool Engine::encode_images(const std::vector<std::pair<std::string, std::string>
     return true;
 }
 
+Json Engine::info() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return info_;
+}
+
+void Engine::kill() {
+    auto* pc = static_cast<platform::PipedChild*>(proc_);
+    if (!pc) return;
+    platform::child_terminate(pc->child);
+    std::lock_guard<std::mutex> lk(mu_);
+    eof_ = true;   // alive() is false from here; close() collects it
+}
+
 void Engine::close(int wait_ms) {
     auto* pc = static_cast<platform::PipedChild*>(proc_);
     if (!pc) return;
@@ -359,6 +383,7 @@ void Engine::close(int wait_ms) {
     if (pump_.joinable()) pump_.join();
     platform::child_close(pc->child);
     delete pc;
+    std::lock_guard<std::mutex> lk(mu_);
     proc_ = nullptr;
 }
 

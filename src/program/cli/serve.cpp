@@ -6,10 +6,19 @@
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 
+#include <atomic>
 #include <cerrno>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace basalt::program::cli {
 
@@ -17,6 +26,20 @@ namespace basalt::program::cli {
 /// over this binary.  The server gets `--engine-bin` and what was typed; a MODEL.basalt argument stands for `--model MODEL.basalt`.
 /// Only returns on failure.
 namespace {
+
+// Ctrl+C / SIGTERM: serve() returns and stop() sends the engine QUIT, so a disk tier writes what it holds (the Python
+// front does the same, serve/server.py)
+std::atomic<basalt::front::Front*> g_front{nullptr};
+#ifdef _WIN32
+BOOL WINAPI on_console(DWORD) {
+    if (basalt::front::Front* f = g_front.load()) f->request_stop();
+    return TRUE;
+}
+#else
+void on_signal(int) {
+    if (basalt::front::Front* f = g_front.load()) f->request_stop();
+}
+#endif
 
 /// `basalt serve --native --config FILE [--host H] [--port P] [--api-key K]`: the server in this process, in C++
 /// (docs/design/native-front.md), over an engine child of this binary.
@@ -65,7 +88,15 @@ int serve_native(int argc, char** argv) {
     std::error_code ec;
     if (!cdir.empty()) std::filesystem::create_directories(cdir, ec);
     cfg.engine_log = (std::filesystem::path(cdir.empty() ? "." : cdir) / "engine.log").string();
+    basalt::platform::ignore_broken_pipe();   // a dead engine's pipe is an error, not the end of the server
     basalt::front::Front front;
+    g_front = &front;
+#ifdef _WIN32
+    SetConsoleCtrlHandler(on_console, TRUE);
+#else
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+#endif
     if (!front.start(cfg, err)) {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;
@@ -76,6 +107,7 @@ int serve_native(int argc, char** argv) {
         return 1;
     }
     front.stop();
+    g_front = nullptr;
     return 0;
 }
 

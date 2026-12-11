@@ -53,6 +53,8 @@ public:
     bool start(const FrontConfig& cfg, std::string& err);
     /// Serves HTTP until stop(); false with `err` when the model could not be loaded at start.
     bool serve(std::string& err);
+    /// Asks serve() to return (async-signal-safe: one atomic store); stop() then ends the engine with QUIT.
+    void request_stop() { server_.stop(); }
     void stop();
 
     /// The routes, for tests and for a server that embeds the front.
@@ -83,7 +85,9 @@ private:
     // between requests by POST /unload (QUIT: the engine writes what it holds first), loaded again by the next request
     enum class Load { Unloaded, Loading, Loaded, Failed };
     bool load_engine(std::string& err);     // starts the engine (life_mu_ not held, no other start or end running)
-    bool ensure_engine(std::string& err);   // waits for a load under way; loads an unloaded or dead engine
+    // waits for a load under way; loads an unloaded or dead engine, holding gen_mu_ (taken here unless `holding_gen`): a
+    // request still draining the old engine's lines must not see it restarted under it
+    bool ensure_engine(std::string& err, bool holding_gen = false);
     std::string unload_engine();            // "unloaded", "not loaded" or "busy"
     Json model_row();
     Json slot_rows();

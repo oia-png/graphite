@@ -3,7 +3,7 @@
 // so a front's whole path (templates, passes, parsers, the APIs' shapes, answer now, unload) runs without a GPU, as
 // serve/tests run the Python front on its mock engine.
 //   front_mock_engine --serve --model PACK [engine flags...]     (started by the front as its engine)
-// The script is a JSON file named by BASALT_MOCK_SCRIPT: {"reply": TEXT, "continue": TEXT, "ms": N, "context": N}:
+// The script is a JSON file named by BASALT_MOCK_SCRIPT: {"reply": TEXT, "continue": TEXT, "ms": N, "context": N, "finish": F}:
 // a request's first pass writes `reply`, a pass that continues a reply (key reply=N) writes `continue`, a token every
 // `ms` milliseconds; special tokens in the texts (<think>, <|im_end|>, ...) are written as the special tokens.
 #include "basalt/front/json.hpp"
@@ -211,6 +211,8 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(ms_now));
         }
         if (!stop_asked && n < max_new && (out.empty() || std::find(eos.begin(), eos.end(), out.back()) == eos.end())) finish = "length";
+        const std::string forced = script.get_string("finish");   // a test of the engine ending a request itself (error, room)
+        if (!forced.empty() && !cont) finish = forced.c_str();
         const double dms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::printf("DONE %lld %lld 1.0 %.1f %s 0 0 0 0 0 0 0 0.0 %lld 0 0\n", (long long) n, (long long) prompt_n, dms, finish, (long long) prompt_n);
         std::fflush(stdout);

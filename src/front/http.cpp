@@ -62,13 +62,16 @@ std::string trim(std::string_view s) {
     return std::string(s.substr(a, b - a));
 }
 
+// reads and writes alike: a client that stops reading a stream must not hold the server (serve/handler.py timeout)
 void set_timeout(sock_t s, int seconds) {
 #ifdef _WIN32
     const DWORD ms = (DWORD) seconds * 1000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*) &ms, sizeof ms);
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*) &ms, sizeof ms);
 #else
     timeval tv{seconds, 0};
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 #endif
 }
 

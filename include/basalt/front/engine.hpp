@@ -66,18 +66,20 @@ public:
     int64_t context() const { return context_; }
     bool can_stop() const { return can_stop_; }
     /// The INFO facts (k=v of every INFO line before READY), as strings.
-    const Json& info() const { return info_; }
+    Json info() const;   // a copy: a load writes it while the status routes read it
     std::vector<int32_t> eos_ids() const;
 
     /// Runs one solo request: `on_event` gets each event (a heartbeat every `beat_s` seconds of quiet); returning
     /// false stops the request (STOP, then the lines up to DONE are drained). False with `err` on ERR, a dead engine
     /// or silence; `err_request` tells a client's fault (the prompt does not fit) from an engine failure.
     bool generate(const GenRequest& r, const std::function<bool(const GenEvent&)>& on_event, GenDone& done, std::string& err,
-                  bool& err_request, double beat_s = 10.0, double silence_s = 300.0);
+                  bool& err_request, double beat_s = 1.0, double silence_s = 300.0);
     /// ENC: the engine's own image encoder reads each (image file, output file); one token count per image. False with
     /// `err` (`refused`: the engine could not read an image, the client's fault).
     bool encode_images(const std::vector<std::pair<std::string, std::string>>& jobs, std::vector<int64_t>& tokens, std::string& err,
                        bool& refused, double timeout_s = 600.0);
+    /// Ends the engine at once (no QUIT): a silent or stuck engine. alive() is false after it; close() collects it.
+    void kill();
     /// QUIT, then a wait, then a kill.
     void close(int wait_ms = 20000);
 

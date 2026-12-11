@@ -73,7 +73,10 @@ bool write_file(const std::string& path, const std::string& data) {
     return (bool) f;
 }
 
+// a regular file of at most 64 MiB (a device or a FIFO would hang the reader; serve/engine/image_source.py)
 bool read_file(const std::string& path, std::string& data) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || std::filesystem::file_size(path, ec) > ((uintmax_t) 64 << 20) || ec) return false;
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
     std::ostringstream ss;
