@@ -39,6 +39,7 @@ struct FrontConfig {
     int answer_room = -1;             ///< tokens of a thinking reply's cap kept for its answer (-1: auto, 0: none)
     int64_t reasoning_budget_tokens = 0;   ///< the default thinking budget (0: none)
     bool grammar = true;              ///< tools and JSON formats enforced by the engine's grammar (the config's grammar option)
+    double idle_unload_s = 0;         ///< the model unloads after this long without a request (0: never)
 };
 
 /// A config file (version 2) as the front's settings: server host and port, the first model, its options and engine
@@ -99,6 +100,8 @@ private:
     std::string load_err_;
     bool boot_failed_ = false;
     std::thread loader_;
+    std::thread idle_;                 // the idle unload's watch
+    std::atomic<bool> stopping_{false};
     std::atomic<int64_t> ctx_{0};      // the engine's context (the same for every load of one config)
     int64_t configured_ctx_ = 0;       // the config's, before the first load
     double started_at_ = 0;

@@ -137,6 +137,7 @@ bool load_config(const std::string& path, FrontConfig& cfg, std::string& err) {
             else if (n == "vision" && v.is_string() && v.str() == "dynamic") cfg.engine_args.push_back("--vision");   // the engine's own encoder
             else if (n == "vision" && (v.is_null() || (v.is_string() && v.str() == "off"))) {
             }
+            else if (n == "idle-unload" && v.is_number()) cfg.idle_unload_s = v.as_number();
             else if (n == "grammar") cfg.grammar = !(v.is_bool() && !v.as_bool()) && !(v.is_string() && v.str() == "off");
             else std::fprintf(stderr, "[front] note: the model option %s is not read by the native front yet\n", n.c_str());
             continue;

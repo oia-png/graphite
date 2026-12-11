@@ -1392,6 +1392,28 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
         std::fflush(stdout);
     }
     if (cfg.engine_exe.empty()) return true;   // the routes that need no engine only (tests)
+    if (cfg_.idle_unload_s > 0) {   // serve/service.py start_idle_unload: a request that comes meanwhile loads it again
+        std::printf("[front] model unloads after %g s idle\n", cfg_.idle_unload_s);
+        idle_ = std::thread([this] {
+            const double step = std::max(1.0, std::min(30.0, cfg_.idle_unload_s / 4));
+            while (!stopping_.load()) {
+                for (double slept = 0; slept < step && !stopping_.load(); slept += 0.25) std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                if (stopping_.load()) return;
+                double last;
+                {
+                    std::lock_guard<std::mutex> lk(live_mu_);
+                    last = last_request_at_ > 0 ? last_request_at_ : started_at_;
+                }
+                if (now_f() - last < cfg_.idle_unload_s) continue;
+                bool loaded;
+                {
+                    std::lock_guard<std::mutex> lk(life_mu_);
+                    loaded = load_ == Load::Loaded;
+                }
+                if (loaded && unload_engine() == "unloaded") std::printf("[front] (after %g s idle)\n", cfg_.idle_unload_s);
+            }
+        });
+    }
     // the model loads while the server already answers (serve/service.py start_load); requests wait for it, and a
     // failed load at start ends the server
     load_ = Load::Loading;
@@ -1712,6 +1734,8 @@ bool Front::serve(std::string& err) {
 
 void Front::stop() {
     server_.stop();
+    stopping_ = true;
+    if (idle_.joinable()) idle_.join();
     if (loader_.joinable()) loader_.join();
     engine_.close(300000);
 }
@@ -4028,7 +4052,39 @@ void Front::handle(const http::Request& req, http::Response& res) {
     }
     std::string path = req.path;
     while (path.size() > 1 && path.back() == '/') path.pop_back();
+    if (req.method == "OPTIONS") {   // a preflight carries no credentials (serve/handler.py do_OPTIONS)
+        res.send(204, "text/plain", "");
+        return;
+    }
+    // OpenAI families with no route here at all: 501 for the family and anything under it (unimplemented_family)
+    static const char* const unserved[] = {"/v1/assistants", "/v1/audio", "/v1/batches", "/v1/chatkit", "/v1/containers", "/v1/conversations",
+                                           "/v1/embeddings", "/v1/evals", "/v1/files", "/v1/fine-tunes", "/v1/fine_tuning", "/v1/images",
+                                           "/v1/moderations", "/v1/organization", "/v1/realtime", "/v1/skills", "/v1/threads", "/v1/uploads",
+                                           "/v1/vector_stores", "/v1/videos", "/v1/webhooks"};
+    for (const char* f : unserved)
+        if (path == f || path.rfind(std::string(f) + "/", 0) == 0) {
+            Json e = Json::object();
+            e["error"] = Json::object();
+            e["error"]["type"] = "unsupported";
+            e["error"]["param"] = Json();
+            e["error"]["code"] = "unsupported_endpoint";
+            e["error"]["message"] = std::string(f) + " is not implemented: this server serves /v1/chat/completions, /v1/completions, /v1/responses and /v1/messages";
+            return json_reply(res, 501, e);
+        }
     if (req.method == "GET") {
+        if (path.rfind("/v1/models/", 0) == 0 || path.rfind("/models/", 0) == 0) {   // OpenAI's model retrieve
+            const std::string name = path.substr(path.find("/models/") + 8);
+            if (name != cfg_.alias) {
+                Json e = Json::object();
+                e["error"] = Json::object();
+                e["error"]["type"] = "invalid_request_error";
+                e["error"]["param"] = Json();
+                e["error"]["message"] = "The model '" + name + "' does not exist";
+                e["error"]["code"] = "model_not_found";
+                return json_reply(res, 404, e);
+            }
+            return json_reply(res, 200, model_row());
+        }
         if (path == "/health") {   // serve/handler.py: the load's state with the model's facts
             Json h = Json::object();
             Load st;
