@@ -2326,6 +2326,9 @@ add_executable(gru_train src/spec/gru_train.cu)
 target_link_libraries(gru_train PRIVATE kernels artifact warnings ${_gpu_runtime_target} ${_gpu_blas_target})
 # the leech drafter's trainer (src/spec/leech_train.cu): the GRU that also reads layer taps and the model's K/V cache
 add_executable(leech_train src/spec/leech_train.cu)
+# the pointer drafter's trainer (src/spec/ptr_train.cu): the GRU with attention over the context's tokens and a copy head
+add_executable(ptr_train src/spec/ptr_train.cu)
+target_link_libraries(ptr_train PRIVATE kernels artifact warnings ${_gpu_runtime_target} ${_gpu_blas_target})
 target_link_libraries(leech_train PRIVATE kernels artifact warnings ${_gpu_runtime_target} ${_gpu_blas_target})
 if(BUILD_TESTING)
   add_executable(spec_tests
