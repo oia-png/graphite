@@ -1385,15 +1385,16 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
         if (cfg.engine_args[i] == "--max-context") configured_ctx_ = std::atoll(cfg.engine_args[i + 1].c_str());
     images_ = std::find(cfg.engine_args.begin(), cfg.engine_args.end(), "--vision") != cfg.engine_args.end();
     {   // the model's line (serve/server.py model_line): its engine words and sampling defaults
-        std::string line = "[front] " + cfg_.alias + " ";
+        std::string line = "[server] " + cfg_.alias + " ";
         for (const std::string& a : cfg_.engine_args) line += " " + a;
         for (const auto& [k, v] : cfg_.sampling_defaults.members()) line += " " + k + "=" + (v.is_string() ? v.str() : v.dump());
         std::printf("%s\n", line.c_str());
         std::fflush(stdout);
     }
     if (cfg.engine_exe.empty()) return true;   // the routes that need no engine only (tests)
+    if (!cfg_.engine_log.empty()) std::printf("[server] engine log: %s\n", cfg_.engine_log.c_str());   // tools read the engine's log from here
     if (cfg_.idle_unload_s > 0) {   // serve/service.py start_idle_unload: a request that comes meanwhile loads it again
-        std::printf("[front] model unloads after %g s idle\n", cfg_.idle_unload_s);
+        std::printf("[server] model unloads after %g s idle\n", cfg_.idle_unload_s);
         idle_ = std::thread([this] {
             const double step = std::max(1.0, std::min(30.0, cfg_.idle_unload_s / 4));
             while (!stopping_.load()) {
@@ -1410,7 +1411,7 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
                     std::lock_guard<std::mutex> lk(life_mu_);
                     loaded = load_ == Load::Loaded;
                 }
-                if (loaded && unload_engine() == "unloaded") std::printf("[front] (after %g s idle)\n", cfg_.idle_unload_s);
+                if (loaded && unload_engine() == "unloaded") std::printf("[server] (after %g s idle)\n", cfg_.idle_unload_s);
             }
         });
     }
@@ -1428,7 +1429,7 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
         }
         life_cv_.notify_all();
         if (!ok) {
-            std::fprintf(stderr, "[front] the model could not be loaded: %s\n", e.c_str());
+            std::fprintf(stderr, "[server] the model could not be loaded: %s\n", e.c_str());
             server_.stop();
         }
     });
@@ -1447,7 +1448,8 @@ bool Front::load_engine(std::string& err) {
             if (std::find(eos_ids_.begin(), eos_ids_.end(), id) == eos_ids_.end()) eos_ids_.push_back(id);
         eos_merged_ = true;
     }
-    std::printf("[front] model loaded in %.1f s  ctx=%lld\n", now_f() - t0, (long long) ctx_.load());
+    // the Python front's line (serve/server.py), which launchers wait for
+    std::printf("[server] weights  loaded, ctx=%lld images=%s (%.1f s)\n", (long long) ctx_.load(), images_ ? "on" : "off", now_f() - t0);
     std::fflush(stdout);
     return true;
 }
@@ -1488,7 +1490,7 @@ std::string Front::unload_engine() {
     lk.lock();
     load_ = Load::Unloaded;
     life_cv_.notify_all();
-    std::printf("[front] model unloaded, the next request loads it\n");
+    std::printf("[server] model unloaded, the next request loads it\n");
     std::fflush(stdout);
     return "unloaded";
 }
@@ -1721,7 +1723,7 @@ Json Front::props_json() {
 
 bool Front::serve(std::string& err) {
     if (!server_.listen(cfg_.host, cfg_.port, err)) return false;
-    std::printf("[front] listening http://%s:%d/v1  model %s\n", cfg_.host.c_str(), server_.port(), cfg_.alias.c_str());
+    std::printf("[server] listening http://%s:%d/v1  model %s\n", cfg_.host.c_str(), server_.port(), cfg_.alias.c_str());
     std::fflush(stdout);
     server_.serve([this](const http::Request& rq, http::Response& rs) { handle(rq, rs); });
     std::lock_guard<std::mutex> lk(life_mu_);
@@ -2311,7 +2313,7 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
                 finish = "stop";
                 break;
             }
-            std::printf("[front] the model ended while thinking, closing it for an answer\n");
+            std::printf("[server] the model ended while thinking, closing it for an answer\n");
         } else if (wrap) {
             budget = 0;
             const std::string close = looped || asked || wrap_text.empty() ? close_text : wrap_text;
@@ -2319,9 +2321,9 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
             if (close != close_text && (max_new - generated - (int64_t) extra.size() < 1 || !wrap_fits(max_new))) extra = tokens_of(close_text + force);
             force.clear();
             if (max_new - generated - (int64_t) extra.size() < 1) break;   // no room to answer: length
-            if (asked) std::printf("[front] answer now: closing the thinking after %lld tokens\n", (long long) o.reasoning_tokens);
-            else if (looped) std::printf("[front] thinking repeated one token %lld times, ending it\n", (long long) run_n);
-            else std::printf("[front] thinking budget reached (%lld tokens), wrapping up\n", (long long) thought);
+            if (asked) std::printf("[server] answer now: closing the thinking after %lld tokens\n", (long long) o.reasoning_tokens);
+            else if (looped) std::printf("[server] thinking repeated one token %lld times, ending it\n", (long long) run_n);
+            else std::printf("[server] thinking budget reached (%lld tokens), wrapping up\n", (long long) thought);
         } else if (opens) {   // the thinking closed itself: the call opens after the blank line the template puts there
             size_t nl = 0;
             while (nl < tail2.size() && tail2[tail2.size() - 1 - nl] == '\n') ++nl;
@@ -3842,7 +3844,7 @@ void Front::responses(const http::Request& req, http::Response& res, const Json&
     if (!skipped.empty()) {
         std::string list;
         for (const std::string& s : skipped) list += (list.empty() ? "" : ", ") + s;
-        std::printf("[front] warning: /v1/responses ignores hosted tools %s\n", list.c_str());
+        std::printf("[server] warning: /v1/responses ignores hosted tools %s\n", list.c_str());
     }
     // logprobs of the output text when include names message.output_text.logprobs (requested_logprobs)
     if (const Json* top = body.get("top_logprobs"); top && !top->is_null() && (top->is_bool() || !top->is_int() || top->as_int() < 0 || top->as_int() > 20)) {
@@ -4042,7 +4044,7 @@ void Front::handle(const http::Request& req, http::Response& res) {
     // without an API key: the DNS-rebinding check on Host (serve/handler.py parse_request)
     if (cfg_.api_key.empty() && !host_allowed(req.header("host"), host_names_)) {
         const std::string host = req.header("host") ? *req.header("host") : "";
-        std::fprintf(stderr, "[front] error: refused Host '%s' from %s (--api-key KEY)\n", host.c_str(), req.peer.c_str());
+        std::fprintf(stderr, "[server] error: refused Host '%s' from %s (--api-key KEY)\n", host.c_str(), req.peer.c_str());
         Json e = Json::object();
         e["error"] = Json::object();
         e["error"]["type"] = "forbidden";
@@ -4145,7 +4147,7 @@ void Front::handle(const http::Request& req, http::Response& res) {
     const std::string* origin = req.header("origin");
     if ((path.rfind("/v1/", 0) == 0 || path == "/tokenize" || path == "/detokenize") && cfg_.api_key.empty() && origin && !origin->empty()) {
         if (!origin_allowed(*origin, req.header("host"), host_names_)) {
-            std::fprintf(stderr, "[front] error: refused a request from web page '%s' (--api-key KEY)\n", origin->c_str());
+            std::fprintf(stderr, "[server] error: refused a request from web page '%s' (--api-key KEY)\n", origin->c_str());
             Json e = Json::object();
             e["error"] = Json::object();
             e["error"]["type"] = "forbidden";

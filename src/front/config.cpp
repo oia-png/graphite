@@ -89,7 +89,7 @@ bool load_config(const std::string& path, FrontConfig& cfg, std::string& err) {
         err = path + ": models must list at least one model entry";
         return false;
     }
-    if (models->size() > 1) std::fprintf(stderr, "[front] warning: %zu models in %s; the native front serves the first\n", models->size(), path.c_str());
+    if (models->size() > 1) std::fprintf(stderr, "[server] warning: %zu models in %s; the native front serves the first\n", models->size(), path.c_str());
     // model options the server reads, the rest the engine's own flags (the entry's own win over the shared ones)
     static const char* model_options[] = {"gpu", "gpu-mode", "gpu-share", "vision", "max-running", "kv-pool", "idle-sleep", "idle-unload",
         "min-free-vram-mib", "fit-max-tokens", "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens",
@@ -139,7 +139,7 @@ bool load_config(const std::string& path, FrontConfig& cfg, std::string& err) {
             }
             else if (n == "idle-unload" && v.is_number()) cfg.idle_unload_s = v.as_number();
             else if (n == "grammar") cfg.grammar = !(v.is_bool() && !v.as_bool()) && !(v.is_string() && v.str() == "off");
-            else std::fprintf(stderr, "[front] note: the model option %s is not read by the native front yet\n", n.c_str());
+            else std::fprintf(stderr, "[server] note: the model option %s is not read by the native front yet\n", n.c_str());
             continue;
         }
         if (!engine_words(n, v, cfg.engine_args, err)) return false;

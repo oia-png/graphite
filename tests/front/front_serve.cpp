@@ -27,7 +27,7 @@ int main(int argc, char** argv) {
         else if (k == "--config") {
             std::string err;
             if (!basalt::front::load_config(v, cfg, err)) {
-                std::fprintf(stderr, "[front] error: %s\n", err.c_str());
+                std::fprintf(stderr, "[server] error: %s\n", err.c_str());
                 return 1;
             }
         }
@@ -42,11 +42,11 @@ int main(int argc, char** argv) {
     basalt::front::Front front;
     std::string err;
     if (!front.start(cfg, err)) {
-        std::fprintf(stderr, "[front] error: %s\n", err.c_str());
+        std::fprintf(stderr, "[server] error: %s\n", err.c_str());
         return 1;
     }
     if (!front.serve(err)) {
-        std::fprintf(stderr, "[front] error: %s\n", err.c_str());
+        std::fprintf(stderr, "[server] error: %s\n", err.c_str());
         front.stop();
         return 1;
     }

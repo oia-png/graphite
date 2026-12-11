@@ -60,15 +60,11 @@ int serve_native(int argc, char** argv) {
         if (std::strcmp(argv[i], "--port") == 0) cfg.port = port;
     }
     cfg.engine_exe = basalt::platform::module_path();
-    const char* home = std::getenv("USERPROFILE");
-    if (!home) home = std::getenv("HOME");
-    const std::filesystem::path logs = std::filesystem::path(home ? home : ".") / ".cache" / "basalt";
+    // the engine's log in the model's cache folder, as the Python front keeps it (serve/engine/modelfile.py cache_dir)
+    const std::string cdir = basalt::front::pack_cache_dir(cfg.pack);
     std::error_code ec;
-    std::filesystem::create_directories(logs, ec);
-    cfg.engine_log = (logs / ("native-" + cfg.alias + ".log")).string();
-    std::printf("[front] model    %s (%s)\n[front] engine   %s, log %s\n", cfg.alias.c_str(), cfg.pack.c_str(), cfg.engine_exe.c_str(),
-                cfg.engine_log.c_str());
-    std::fflush(stdout);
+    if (!cdir.empty()) std::filesystem::create_directories(cdir, ec);
+    cfg.engine_log = (std::filesystem::path(cdir.empty() ? "." : cdir) / "engine.log").string();
     basalt::front::Front front;
     if (!front.start(cfg, err)) {
         basalt::log::error("basalt serve", "%s", err.c_str());
