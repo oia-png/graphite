@@ -76,3 +76,21 @@ items, keys, values, format`; globals `raise_exception, strftime_now, range, nam
    page's SSE feeds, config completeness; then `basalt serve` runs the native front and the Python front is removed.
 4. The rest by need: other dialects (Gemma 4, GLM, Hy4, DeepSeek, ERNIE, Inkling), documents, KoboldCpp routes,
    Prometheus text, sleep/park.
+
+## Where it stands (2026-12-11)
+
+`basalt serve --native --config FILE` runs it (the first model of a version-2 config). In C++ now:
+
+| Part | State |
+| --- | --- |
+| HTTP, JSON, Jinja2 | done; `/apply-template` byte-equal to the Python front on Qwen3-8B (9/9), the plain routes equal (33/33) |
+| Lifecycle | the model loads in the background; `POST /unload` (QUIT: the engine writes what it holds), `/load`, auto-load on the next request; `/health`, `/v1/models` (status, n_ctx, modalities), `/slots`, `/props`, `/v1/status` (what ink.ps1 and the agent page read) |
+| Config | model options, engine words, sampling defaults (the model's general.sampling.* under the config's), the conversation folder, GGUF companion packs made natively (byte-equal to the Python tool's) |
+| Prompts | the decoder family's templates, Qwen4's encoder; what every request goes through: tool results in call order, late system messages as user, tools in their first-seen order, tool and call checks |
+| Chat run | one run for every API: passes over one reply, the thinking budget and its wrap-up, a thinking loop ended, an end inside the thinking closed, forced calls (`tool_choice`), the grammar (tools, JSON formats), stop strings, logprobs by channel, `logit_bias`, images (the engine's encoder), the reply started once the prompt is counted |
+| APIs | `/v1/chat/completions`, `/v1/completions`, `/v1/messages` (+ `count_tokens`), `/v1/responses`, `/tokenize`, `/detokenize` |
+
+Not yet: answer-now, the batch slots (BGEN) and the router (one model, one request at a time), `/metrics` and the
+stats page with its feeds, documents (PDF text), http(s) image URLs and EXIF rotation, KoboldCpp routes,
+sleep/park/idle unload, `grammar`/`grammar_schema` (GBNF) requests, other dialects. The differential run against the Python
+front with a live engine (chat, tools, streams, logprobs, Messages, Responses) decides when `basalt serve` switches.
