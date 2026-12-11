@@ -172,6 +172,146 @@ Json with_defaults(const Json& body, const Json& defaults) {
     return out;
 }
 
+// a client's tool_choice in any API's shape -> (auto | none | required | named, name) (serve/frontend.py tool_choice_of)
+bool tool_choice_of(const Json* tc, std::string& kind, std::string& name, std::string& err) {
+    kind = "auto";
+    name.clear();
+    if (!tc || tc->is_null()) return true;
+    if (tc->is_string() && (tc->str() == "auto" || tc->str() == "none" || tc->str() == "required")) {
+        kind = tc->str();
+        return true;
+    }
+    if (tc->is_object()) {
+        const std::string type = tc->get_string("type");
+        if (type == "auto" || type == "none") {
+            kind = type;
+            return true;
+        }
+        if (type == "any" || type == "required") {
+            kind = "required";
+            return true;
+        }
+        if (type == "function" || type == "tool" || type == "custom") {
+            const Json* fn = tc->get("function");
+            name = fn && fn->is_object() ? fn->get_string("name") : "";
+            if (name.empty()) name = tc->get_string("name");
+            if (name.empty()) {
+                err = "tool_choice: a named choice needs the tool's name";
+                return false;
+            }
+            const std::string space = tc->get_string("namespace");
+            if (!space.empty()) name = space + "." + name;
+            kind = "named";
+            return true;
+        }
+    }
+    err = "tool_choice: unsupported value; use auto, none, required or a named tool";
+    return false;
+}
+
+// a JSON response format (serve/api/structured.py check_format): true for json_object or json_schema
+bool check_format(const Json* rf, bool& json, std::string& err) {
+    json = false;
+    if (!rf || rf->is_null()) return true;
+    if (!rf->is_object()) {
+        err = "response_format must be an object";
+        return false;
+    }
+    const std::string kind = rf->get_string("type");
+    if (kind == "text") return true;
+    if (kind == "json_object") {
+        json = true;
+        return true;
+    }
+    if (kind != "json_schema") {
+        err = "response_format.type must be text, json_object or json_schema";
+        return false;
+    }
+    const Json* spec = rf->get("json_schema");
+    if (!spec || !spec->is_object() || !spec->get("schema") || !spec->get("schema")->is_object()) {
+        err = "response_format.json_schema needs a schema object";
+        return false;
+    }
+    if (spec->get_string("name").empty()) {
+        err = "response_format.json_schema needs a name";
+        return false;
+    }
+    if (spec->get("schema")->get_string("type") != "object") {
+        err = "response_format schema must have type object at its root";
+        return false;
+    }
+    json = true;
+    return true;
+}
+
+bool strict_of(const Json* v) {
+    if (!v) return false;
+    if (v->is_object()) return (v->get("strict") && v->get("strict")->is_bool() && v->get("strict")->as_bool()) || strict_of(v->get("function")) || strict_of(v->get("tools"));
+    if (v->is_array())
+        for (const Json& x : v->items())
+            if (strict_of(&x)) return true;
+    return false;
+}
+
+// the engine's grammar key for a request (serve/api/grammar.py grammar_spec); null when none
+Json grammar_spec(bool enabled, const Json& tools, const Json* tool_choice, const Json* raw_tools, const Json* rf) {
+    Json answer;
+    const std::string kind = rf && rf->is_object() ? rf->get_string("type") : "";
+    if (kind == "json_schema") {
+        const Json* spec = rf->get("json_schema");
+        if (enabled || (spec && spec->get("strict") && spec->get("strict")->is_bool() && spec->get("strict")->as_bool())) {
+            answer = Json::object();
+            answer["kind"] = "json_schema";
+            answer["schema"] = *spec->get("schema");
+        }
+    } else if (kind == "json_object" && enabled) {
+        answer = Json::object();
+        answer["kind"] = "json_object";
+    }
+    if (!tools.is_array() || tools.empty()) return answer;
+    Json calls = Json::array();
+    for (const Json& t : tools.items()) {
+        if (t.get_string("type") == "function" && t.get("function") && t.get("function")->is_object()) calls.push_back(t);
+        else {
+            Json w = Json::object();
+            w["type"] = "function";
+            w["function"] = t;
+            calls.push_back(w);
+        }
+    }
+    std::string tc_kind, name, err;
+    tool_choice_of(tool_choice, tc_kind, name, err);
+    if (!answer.is_null() && tc_kind == "auto") {
+        answer["tools"] = calls;
+        return answer;
+    }
+    if (enabled || strict_of(raw_tools)) {
+        Json out = Json::object();
+        out["kind"] = "tools";
+        out["tools"] = calls;
+        Json tc = tool_choice && !tool_choice->is_null() ? *tool_choice : Json("auto");
+        if (tc_kind == "named" && tool_choice->is_object() && !tool_choice->get_string("namespace").empty()) {
+            tc = Json::object();
+            tc["type"] = "function";
+            tc["function"] = Json::object();
+            tc["function"]["name"] = name;
+        }
+        out["tool_choice"] = tc;
+        return out;
+    }
+    return Json();
+}
+
+// the engine protocol's grammar value: compact, ASCII, no space (the line is split at spaces)
+std::string grammar_key(const Json& spec) {
+    std::string text = spec.dump(true), out;
+    for (const char c : text) {
+        if (c == ' ') out += "\\u0020";
+        else out += c;
+    }
+    return out;
+}
+
 }  // namespace
 
 bool openai_to_template(const Json& req, Json& messages, Json& tools, Json& kwargs, std::string& err, Json* images) {
@@ -582,8 +722,38 @@ void Front::chat(http::Response& res, const Json& body_in) {
     Json tools, kwargs;
     std::vector<std::pair<size_t, size_t>> plain;
     Json image_parts;
-    if (!render(body, prompt, err, &tools, &kwargs, &plain, &image_parts)) return error_reply(res, 400, err);
+    // tool_choice (serve/frontend.py forced_call): none offers no tools, required or a named tool opens the call
+    std::string tc_kind, tc_name;
+    if (!tool_choice_of(body.get("tool_choice"), tc_kind, tc_name, err)) return error_reply(res, 400, err);
+    Json body_r = body;
+    if (tc_kind == "none") body_r.erase("tools");
+    if (!render(body_r, prompt, err, &tools, &kwargs, &plain, &image_parts)) return error_reply(res, 400, err);
+    std::string force;
+    if (tc_kind == "required" || tc_kind == "named") {
+        std::vector<std::string> names;
+        if (tools.is_array())
+            for (const Json& t : tools.items()) names.push_back(t.get_string("name"));
+        std::string name = tc_name;
+        if (tc_kind == "required") {
+            if (names.empty()) return error_reply(res, 400, "tool_choice: required needs at least one tool in the request");
+            if (names.size() == 1) name = names[0];
+        } else if (std::find(names.begin(), names.end(), name) == names.end()) {
+            return error_reply(res, 400, "tool_choice: the request has no tool named '" + name + "'");
+        }
+        if (qwen4_) force = "<tool_call>" + (name.empty() ? std::string("\n<function=") : "\n<function=" + name + ">\n");
+        else if (llama_) force = name.empty() ? "{\"name\": \"" : "{\"name\": \"" + name + "\", \"parameters\": ";
+        else force = "<tool_call>\n{\"name\": \"" + (name.empty() ? std::string() : name + "\", \"arguments\": ");
+    }
+    // the grammar the engine enforces: tools and JSON formats, on by default (serve/api/grammar.py)
+    bool json_format = false;
+    if (!check_format(body.get("response_format"), json_format, err)) return error_reply(res, 400, err);
+    Json spec = grammar_spec(cfg_.grammar, tools, body.get("tool_choice"), body.get("tools"), body.get("response_format"));
+    if (json_format && grammar_spec(cfg_.grammar, Json(), nullptr, nullptr, body.get("response_format")).is_null())   // structured.py unenforced
+        return error_reply(res, 400, "response_format asks for JSON, which needs the grammar (the server option grammar, or strict: true)");
     std::vector<std::string> images;   // the images' bytes, in prompt order
+    const bool thinking_now = (thinks_ || qwen4_) && !(kwargs.get("enable_thinking") && kwargs.get("enable_thinking")->is_bool() &&
+                                                       !kwargs.get("enable_thinking")->as_bool());
+    if (!spec.is_null() && !thinking_now && qwen4_) spec["think"] = false;   // thinking off: the grammar never opens a think block
     for (const Json& part : image_parts.items()) {
         std::string bytes;
         if (!vision_.read(part, bytes, err)) return error_reply(res, 400, err);
@@ -603,6 +773,7 @@ void Front::chat(http::Response& res, const Json& body_in) {
     g.clip = want <= 0;
     g.max_new = want > 0 ? want : engine_.context();
     sampling_keys(body, g.keys);
+    if (!spec.is_null()) g.keys.emplace_back("grammar", grammar_key(spec));
     StopMatcher stops;
     stops.stops = stop_list(body);
     std::unique_ptr<OutputParser> parser_owner;
@@ -750,6 +921,35 @@ void Front::chat(http::Response& res, const Json& body_in) {
         d["content"] = "";
         send(chunk(d, nullptr));
     }
+    // a forced call with thinking off: the prompt ends with its opening, which the parser reads as if the model wrote
+    // it; with a grammar the engine is told where the prompt ends (gprompt)
+    if (!force.empty() && !thinking) {
+        on_events(parser.feed(force));
+        if (!spec.is_null()) {
+            std::vector<int32_t> ids, tail;
+            std::string e2;
+            const bool tok_ok = g.use_text ? vocab_.encode_spans(g.text + force, g.plain, ids, e2) : (ids = g.ids, true);
+            if (!tok_ok || !vocab_.encode(force, true, tail, e2)) return error_reply(res, 500, "the prompt could not be tokenized: " + e2, "server_error");
+            if (!g.use_text) ids.insert(ids.end(), tail.begin(), tail.end());
+            const int64_t gp = (int64_t) ids.size() - (int64_t) tail.size();
+            if (gp > 0 && gp < (int64_t) ids.size()) g.keys.emplace_back("gprompt", std::to_string(gp));
+            if (g.use_text) {
+                const int64_t want_cap = g.clip ? engine_.context() : g.max_new;
+                g.use_text = false;
+                g.clip = false;
+                g.max_new = std::min<int64_t>(want_cap, engine_.context() - (int64_t) ids.size());
+            }
+            g.ids = std::move(ids);
+        } else if (g.use_text) {
+            g.text += force;
+        } else {
+            std::vector<int32_t> tail;
+            std::string e2;
+            vocab_.encode(force, true, tail, e2);
+            g.ids.insert(g.ids.end(), tail.begin(), tail.end());
+        }
+        force.clear();
+    }
     Detokenizer detok(vocab_);
     int64_t prompt_tokens = 0, generated = 0;   // generated: the reply's tokens, the closes the server writes included
     std::string finish = "length";
@@ -796,6 +996,7 @@ void Front::chat(http::Response& res, const Json& body_in) {
         return b;
     };
     int64_t max_new = g.max_new, budget = 0, thought = 0, run_n = 0, reply_at = -1;
+    std::string tail2;   // the last characters written (the newlines before a forced call)
     int32_t run_id = -1;
     bool budget_ready = false, closed_early = false;
     std::vector<int32_t> prompt_ids, reply;   // the prompt as ids (once a pass continues the reply), and the reply so far
@@ -811,7 +1012,7 @@ void Front::chat(http::Response& res, const Json& body_in) {
         if (capped) cap = std::max<int64_t>(1, budget - thought);
         pass.max_new = cap;
         const int64_t n_pass0 = generated;
-        bool wrap = false, looped = false, ended_thinking = false, resumed = false, broke = false;
+        bool wrap = false, looped = false, ended_thinking = false, resumed = false, broke = false, opens = false;
         ok = engine_.generate(pass, [&](const GenEvent& e) {
             if (e.kind == GenEvent::Kind::Counted) {
                 if (prompt_tokens == 0) prompt_tokens = e.a;
@@ -850,11 +1051,23 @@ void Front::chat(http::Response& res, const Json& body_in) {
             } else {
                 run_n = 0;
             }
-            on_events(parser.feed(detok.push(t)));
+            const std::string piece = detok.push(t);
+            tail2 = tail2 + piece;
+            if (tail2.size() > 2) tail2 = tail2.substr(tail2.size() - 2);
+            const std::vector<Event> evs = parser.feed(piece);
+            const bool calls_now = std::any_of(evs.begin(), evs.end(), [](const Event& v) { return v.kind == Event::Kind::ToolStart || v.kind == Event::Kind::ToolCall; });
+            on_events(evs);
             if (stop_hit) {
                 finish = "stop";
                 broke = true;
                 return false;
+            }
+            if (!force.empty()) {   // thinking on: the call opens at the first clean point after the thinking
+                if (calls_now) force.clear();   // the model writes a call of its own
+                else if (!parser.reasoning() && !parser.holding() && !detok.pending()) {
+                    opens = broke = true;
+                    return false;
+                }
             }
             if (cfg_.thinking_loop_tokens > 0 && run_n >= cfg_.thinking_loop_tokens && parser.reasoning() && !parser.holding() && !detok.pending()) {
                 wrap = looped = broke = true;
@@ -882,15 +1095,18 @@ void Front::chat(http::Response& res, const Json& body_in) {
             if (parser.reasoning() && thought >= budget && !parser.holding() && !detok.pending()) wrap = true;   // the budget's last token
             else resumed = true;   // a split tag or character
         }
-        if (!(wrap || ended_thinking || resumed)) {
+        if (!(wrap || ended_thinking || resumed || opens)) {
             if (drained && finish != "stop") finish = done.finish == "stop" ? "stop" : "length";
             break;
         }
         // close the thinking (or go on) and continue: the next pass extends this prompt, so the engine keeps its prefix
         std::vector<int32_t> extra;
+        const bool forced_here = !force.empty() && (ended_thinking || wrap);
+        const int64_t reply_before = (int64_t) reply.size();
         if (ended_thinking) {
             closed_early = true;
-            extra = tokens_of(close_text);
+            extra = tokens_of(close_text + force);
+            force.clear();
             if (max_new - generated - (int64_t) extra.size() < 1) {
                 finish = "stop";
                 break;
@@ -899,11 +1115,18 @@ void Front::chat(http::Response& res, const Json& body_in) {
         } else if (wrap) {
             budget = 0;
             const std::string close = looped || wrap_text.empty() ? close_text : wrap_text;
-            extra = tokens_of(close);
-            if (close != close_text && (max_new - generated - (int64_t) extra.size() < 1 || !wrap_fits(max_new))) extra = tokens_of(close_text);
+            extra = tokens_of(close + force);
+            if (close != close_text && (max_new - generated - (int64_t) extra.size() < 1 || !wrap_fits(max_new))) extra = tokens_of(close_text + force);
+            force.clear();
             if (max_new - generated - (int64_t) extra.size() < 1) break;   // no room to answer: length
             if (looped) std::printf("[front] thinking repeated one token %lld times, ending it\n", (long long) run_n);
             else std::printf("[front] thinking budget reached (%lld tokens), wrapping up\n", (long long) thought);
+        } else if (opens) {   // the thinking closed itself: the call opens after the blank line the template puts there
+            size_t nl = 0;
+            while (nl < tail2.size() && tail2[tail2.size() - 1 - nl] == '\n') ++nl;
+            extra = tokens_of(std::string((size_t) std::max<int64_t>(0, 2 - (int64_t) nl), '\n') + force);
+            force.clear();
+            if (max_new - generated - (int64_t) extra.size() < 1) break;   // no room for the call: length
         }
         std::fflush(stdout);
         for (const int32_t t : extra) {
@@ -934,6 +1157,11 @@ void Front::chat(http::Response& res, const Json& body_in) {
         pass.ids = prompt_ids;
         pass.ids.insert(pass.ids.end(), reply.begin(), reply.end());
         pass.keys.emplace_back("reply", std::to_string(reply_at));   // no turn checkpoint inside this reply
+        if (!spec.is_null() && (opens || forced_here)) {   // the grammar starts after the reply so far
+            const int64_t gp = (int64_t) prompt_ids.size() + reply_before;
+            pass.keys.erase(std::remove_if(pass.keys.begin(), pass.keys.end(), [](const auto& k) { return k.first == "gprompt"; }), pass.keys.end());
+            if (gp > 0 && gp < (int64_t) pass.ids.size()) pass.keys.emplace_back("gprompt", std::to_string(gp));
+        }
     }
     if (have_first) {   // the request's figures: the first pass read the prompt, every pass decoded
         const GenDone last = done;

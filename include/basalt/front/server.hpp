@@ -31,6 +31,7 @@ struct FrontConfig {
     int thinking_loop_tokens = 256;   ///< one token repeated this often in the thinking ends it (0: off)
     int answer_room = -1;             ///< tokens of a thinking reply's cap kept for its answer (-1: auto, 0: none)
     int64_t reasoning_budget_tokens = 0;   ///< the default thinking budget (0: none)
+    bool grammar = true;              ///< tools and JSON formats enforced by the engine's grammar (the config's grammar option)
 };
 
 /// A config file (version 2) as the front's settings: server host and port, the first model, its options and engine
