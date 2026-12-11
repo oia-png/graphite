@@ -49,6 +49,11 @@ long native_mmvq_mma_launches();
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols,
                           void* stream);
 
+// The RMS norm of ncols BF16 rows of n_in values (x), times w, in one launch: the normed rows as floats to xn (when not
+// null) and as q8_1 blocks to x_q8_1 (native_quantize_q8_1 of them).
+void native_rms_norm_quantize_q8_1(const uint16_t* x, const float* w, float eps, float* xn, void* x_q8_1, int n_in,
+                                   int ncols, void* stream);
+
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream);
 

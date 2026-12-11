@@ -142,6 +142,8 @@ struct Options {
     /// Windows of up to `spec` rows for drafts the server proposes by prompt lookup (its suffix drafter), with or without
     /// a drafter of the model's own.
     bool lookup = false;
+    /// GGUF products of windows of up to 8 rows on MMVQ (forward.cpp on_mmvq); false keeps them on MMQ's 8-row tile.
+    bool mmvq = true;
     /// A smaller model of the same vocabulary whose greedy picks are the drafts: each session holds a session of it, fed the
     /// tokens this one accepts before it drafts (its own cells, not the pool's).
     Model* draft_model = nullptr;

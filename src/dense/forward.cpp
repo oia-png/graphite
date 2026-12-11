@@ -49,6 +49,15 @@ bool on_wg(int type) { return type == kTypeF8 || type == kTypeNvfp4Planes || typ
 // F8 and NVFP4 planes (their products apply it)
 const float* post_scale(const Linear& l) { return l.type == kTypeF8 || l.type == kTypeNvfp4Planes ? nullptr : l.scale; }
 int mmq_tile(int T) { return T <= kNarrow ? kNarrow : kBatch; }
+// Windows of up to kNarrow rows run their GGUF products on MMVQ (llama.cpp's matrix-vector kernels in their exact
+// layout: every row the bits a one-row call gives, so drafted windows verify against plain decoding) instead of MMQ's
+// 8-row tile, which streams the weights through shared memory and adds a stream-k fixup launch on a small card. The
+// activations are quantized for whichever runs: wact and mmq_run ask this with the same type, width and rows.
+bool on_mmvq(const Model& m, int type, int64_t cols, int T) {
+    if (!m.o.mmvq || T > kNarrow || type == kernels::kNativeI8Row || !kernels::native_mmvq_supported(type)) return false;
+    const bool b32 = type == 2 || type == 6 || type == 7 || type == 8 || type == 20;   // Q4_0 Q5_0 Q5_1 Q8_0 IQ4_NL
+    return cols % (b32 ? 32 : type == 42 ? 64 : 256) == 0;
+}
 // the vocabulary rows the block drafter's head scores: the first kDraftVocab when the head is in planes or F8, else all
 int64_t draft_vocab(const Model& m) {
     const Linear& hd = m.w.head;
@@ -61,7 +70,8 @@ const void* wact(Model& m, const float* x, int type, int64_t cols, int T, cudaSt
         wg::pack(x, cols, cols, T, m.ws.xq, s);
         return m.ws.xq;
     }
-    prefill::mmq::quantize(x, nullptr, m.ws.x8, type, cols, cols, mmq_tile(T), s);
+    if (on_mmvq(m, type, cols, T)) kernels::native_quantize_q8_1(x, m.ws.x8, (int) cols, T, s);
+    else prefill::mmq::quantize(x, nullptr, m.ws.x8, type, cols, cols, mmq_tile(T), s);
     return m.ws.x8;
 }
 // the RMS norm of x's rows into xn, readied for products of `type` (one kernel on the window gemm)
@@ -74,12 +84,16 @@ const void* wnorm(Model& m, const float* x, const float* w, float* xn, int type,
     kernels::rms_norm_rows(x, w, xn, T, cols, eps, s);
     return wact(m, xn, type, cols, T, s);
 }
-// the same for BF16 rows (the residual)
+// the same for BF16 rows (the residual); on MMVQ the norm and the q8_1 rows in one kernel
 const void* wnorm(Model& m, const uint16_t* x, const float* w, float* xn, int type, int64_t cols, int T, float eps,
                   cudaStream_t s) {
     if (on_wg(type)) {
         wg::norm_pack(x, w, eps, cols, T, m.ws.xq, xn, s);
         return m.ws.xq;
+    }
+    if (on_mmvq(m, type, cols, T)) {
+        kernels::native_rms_norm_quantize_q8_1(x, w, eps, xn, m.ws.x8, (int) cols, T, s);
+        return m.ws.x8;
     }
     kernels::rms_norm_rows(x, w, xn, T, cols, eps, s);
     return wact(m, xn, type, cols, T, s);
@@ -91,6 +105,10 @@ void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t s) {
     kernels::to_bf16(m.ws.tmp, m.ws.x, (int64_t) T * H, s);
 }
 void mmq_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
+    if (on_mmvq(m, l.type, l.cols, T)) {   // rows [T][l.rows], as MMQ's ld_dst = l.rows
+        kernels::native_mmvq(l.type, l.w, xq, y, (int) l.cols, (int) l.rows, T, s);
+        return;
+    }
     prefill::mmq::Product p;
     p.w = l.w;
     p.type = l.type;
@@ -435,6 +453,14 @@ void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
     if (on_wg(L.down.type)) {   // h straight into the down product's bf16 rows
         prod_swiglu(m, L.gate, L.up, all_wg ? nullptr : b.xn, xq, nullptr, T, s, b.hq);
         prod_add(m, L.down, b.hq, b.x, T, s);
+        return;
+    }
+    if (!on_wg(L.gate.type) && !on_wg(L.up.type) && !L.gate.scale && !L.up.scale && on_mmvq(m, L.down.type, g.n_ff, T)) {
+        // gate and up, then SwiGLU straight into the down product's q8_1 rows: one kernel instead of SwiGLU and quantize
+        mmq_run(m, L.gate, xq, b.g, T, s);
+        mmq_run(m, L.up, L.up.type != L.gate.type ? wact(m, b.xn, L.up.type, L.up.cols, T, s) : xq, b.u, T, s);
+        kernels::native_swiglu_quantize_q8_1(b.g, b.u, b.x8, (int) g.n_ff, T, s);
+        prod_add(m, L.down, b.x8, b.x, T, s);
         return;
     }
     prod_swiglu(m, L.gate, L.up, all_wg ? nullptr : b.xn, xq, b.h, T, s);

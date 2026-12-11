@@ -161,6 +161,42 @@ __global__ void native_quantize_q8_1_kernel(const float* __restrict__ x,
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
 }
 
+// One block a row: the row's RMS norm (x BF16) times w, written as floats to xn when it is given and as q8_1 blocks with
+// native_quantize_q8_1_kernel's arithmetic. A warp takes 32 consecutive values, one block; n_in is a multiple of 32 and
+// the stride of 256, so a warp is either wholly inside the row or wholly past it.
+__launch_bounds__(QUANT_THREADS)
+__global__ void native_rms_norm_quantize_q8_1_kernel(const uint16_t* __restrict__ x, const float* __restrict__ w,
+                                                     float eps, float* __restrict__ xn, Q81Block* __restrict__ y,
+                                                     int n_in) {
+    pdl_launch_dependents();
+    pdl_wait();
+    __shared__ float red[QUANT_THREADS / 32];
+    const int tid = int(threadIdx.x), lane = tid & 31, warp = tid >> 5;
+    const size_t base = size_t(blockIdx.x) * size_t(n_in);
+    float ss = 0.0f;
+    for (int i = tid; i < n_in; i += QUANT_THREADS) {
+        const float v = __uint_as_float(uint32_t(x[base + i]) << 16);
+        ss = fmaf(v, v, ss);
+    }
+    ss = warp_sum(ss);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    float t = 0.0f;
+#pragma unroll
+    for (int k = 0; k < QUANT_THREADS / 32; ++k) t += red[k];
+    const float inv = rsqrtf(t / float(n_in) + eps);
+    for (int i = tid; i < n_in; i += QUANT_THREADS) {
+        const size_t j = base + size_t(i);
+        const float xi = __uint_as_float(uint32_t(x[j]) << 16) * inv * w[i];
+        if (xn) xn[j] = xi;
+        const float amax = warp_max(fabsf(xi));
+        const float sum = warp_sum(xi);
+        const float d = q8_1_finite(amax / 127.0f);
+        y[j / Q8K].qs[j % Q8K] = q8_1_quant(xi, d, amax);
+        if (j % Q8K == 0) y[j / Q8K].ds = q8_1_ds(d, sum);
+    }
+}
+
 __launch_bounds__(QUANT_THREADS, 1)
 __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gate,
                                                    const float* __restrict__ up,
@@ -2095,6 +2131,18 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
     launch_pdl(native_quantize_q8_1_kernel, dim3(blocks), dim3(QUANT_THREADS), 0, static_cast<cudaStream_t>(stream), x,
                static_cast<Q81Block*>(x_q8_1), n_total);
+    launch_check();
+}
+
+void native_rms_norm_quantize_q8_1(const uint16_t* x, const float* w, float eps, float* xn, void* x_q8_1, int n_in,
+                                   int ncols, void* stream) {
+    validate_quant_shape(n_in, ncols);
+    validate_pointer(x);
+    validate_pointer(w);
+    validate_pointer(x_q8_1);
+    validate_stream(stream);
+    launch_pdl(native_rms_norm_quantize_q8_1_kernel, dim3(unsigned(ncols)), dim3(QUANT_THREADS), 0,
+               static_cast<cudaStream_t>(stream), x, w, eps, xn, static_cast<Q81Block*>(x_q8_1), n_in);
     launch_check();
 }
 
