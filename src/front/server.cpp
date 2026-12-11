@@ -174,7 +174,8 @@ Json with_defaults(const Json& body, const Json& defaults) {
 
 }  // namespace
 
-bool openai_to_template(const Json& req, Json& messages, Json& tools, Json& kwargs, std::string& err) {
+bool openai_to_template(const Json& req, Json& messages, Json& tools, Json& kwargs, std::string& err, Json* images) {
+    if (images) *images = Json::array();
     messages = Json::array();
     tools = Json();
     kwargs = Json::object();
@@ -206,24 +207,39 @@ bool openai_to_template(const Json& req, Json& messages, Json& tools, Json& kwar
             if (content->is_object()) parts.push_back(*content);
             else parts = *content;
             std::string text;
+            Json items = Json::array();   // with images: the text and image items in order (serve/frontend.py _parts_of)
+            bool has_image = false;
             for (const Json& part : parts.items()) {
                 if (!part.is_object()) continue;
                 const Json* type = part.get("type");
-                if (type && !(type->is_string() && (type->str() == "text" || type->str() == "input_text"))) {
-                    if (type->is_string() && type->str().find("image") != std::string::npos) {
-                        err = "images are not supported by this front yet";
+                const std::string ty = type && type->is_string() ? type->str() : "";
+                if (ty == "image_url" || ty == "input_image" || ty == "image") {
+                    if (!images) {
+                        err = "this route takes no images";
                         return false;
                     }
+                    images->push_back(part);
+                    Json it = Json::object();
+                    it["type"] = "image";
+                    items.push_back(it);
+                    has_image = true;
                     continue;
                 }
+                if (type && !(ty == "text" || ty == "input_text")) continue;
                 const Json* t = part.get("text");
                 if (t && !t->is_null() && !t->is_string()) {
                     err = "content text must be a string";
                     return false;
                 }
-                if (t && t->is_string()) text += t->str();
+                const std::string piece = t && t->is_string() ? t->str() : "";
+                text += piece;
+                Json it = Json::object();
+                it["type"] = "text";
+                it["text"] = piece;
+                items.push_back(it);
             }
-            out["content"] = text;
+            if (has_image) out["content"] = items;
+            else out["content"] = text;
         } else {
             err = "content must be a string, list, or object";
             return false;
@@ -396,9 +412,13 @@ void Front::error_reply(http::Response& res, int status, const std::string& mess
 }
 
 bool Front::render(const Json& body, std::string& prompt, std::string& err, Json* tools_out, Json* kwargs_out,
-                   std::vector<std::pair<size_t, size_t>>* plain) {
+                   std::vector<std::pair<size_t, size_t>>* plain, Json* images) {
     Json messages, tools, kwargs;
-    if (!openai_to_template(body, messages, tools, kwargs, err)) return false;
+    if (!openai_to_template(body, messages, tools, kwargs, err, images)) return false;
+    if (images && !images->empty() && !qwen4_) {
+        err = "this model reads no images through the native front";
+        return false;
+    }
     // the server's default effort when the request names no effort and no thinking switch (serve/service.py thinking_kwargs)
     if (!cfg_.reasoning_effort.empty() && !kwargs.contains("reasoning_effort") && !kwargs.contains("enable_thinking")) {
         Json kw = Json::object();
@@ -443,7 +463,8 @@ bool Front::render(const Json& body, std::string& prompt, std::string& err, Json
 
 void Front::apply_template(http::Response& res, const Json& body) {
     std::string prompt, err;
-    if (!render(body, prompt, err)) return error_reply(res, 400, err);
+    Json images;   // their markers render; the images themselves are not read
+    if (!render(body, prompt, err, nullptr, nullptr, nullptr, &images)) return error_reply(res, 400, err);
     Json out = Json::object();
     out["prompt"] = prompt;
     json_reply(res, 200, out);
@@ -560,7 +581,14 @@ void Front::chat(http::Response& res, const Json& body_in) {
     std::string prompt, err;
     Json tools, kwargs;
     std::vector<std::pair<size_t, size_t>> plain;
-    if (!render(body, prompt, err, &tools, &kwargs, &plain)) return error_reply(res, 400, err);
+    Json image_parts;
+    if (!render(body, prompt, err, &tools, &kwargs, &plain, &image_parts)) return error_reply(res, 400, err);
+    std::vector<std::string> images;   // the images' bytes, in prompt order
+    for (const Json& part : image_parts.items()) {
+        std::string bytes;
+        if (!vision_.read(part, bytes, err)) return error_reply(res, 400, err);
+        images.push_back(std::move(bytes));
+    }
     if (!engine_.alive()) return error_reply(res, 503, "the engine is not running", "server_error");
     const bool off = kwargs.get("enable_thinking") && kwargs.get("enable_thinking")->is_bool() && !kwargs.get("enable_thinking")->as_bool();
     const bool thinking = (thinks_ || qwen4_) && !off;
@@ -685,6 +713,36 @@ void Front::chat(http::Response& res, const Json& body_in) {
         }
     };
     std::lock_guard<std::mutex> lk(gen_mu_);
+    if (!images.empty()) {   // the prompt as ids: each image's pad as many pads as it has tokens (serve/service.py _expand_images)
+        std::vector<int32_t> ids, pad, start, literal;
+        std::string e2;
+        if (!vocab_.encode_spans(prompt, plain, ids, e2) || !vocab_.encode("<|image_pad|>", true, pad, e2) ||
+            !vocab_.encode("<|vision_start|>", true, start, e2) || !vocab_.encode("<|image_pad|>", false, literal, e2) || pad.size() != 1)
+            return error_reply(res, 500, "the prompt could not be tokenized: " + e2, "server_error");
+        std::string path;
+        std::vector<int64_t> counts;
+        bool fault = false;
+        if (!vision_.encode(engine_, images, path, counts, err, fault)) return error_reply(res, fault ? 400 : 500, err, fault ? "invalid_request_error" : "server_error");
+        std::vector<int32_t> out;
+        size_t k = 0;
+        for (size_t j = 0; j < ids.size(); ++j) {
+            if (ids[j] == pad[0] && j > 0 && start.size() == 1 && ids[j - 1] == start[0]) {
+                if (k == counts.size()) return error_reply(res, 400, "the prompt and its images do not match");
+                out.insert(out.end(), (size_t) counts[k++], pad[0]);
+            } else if (ids[j] == pad[0]) {
+                out.insert(out.end(), literal.begin(), literal.end());
+            } else {
+                out.push_back(ids[j]);
+            }
+        }
+        if (k != counts.size()) return error_reply(res, 400, "the prompt and its images do not match");
+        if ((int64_t) out.size() >= engine_.context()) return error_reply(res, 400, "the prompt with its images does not fit the context");
+        g.use_text = false;
+        g.ids = std::move(out);
+        g.embeddings = path;
+        g.clip = false;
+        g.max_new = std::min<int64_t>(want > 0 ? want : engine_.context(), engine_.context() - (int64_t) g.ids.size());
+    }
     if (stream) {
         if (!res.sse_begin()) return;
         Json d = Json::object();

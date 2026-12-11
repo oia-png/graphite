@@ -115,6 +115,14 @@ bool Vocab::encode(std::string_view text, bool parse_special, std::vector<int32_
     return tok_.encode(text, parse_special, {}, out, err);
 }
 
+bool Vocab::encode_spans(std::string_view text, const std::vector<std::pair<size_t, size_t>>& plain, std::vector<int32_t>& out,
+                         std::string& err) {
+    out.clear();
+    std::vector<program::Tokenizer::Span> spans;
+    for (const auto& [a, b] : plain) spans.push_back({a, b});
+    return tok_.encode(text, true, spans, out, err);
+}
+
 std::string Vocab::decode(const std::vector<int32_t>& ids) const {
     std::string raw;
     for (const int32_t id : ids)

@@ -452,7 +452,7 @@ if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_LLAMA OR BASALT
 # The shared dense stack (gated or plain attention, GDN layers, dense FFN or routed experts): the Qwen3.5 family and the
 # Llama-like decoders run on it
 # the native front (docs/design/native-front.md): JSON, HTTP, chat templates, the engine client, the APIs
-add_library(front STATIC src/front/json.cpp src/front/jinja.cpp src/front/http.cpp src/front/engine.cpp src/front/tokens.cpp src/front/dialect.cpp src/front/qwen_parser.cpp src/front/qwen4.cpp src/front/server.cpp src/front/config.cpp)
+add_library(front STATIC src/front/json.cpp src/front/jinja.cpp src/front/http.cpp src/front/engine.cpp src/front/tokens.cpp src/front/dialect.cpp src/front/qwen_parser.cpp src/front/qwen4.cpp src/front/server.cpp src/front/config.cpp src/front/vision.cpp)
 target_include_directories(front PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(front PUBLIC core tokenizer platform warnings)
 if(WIN32)

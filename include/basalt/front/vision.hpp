@@ -1,0 +1,45 @@
+// include/basalt/front/vision.hpp - images in the native front (docs/design/native-front.md), the engine's own encoder
+// (`--vision`, serve/engine/vision.py EngineVision): an image's bytes from a data: URL or a local file, checked to be a
+// format the engine decodes (JPEG, PNG, BMP, GIF), encoded by the engine (ENC) into a .part of rows, cached by the bytes'
+// SHA-256, and a request's images joined into one embeddings file in prompt order for GENI.
+#pragma once
+
+#include "basalt/front/engine.hpp"
+#include "basalt/front/json.hpp"
+
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace basalt::front {
+
+/// The SHA-256 of `data`, as hex.
+std::string sha256_hex(const std::string& data);
+/// Standard or URL-safe base64; false on bad input.
+bool base64_decode(const std::string& in, std::string& out);
+
+class Vision {
+public:
+    Vision();
+    ~Vision();
+    /// An image part's bytes (OpenAI image_url, input_image, Anthropic image source); false with `err`.
+    bool read(const Json& part, std::string& bytes, std::string& err);
+    /// The request's images through the engine's encoder (`engine` must be idle): the joined embeddings file and each
+    /// image's token count. False with `err` (a refused image is the client's fault: `request_fault`).
+    bool encode(Engine& engine, const std::vector<std::string>& images, std::string& path, std::vector<int64_t>& counts,
+                std::string& err, bool& request_fault);
+    const std::string& dir() const { return dir_; }
+
+private:
+    std::string dir_;
+    std::mutex mu_;
+    struct Entry {
+        std::string path;
+        int64_t tokens;
+    };
+    std::map<std::string, Entry> cache_;   // sha256 -> the encoded image's file
+};
+
+}  // namespace basalt::front

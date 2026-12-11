@@ -198,7 +198,9 @@ bool Engine::generate(const GenRequest& r, const std::function<bool(const GenEve
     } else {
         std::string ids;
         for (size_t i = 0; i < r.ids.size(); ++i) ids += (i ? "," : "") + std::to_string(r.ids[i]);
-        if (!send_line("GEN " + std::to_string(r.max_new) + keys + " " + ids + "\n")) {
+        const std::string head = r.embeddings.empty() ? "GEN " : "GENI ";
+        const std::string emb = r.embeddings.empty() ? "" : " " + r.embeddings;
+        if (!send_line(head + std::to_string(r.max_new) + keys + emb + " " + ids + "\n")) {
             err = "the engine is gone";
             return false;
         }
@@ -293,6 +295,53 @@ bool Engine::generate(const GenRequest& r, const std::function<bool(const GenEve
         }
         if (!on_event(e)) stop();
     }
+}
+
+bool Engine::encode_images(const std::vector<std::pair<std::string, std::string>>& jobs, std::vector<int64_t>& tokens, std::string& err,
+                           bool& refused, double timeout_s) {
+    refused = false;
+    tokens.clear();
+    if (!alive()) {
+        err = "the engine is not running";
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        lines_.clear();
+    }
+    std::string cmd = "ENC";
+    for (const auto& [in, out] : jobs) cmd += " " + in + " " + out;
+    if (!send_line(cmd + "\n")) {
+        err = "the engine is gone";
+        return false;
+    }
+    const auto deadline = Clock::now() + std::chrono::milliseconds((int64_t) (timeout_s * 1000));
+    while (tokens.size() < jobs.size()) {
+        std::string line;
+        bool eof = false;
+        const int left = (int) std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        if (left <= 0) {
+            err = "the engine did not answer the image command";
+            return false;
+        }
+        if (!next_line(line, std::min(left, 500), eof)) {
+            if (eof) {
+                err = "the engine ended";
+                return false;
+            }
+            continue;
+        }
+        if (starts(line, "ENC ERR")) {
+            err = "the image could not be read: " + (line.size() > 8 ? line.substr(8) : std::string("the engine refused it"));
+            refused = true;
+            return false;
+        }
+        if (starts(line, "ENC OK ")) {
+            const auto f = split_ws(line);
+            tokens.push_back(f.size() > 2 ? std::atoll(f[2].c_str()) : 0);
+        }
+    }
+    return true;
 }
 
 void Engine::close(int wait_ms) {

@@ -28,6 +28,8 @@ struct GenRequest {
     /// Sampling and request keys as the engine reads them (request_parse.cpp): temperature, top_p, top_k, min_p,
     /// seed, penalty_*, logit_bias, grammar, gprompt, logprobs, ... Values are written as they are.
     std::vector<std::pair<std::string, std::string>> keys;
+    /// With token ids: the request's image embeddings file (GENI).
+    std::string embeddings;
 };
 
 /// The run's figures from its DONE line.
@@ -72,6 +74,10 @@ public:
     /// or silence; `err_request` tells a client's fault (the prompt does not fit) from an engine failure.
     bool generate(const GenRequest& r, const std::function<bool(const GenEvent&)>& on_event, GenDone& done, std::string& err,
                   bool& err_request, double beat_s = 10.0, double silence_s = 300.0);
+    /// ENC: the engine's own image encoder reads each (image file, output file); one token count per image. False with
+    /// `err` (`refused`: the engine could not read an image, the client's fault).
+    bool encode_images(const std::vector<std::pair<std::string, std::string>>& jobs, std::vector<int64_t>& tokens, std::string& err,
+                       bool& refused, double timeout_s = 600.0);
     /// QUIT, then a wait, then a kill.
     void close(int wait_ms = 20000);
 

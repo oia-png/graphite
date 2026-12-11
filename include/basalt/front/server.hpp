@@ -9,6 +9,7 @@
 #include "basalt/front/jinja.hpp"
 #include "basalt/front/json.hpp"
 #include "basalt/front/tokens.hpp"
+#include "basalt/front/vision.hpp"
 
 #include <mutex>
 #include <string>
@@ -51,7 +52,7 @@ private:
     void chat(http::Response& res, const Json& body);
     void apply_template(http::Response& res, const Json& body);
     bool render(const Json& body, std::string& prompt, std::string& err, Json* tools_out = nullptr, Json* kwargs_out = nullptr,
-                std::vector<std::pair<size_t, size_t>>* plain = nullptr);
+                std::vector<std::pair<size_t, size_t>>* plain = nullptr, Json* images = nullptr);
 
     FrontConfig cfg_;
     Engine engine_;
@@ -62,12 +63,13 @@ private:
     bool llama_ = false, thinks_ = false;   // the family: Llama 3 turns and calls; Qwen3 opens a <think> block
     bool qwen4_ = false;                    // Qwen4: its own encoder (front/qwen4.hpp) and the Qwen parser
     std::mutex gen_mu_;   // the solo engine runs one request at a time
+    Vision vision_;       // the images a request carries, through the engine's encoder
     http::Server server_;
 };
 
 /// The OpenAI chat request's messages and tools as the chat templates take them (serve/frontend.py
 /// openai_to_messages): developer as system, tool results with _call_id, calls as {function: {name, arguments as an
 /// object}, _call_id}, flat tools; and the template keywords (enable_thinking passed only when off). False with `err`.
-bool openai_to_template(const Json& req, Json& messages, Json& tools, Json& kwargs, std::string& err);
+bool openai_to_template(const Json& req, Json& messages, Json& tools, Json& kwargs, std::string& err, Json* images = nullptr);
 
 }  // namespace basalt::front

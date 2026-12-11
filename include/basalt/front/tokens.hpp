@@ -20,6 +20,8 @@ public:
     bool loaded() const { return tok_.loaded(); }
     size_t size() const { return tok_.vocab_size(); }
     bool encode(std::string_view text, bool parse_special, std::vector<int32_t>& out, std::string& err);
+    /// With byte spans of plain text, in which special-token literals stay text.
+    bool encode_spans(std::string_view text, const std::vector<std::pair<size_t, size_t>>& plain, std::vector<int32_t>& out, std::string& err);
     /// The bytes of the tokens joined, invalid UTF-8 replaced by U+FFFD.
     std::string decode(const std::vector<int32_t>& ids) const;
     const std::string& bytes(int32_t id) const { return tok_.token_bytes(id); }
