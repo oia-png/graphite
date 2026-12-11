@@ -59,6 +59,7 @@ private:
     void error_reply(http::Response& res, int status, const std::string& message, const char* type = "invalid_request_error");
     void completions(const http::Request& req, http::Response& res, const Json& body);
     void chat(http::Response& res, const Json& body);
+    void messages(http::Response& res, const Json& body, bool count_only);
     // the run every chat API shares (src/front/server.cpp): a request as its API read it, how the API shapes the output,
     // and what the run came to
     struct ChatJob;
@@ -67,7 +68,7 @@ private:
     ChatOutcome run_chat(ChatJob& job, ChatSink& sink);
     void apply_template(http::Response& res, const Json& body);
     bool render(const Json& body, std::string& prompt, std::string& err, Json* tools_out = nullptr, Json* kwargs_out = nullptr,
-                std::vector<std::pair<size_t, size_t>>* plain = nullptr, Json* images = nullptr);
+                std::vector<std::pair<size_t, size_t>>* plain = nullptr, Json* images = nullptr, bool anthropic = false);
 
     // the model's lifecycle (serve/service.py load, unload, ensure_loaded): loaded in the background at start, ended
     // between requests by POST /unload (QUIT: the engine writes what it holds first), loaded again by the next request
@@ -126,6 +127,11 @@ private:
 /// openai_to_messages): developer as system, tool results with _call_id, calls as {function: {name, arguments as an
 /// object}, _call_id}, flat tools; and the template keywords (enable_thinking passed only when off). False with `err`.
 bool openai_to_template(const Json& req, Json& messages, Json& tools, Json& kwargs, std::string& err, Json* images = nullptr);
+/// Anthropic Messages as the chat templates take them (serve/frontend.py anthropic_to_messages): the system and the
+/// messages' blocks (text, images, thinking, tool_use, tool_result), the tools, thinking from thinking / output_config.effort;
+/// `think_unasked` false renders a request that asks nothing about thinking without it.
+bool anthropic_to_template(const Json& req, bool think_unasked, Json& messages, Json& tools, Json& kwargs, std::string& err,
+                           Json* images = nullptr);
 
 /// A GGUF model's companion pack in the cache (serve/engine/modelfile.py companion_pack): ~/.cache/basalt/gguf/<stem>-<key>.basalt,
 /// the key the head of sha256(path|size|mtime_ns)

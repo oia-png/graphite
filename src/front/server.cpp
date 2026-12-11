@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <functional>
 #include <map>
 #include <memory>
 #include <atomic>
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <set>
 
 namespace basalt::front {
 namespace {
@@ -555,81 +557,344 @@ bool logprobs_of(const Json& body, int& top_lp, std::string& err) {
 
 }  // namespace
 
+namespace {
+
+// ---- what every API's request goes through on its way to the template (serve/frontend.py)
+
+// a list of objects (_object_list): a double-encoded JSON string is decoded; none is empty
+bool object_list(const Json* value, const std::string& name, Json& out, std::string& err) {
+    out = Json::array();
+    if (!value || value->is_null()) return true;
+    Json v = *value;
+    if (v.is_string()) {
+        std::string perr;
+        if (!Json::parse(v.str(), v, perr)) {
+            err = name + " must be a list of objects (a string was sent that is not JSON)";
+            return false;
+        }
+    }
+    if (!v.is_array()) {
+        err = name + " must be a list of objects";
+        return false;
+    }
+    for (const Json& m : v.items())
+        if (!m.is_object()) {
+            err = name + " must be a list of objects";
+            return false;
+        }
+    out = v;
+    return true;
+}
+
+bool is_image_part(const std::string& ty) { return ty == "image_url" || ty == "input_image" || ty == "image"; }
+
+// the one form of message and tool result content (_parts_of, _text_of): a string without images, else the list of
+// its text and image items; the images' parts go to `images` in order
+bool parts_of(const Json* content, Json* images, Json& out, std::string& err) {
+    if (!content || content->is_null()) {
+        out = "";
+        return true;
+    }
+    if (content->is_string()) {
+        out = *content;
+        return true;
+    }
+    if (!content->is_array() && !content->is_object()) {
+        err = "content must be a string, list, or object";
+        return false;
+    }
+    Json parts = Json::array();
+    if (content->is_object()) parts.push_back(*content);
+    else parts = *content;
+    bool has_image = false;
+    for (const Json& part : parts.items())
+        if (part.is_object() && is_image_part(part.get_string("type"))) has_image = true;
+    std::string text;
+    Json items = Json::array();
+    for (const Json& part : parts.items()) {
+        if (!part.is_object()) continue;
+        const Json* type = part.get("type");
+        const bool untyped = !type || type->is_null();
+        const std::string ty = type && type->is_string() ? type->str() : "";
+        if (has_image && is_image_part(ty)) {
+            if (!images) {
+                err = "this route takes no images";
+                return false;
+            }
+            images->push_back(part);
+            Json it = Json::object();
+            it["type"] = "image";
+            items.push_back(it);
+            continue;
+        }
+        if (!untyped && ty != "text" && ty != "input_text") continue;
+        const Json* t = part.get("text");
+        if (t && !t->is_null() && !t->is_string()) {
+            err = "content text must be a string";
+            return false;
+        }
+        const std::string piece = t && t->is_string() ? t->str() : "";
+        text += piece;
+        if (has_image && t) {
+            Json it = Json::object();
+            it["type"] = "text";
+            it["text"] = piece;
+            items.push_back(it);
+        }
+    }
+    out = has_image ? items : Json(text);
+    return true;
+}
+
+// a tool call as the templates take it (_checked_tool_call): a string name, arguments an object ({} for none, another
+// value wrapped as {"arguments": value})
+bool checked_tool_call(Json& call, const char* label, std::string& err) {
+    Json& fn = call["function"];
+    const Json* name = fn.get("name");
+    if (!name || !name->is_string() || name->str().empty()) {
+        err = std::string(label) + " must have a string name";
+        return false;
+    }
+    Json args = fn.get("arguments") ? *fn.get("arguments") : Json();
+    if (args.is_null()) args = Json::object();
+    else if (!args.is_object()) {
+        Json w = Json::object();
+        w["arguments"] = args;
+        args = w;
+    }
+    Json f = Json::object();
+    f["name"] = *name;
+    f["arguments"] = args;
+    fn = f;
+    return true;
+}
+
+// the orders of tool names seen, least recently used first (stable_tool_order)
+std::mutex tool_orders_mu;
+std::vector<std::vector<std::string>> tool_orders;
+
+// `tools` in the order their names were first seen, so a client that lists the same tools in another order keeps the
+// prompt prefix (serve/frontend.py stable_tool_order): the closest remembered order sharing at least half the names
+// decides, tools it lacks follow as sent; a single tool or duplicate names stay as sent
+Json stable_tool_order(const Json& tools, const std::function<std::string(const Json&)>& name_of) {
+    if (tools.size() < 2) return tools;
+    std::vector<std::string> names;
+    for (const Json& t : tools.items()) names.push_back(name_of(t));
+    std::set<std::string> have(names.begin(), names.end());
+    if (have.size() != names.size()) return tools;
+    std::vector<std::string> result;
+    {
+        std::lock_guard<std::mutex> lk(tool_orders_mu);
+        const std::vector<std::string>* best = nullptr;
+        size_t shared = 0;
+        for (auto it = tool_orders.rbegin(); it != tool_orders.rend(); ++it) {   // most recent first: ties go to the newest
+            size_t n = 0;
+            for (const std::string& x : *it) n += have.count(x);
+            if (n > shared) {
+                best = &*it;
+                shared = n;
+            }
+        }
+        if (!best || shared * 2 < names.size()) {
+            result = names;
+        } else {
+            const std::set<std::string> known(best->begin(), best->end());
+            for (const std::string& x : *best)
+                if (have.count(x)) result.push_back(x);
+            for (const std::string& x : names)
+                if (!known.count(x)) result.push_back(x);
+        }
+        tool_orders.erase(std::remove(tool_orders.begin(), tool_orders.end(), result), tool_orders.end());
+        tool_orders.push_back(result);
+        while (tool_orders.size() > 64) tool_orders.erase(tool_orders.begin());
+    }
+    if (result == names) return tools;
+    Json out = Json::array();
+    for (const std::string& x : result)
+        for (const Json& t : tools.items())
+            if (name_of(t) == x) {
+                out.push_back(t);
+                break;
+            }
+    return out;
+}
+
+const char* py_type_name(const Json& v) {
+    return v.is_string() ? "str" : v.is_array() ? "list" : v.is_bool() ? "bool" : v.is_int() ? "int" : v.is_number() ? "float" : "NoneType";
+}
+
+// a request's tools as named objects (_tool_list), OpenAI's shape (`openai`: {"type": "function", "function": {..}})
+// or Anthropic's; the schema an object when it is there; in their stable order
+bool tool_list(const Json* value, bool openai, Json& out, std::string& err) {
+    out = Json::array();
+    const bool none = !value || value->is_null() || (value->is_array() && value->empty()) || (value->is_string() && value->str().empty()) ||
+                      (value->is_bool() && !value->as_bool()) || (value->is_object() && value->empty());
+    if (none) return true;
+    const std::string shape = openai ? "{\"type\": \"function\", \"function\": {\"name\": ..., \"parameters\": {...}}}" : "{\"name\": ..., \"input_schema\": {...}}";
+    Json tools;
+    std::string e2;
+    if (!object_list(value, "tools", tools, e2)) {
+        err = "tools must be a list of tool objects, each " + shape;
+        return false;
+    }
+    const char* key = openai ? "parameters" : "input_schema";
+    const auto fn_of = [openai](const Json& t) -> const Json& {
+        return openai && t.get_string("type") == "function" && t.get("function") ? *t.get("function") : t;
+    };
+    for (size_t i = 0; i < tools.size(); ++i) {
+        const Json& fn = fn_of(tools.at(i));
+        const Json* name = fn.is_object() ? fn.get("name") : nullptr;
+        if (!name || !name->is_string() || name->str().empty()) {
+            err = "tools[" + std::to_string(i) + "] has no name: each tool must be " + shape;
+            return false;
+        }
+        const Json* schema = fn.get(key);
+        if (schema && !schema->is_null() && !schema->is_object()) {
+            err = "tools[" + std::to_string(i) + "] (" + name->str() + "): \"" + key + "\" must be an object (the JSON schema of its parameters), not " +
+                  py_type_name(*schema);
+            return false;
+        }
+    }
+    out = stable_tool_order(tools, [&](const Json& t) { return fn_of(t).get_string("name"); });
+    return true;
+}
+
+// a complete, unambiguous run of tool results back in its assistant's call order (_order_chat_tool_results), then the
+// call ids dropped
+void order_tool_results(Json& messages) {
+    std::vector<Json>& ms = messages.items();
+    size_t i = 0;
+    while (i < ms.size()) {
+        if (ms[i].get_string("role") != "tool") {
+            ++i;
+            continue;
+        }
+        size_t j = i + 1;
+        while (j < ms.size() && ms[j].get_string("role") == "tool") ++j;
+        std::vector<std::string> calls, results;
+        bool all_ids = true;
+        if (i > 0 && ms[i - 1].get_string("role") == "assistant")
+            if (const Json* tc = ms[i - 1].get("tool_calls"); tc && tc->is_array())
+                for (const Json& c : tc->items()) {
+                    const Json* id = c.get("_call_id");
+                    all_ids = all_ids && id && id->is_string() && !id->str().empty();
+                    calls.push_back(id && id->is_string() ? id->str() : "");
+                }
+        for (size_t k = i; k < j; ++k) {
+            const Json* id = ms[k].get("_call_id");
+            all_ids = all_ids && id && id->is_string() && !id->str().empty();
+            results.push_back(id && id->is_string() ? id->str() : "");
+        }
+        if (calls.size() == results.size() && all_ids) {
+            const std::set<std::string> cs(calls.begin(), calls.end()), rs(results.begin(), results.end());
+            if (cs.size() == calls.size() && rs.size() == results.size() && cs == rs) {
+                std::stable_sort(ms.begin() + (long) i, ms.begin() + (long) j, [&](const Json& a, const Json& b) {
+                    return std::find(calls.begin(), calls.end(), a.get_string("_call_id")) <
+                           std::find(calls.begin(), calls.end(), b.get_string("_call_id"));
+                });
+            }
+        }
+        i = j;
+    }
+    for (Json& m : ms) {
+        m.erase("_call_id");
+        if (Json* tc = m.get("tool_calls"); tc && tc->is_array())
+            for (Json& c : tc->items()) c.erase("_call_id");
+    }
+}
+
+// system messages after the first as user messages (_late_system_to_user): the templates take system only first
+void late_system_to_user(Json& messages) {
+    for (size_t i = 1; i < messages.size(); ++i)
+        if (messages.items()[i].get_string("role") == "system") messages.items()[i]["role"] = "user";
+}
+
+// Claude Code's per-request billing stamp pinned to f's (pin_billing_stamp): its cch= and the cc_version's 4th part
+// change on every request or session, ahead of the cached prefix; only a header at the very start is touched
+std::string pin_billing_stamp(const std::string& system) {
+    static const std::string header = "x-anthropic-billing-header:";
+    if (system.rfind(header, 0) != 0) return system;
+    std::string s = system;
+    const size_t cch = system.find("cch=", header.size());
+    if (cch != std::string::npos && cch <= 160) {
+        const size_t v = cch + 4, end = system.find(';', cch + 4);
+        if (end != std::string::npos && end > v && end - v <= 16) std::fill(s.begin() + (long) v, s.begin() + (long) end, 'f');
+    }
+    const size_t cv = system.find("cc_version=");
+    if (cv != std::string::npos && cv <= 160) {
+        const size_t v = cv + 11, end = system.find(';', cv);
+        if (end != std::string::npos && v < end && end - v <= 64) {
+            const std::string ver = system.substr(v, end - v);
+            size_t dots = 0, third = std::string::npos;
+            for (size_t k = 0; k < ver.size(); ++k)
+                if (ver[k] == '.' && ++dots == 3) {
+                    third = k;
+                    break;
+                }
+            if (third != std::string::npos) std::fill(s.begin() + (long) (v + third + 1), s.begin() + (long) end, 'f');
+        }
+    }
+    return s;
+}
+
+// a value as Python's repr writes it in an error message (a string in single quotes)
+std::string py_repr(const Json& v) { return v.is_string() ? "'" + v.str() + "'" : v.is_bool() ? (v.as_bool() ? "True" : "False") : v.is_null() ? "None" : v.dump_py(false); }
+
+// max_tokens and its kin (serve/handler.py _checked_max_tokens): an integer >= -1, the first non-zero one; 0 for none
+// (the rest of the context)
+bool checked_max_tokens(const Json& body, std::initializer_list<const char*> keys, int64_t& picked, std::string& err) {
+    picked = 0;
+    for (const char* k : keys) {
+        const Json* v = body.get(k);
+        if (!v || v->is_null()) continue;
+        if (v->is_bool() || !v->is_int()) {
+            err = std::string(k) + ": expected an integer, not " + py_repr(*v);
+            return false;
+        }
+        if (v->as_int() < -1) {
+            err = std::string(k) + ": expected an integer >= -1, not " + py_repr(*v);
+            return false;
+        }
+        if (!picked && v->as_int()) picked = v->as_int();
+    }
+    return true;
+}
+
+}  // namespace
+
 bool openai_to_template(const Json& req, Json& messages, Json& tools, Json& kwargs, std::string& err, Json* images) {
     if (images) *images = Json::array();
     messages = Json::array();
     tools = Json();
     kwargs = Json::object();
-    const Json* ms = req.get("messages");
-    if (!ms || !ms->is_array()) {
-        err = "messages must be a list";
-        return false;
-    }
-    for (const Json& m : ms->items()) {
-        if (!m.is_object()) {
-            err = "each message must be an object";
-            return false;
-        }
-        std::string role = m.get_string("role");
-        if (role.empty()) {
+    Json ms;
+    if (!object_list(req.get("messages"), "messages", ms, err)) return false;
+    for (const Json& m : ms.items()) {
+        const Json* r = m.get("role");
+        if (!r || !r->is_string() || r->str().empty()) {
             err = "each message must have a string role";
             return false;
         }
+        std::string role = r->str();
         if (role == "developer") role = "system";
         Json out = Json::object();
         out["role"] = role;
-        // the content as text (serve/frontend.py _text_of): none is empty, an object is a list of one, the text parts
-        // joined (type text, input_text or none); images and documents come in a later phase
-        const Json* content = m.get("content");
-        if (!content || content->is_null()) out["content"] = "";
-        else if (content->is_string()) out["content"] = *content;
-        else if (content->is_array() || content->is_object()) {
-            Json parts = Json::array();
-            if (content->is_object()) parts.push_back(*content);
-            else parts = *content;
-            std::string text;
-            Json items = Json::array();   // with images: the text and image items in order (serve/frontend.py _parts_of)
-            bool has_image = false;
-            for (const Json& part : parts.items()) {
-                if (!part.is_object()) continue;
-                const Json* type = part.get("type");
-                const std::string ty = type && type->is_string() ? type->str() : "";
-                if (ty == "image_url" || ty == "input_image" || ty == "image") {
-                    if (!images) {
-                        err = "this route takes no images";
-                        return false;
-                    }
-                    images->push_back(part);
-                    Json it = Json::object();
-                    it["type"] = "image";
-                    items.push_back(it);
-                    has_image = true;
-                    continue;
-                }
-                if (type && !(ty == "text" || ty == "input_text")) continue;
-                const Json* t = part.get("text");
-                if (t && !t->is_null() && !t->is_string()) {
-                    err = "content text must be a string";
-                    return false;
-                }
-                const std::string piece = t && t->is_string() ? t->str() : "";
-                text += piece;
-                Json it = Json::object();
-                it["type"] = "text";
-                it["text"] = piece;
-                items.push_back(it);
-            }
-            if (has_image) out["content"] = items;
-            else out["content"] = text;
-        } else {
-            err = "content must be a string, list, or object";
-            return false;
-        }
+        Json content;
+        if (!parts_of(m.get("content"), images, content, err)) return false;
+        out["content"] = content;
         if (role == "tool") out["_call_id"] = m.get("tool_call_id") ? *m.get("tool_call_id") : Json();
-        if (const Json* rc = m.get("reasoning_content"); rc && rc->is_string() && !rc->str().empty()) out["reasoning_content"] = *rc;
-        if (const Json* calls = m.get("tool_calls"); calls && calls->is_array() && !calls->empty()) {
+        if (const Json* rc = m.get("reasoning_content"); rc && !rc->is_null()) {
+            if (!rc->is_string()) {
+                err = "reasoning_content must be a string";
+                return false;
+            }
+            if (!rc->str().empty()) out["reasoning_content"] = *rc;
+        }
+        if (const Json* tc = m.get("tool_calls"); tc && !tc->is_null() && !(tc->is_array() && tc->empty())) {
+            Json calls_in;
+            if (!object_list(tc, "tool_calls", calls_in, err)) return false;
             Json list = Json::array();
-            for (const Json& c : calls->items()) {
+            for (const Json& c : calls_in.items()) {
                 const Json* fn = c.get("function") ? c.get("function") : &c;
                 if (!fn->is_object()) {
                     err = "tool_calls must be a list of objects (each with a \"function\" object)";
@@ -647,16 +912,23 @@ bool openai_to_template(const Json& req, Json& messages, Json& tools, Json& kwar
                 call["function"]["name"] = fn->get("name") ? *fn->get("name") : Json();
                 call["function"]["arguments"] = args;
                 call["_call_id"] = c.get("id") ? *c.get("id") : Json();
+                if (!checked_tool_call(call, "each tool call", err)) return false;
                 list.push_back(call);
             }
             out["tool_calls"] = list;
         }
         messages.push_back(out);
     }
-    if (const Json* ts = req.get("tools"); ts && ts->is_array() && !ts->empty()) {
-        tools = Json::array();
-        for (const Json& t : ts->items()) tools.push_back(t.get_string("type") == "function" && t.get("function") ? *t.get("function") : t);
+    order_tool_results(messages);
+    {
+        Json list;
+        if (!tool_list(req.get("tools"), true, list, err)) return false;
+        if (!list.empty()) {
+            tools = Json::array();
+            for (const Json& t : list.items()) tools.push_back(t.get_string("type") == "function" && t.get("function") ? *t.get("function") : t);
+        }
     }
+    late_system_to_user(messages);
     // thinking, strongest first (serve/frontend.py openai_to_messages): off from any switch, then the template's
     // reasoning_effort, the request's or the Responses-style one, and the level a reasoning_budget implies
     const Json reasoning = req.get("reasoning") && req.get("reasoning")->is_object() ? *req.get("reasoning") : Json::object();
@@ -709,6 +981,144 @@ bool openai_to_template(const Json& req, Json& messages, Json& tools, Json& kwar
             }
             kwargs["preserve_reasoning"] = *pr;
         }
+    return true;
+}
+
+bool anthropic_to_template(const Json& req, bool think_unasked, Json& messages, Json& tools, Json& kwargs, std::string& err, Json* images) {
+    if (images) *images = Json::array();
+    messages = Json::array();
+    tools = Json();
+    kwargs = Json::object();
+    const auto truthy = [](const Json* v) {
+        return v && !v->is_null() && !(v->is_bool() && !v->as_bool()) && !(v->is_number() && v->as_number() == 0) &&
+               !(v->is_string() && v->str().empty()) && !((v->is_array() || v->is_object()) && v->empty());
+    };
+    if (const Json* system = req.get("system"); truthy(system)) {
+        Json content;
+        if (!parts_of(system, images, content, err)) return false;
+        Json m = Json::object();
+        m["role"] = "system";
+        m["content"] = content.is_string() ? Json(pin_billing_stamp(content.str())) : content;
+        messages.push_back(m);
+    }
+    Json ms;
+    if (!object_list(req.get("messages"), "messages", ms, err)) return false;
+    for (const Json& m : ms.items()) {
+        const Json* r = m.get("role");
+        if (!r || !r->is_string() || r->str().empty()) {
+            err = "each message must have a string role";
+            return false;
+        }
+        const std::string role = r->str();
+        const Json* content = m.get("content");
+        if (content && content->is_string()) {
+            Json out = Json::object();
+            out["role"] = role;
+            out["content"] = *content;
+            messages.push_back(out);
+            continue;
+        }
+        Json blocks = Json::array();
+        if (content && content->is_object()) blocks.push_back(*content);
+        else if (content && content->is_array()) blocks = *content;
+        else if (content && !content->is_null()) {
+            err = "message content must be a string, list, or object";
+            return false;
+        }
+        Json parts = Json::array(), calls = Json::array();
+        std::string reasoning;
+        bool any_reasoning = false;
+        for (const Json& block : blocks.items()) {
+            if (!block.is_object()) {
+                err = "message content blocks must be objects";
+                return false;
+            }
+            const Json* type = block.get("type");
+            const std::string kind = type && type->is_string() ? type->str() : "";
+            const bool untyped = !type || type->is_null();
+            if (untyped || kind == "text" || kind == "input_text" || is_image_part(kind) || kind == "video_url" || kind == "input_video" ||
+                kind == "video" || kind == "document") {
+                parts.push_back(block);
+            } else if (kind == "thinking") {
+                const Json* thought = block.get("thinking");
+                if (thought && !thought->is_null() && !thought->is_string()) {
+                    err = "thinking block must have a string thinking field";
+                    return false;
+                }
+                reasoning += thought && thought->is_string() ? thought->str() : "";
+                any_reasoning = true;
+            } else if (kind == "tool_use") {
+                Json call = Json::object();
+                call["function"] = Json::object();
+                call["function"]["name"] = block.get("name") ? *block.get("name") : Json();
+                const Json* input = block.get("input");
+                call["function"]["arguments"] = truthy(input) ? *input : Json::object();
+                call["_call_id"] = block.get("id") ? *block.get("id") : Json();
+                calls.push_back(call);
+            } else if (kind == "tool_result") {
+                Json c;
+                if (!parts_of(block.get("content"), images, c, err)) return false;
+                Json out = Json::object();
+                out["role"] = "tool";
+                out["content"] = c;
+                out["_call_id"] = block.get("tool_use_id") ? *block.get("tool_use_id") : Json();
+                messages.push_back(out);
+            }
+        }
+        if (!parts.empty() || !calls.empty() || any_reasoning) {
+            Json out = Json::object();
+            out["role"] = role;
+            Json c;
+            if (!parts_of(&parts, images, c, err)) return false;
+            out["content"] = c;
+            if (any_reasoning) out["reasoning_content"] = reasoning;
+            if (!calls.empty()) {
+                for (Json& call : calls.items())
+                    if (!checked_tool_call(call, "tool_use block", err)) return false;
+                out["tool_calls"] = calls;
+            }
+            messages.push_back(out);
+        }
+    }
+    {
+        Json list;
+        if (!tool_list(req.get("tools"), false, list, err)) return false;
+        if (!list.empty()) {
+            tools = Json::array();
+            for (const Json& t : list.items()) {
+                Json one = Json::object();
+                one["name"] = t.get_string("name");
+                const Json* d = t.get("description");
+                one["description"] = truthy(d) ? *d : Json("");
+                const Json* s = t.get("input_schema");
+                one["parameters"] = truthy(s) ? *s : Json::object();
+                tools.push_back(one);
+            }
+        }
+    }
+    // "thinking": {"type": "disabled" | "enabled", "budget_tokens"} and "output_config": {"effort"}
+    const Json* thinking = req.get("thinking");
+    const Json* oc = req.get("output_config");
+    const Json* effort = oc && oc->is_object() ? oc->get("effort") : nullptr;
+    if (thinking && thinking->is_object() && thinking->get_string("type") == "disabled") {
+        kwargs["enable_thinking"] = false;
+    } else if (truthy(effort)) {
+        Json kw = Json::object();
+        if (!effort_kwargs(*effort, kw, err)) return false;
+        for (const auto& [k, v] : kw.members()) kwargs[k] = v;
+    } else if (thinking && thinking->is_object() && truthy(thinking->get("budget_tokens"))) {
+        // a budget's level (budget_effort): up to 2048 low, up to 8192 medium, else high
+        const Json* b = thinking->get("budget_tokens");
+        if (b->is_number()) {
+            const int64_t n = b->as_int();
+            kwargs["reasoning_effort"] = n <= 2048 ? "low" : n <= 8192 ? "medium" : "high";
+        }
+    } else if ((!thinking || thinking->is_null()) && !truthy(req.get("reasoning_budget_tokens")) && !truthy(req.get("thinking_budget_tokens")) &&
+               !think_unasked) {
+        kwargs["enable_thinking"] = false;   // opt-in thinking: short helper calls that ask for none would spend their tokens thinking
+    }
+    order_tool_results(messages);
+    late_system_to_user(messages);
     return true;
 }
 
@@ -1124,9 +1534,11 @@ void Front::error_reply(http::Response& res, int status, const std::string& mess
 }
 
 bool Front::render(const Json& body, std::string& prompt, std::string& err, Json* tools_out, Json* kwargs_out,
-                   std::vector<std::pair<size_t, size_t>>* plain, Json* images) {
+                   std::vector<std::pair<size_t, size_t>>* plain, Json* images, bool anthropic) {
     Json messages, tools, kwargs;
-    if (!openai_to_template(body, messages, tools, kwargs, err, images)) return false;
+    if (anthropic ? !anthropic_to_template(body, true, messages, tools, kwargs, err, images)
+                  : !openai_to_template(body, messages, tools, kwargs, err, images))
+        return false;
     if (images && !images->empty() && !qwen4_) {
         err = "this model reads no images through the native front";
         return false;
@@ -1316,7 +1728,7 @@ struct Front::ChatJob {
 };
 
 struct Front::ChatSink {
-    std::function<bool()> begin;                          // the reply starts (a stream's head); false: the client is gone
+    std::function<bool(int64_t)> begin;                   // the reply starts, the prompt counted (a stream's head); false: the client is gone
     std::function<void(const Event&)> event;              // what the parser read, stop strings applied
     std::function<void(std::vector<LpChannels::Item>)> lp;   // logprobs entries, before the events of their token
     std::function<bool()> ping;                           // a heartbeat while the engine is quiet; false: the client is gone
@@ -1459,12 +1871,19 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
         }
         force.clear();
     }
-    o.started = true;
-    if (!sink.begin()) {
-        o.gone = true;
-        return o;
-    }
-    if (!force_events.empty()) on_events(feed_server(force_events));   // the parser reads the opening as the model's
+    // the reply starts once the engine has counted the prompt (serve/prompt.py primed): a prompt over the context is
+    // an error before a stream's head goes out
+    bool begun = false;
+    const auto ensure_begun = [&](int64_t counted) {
+        if (begun) return !sink.gone;
+        begun = o.started = true;
+        if (!sink.begin(counted)) {
+            sink.gone = true;
+            return false;
+        }
+        if (!force_events.empty()) on_events(feed_server(force_events));   // the parser reads the opening as the model's
+        return !sink.gone;
+    };
     Detokenizer detok(vocab_);
     int64_t& prompt_tokens = o.prompt_tokens;
     int64_t& generated = o.generated;   // the reply's tokens, the closes the server writes included
@@ -1523,6 +1942,7 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
         ok = run_gen(pass, [&](const GenEvent& e) {
             if (e.kind == GenEvent::Kind::Counted) {
                 if (prompt_tokens == 0) prompt_tokens = e.a;
+                if (!ensure_begun(prompt_tokens)) return false;
                 if (pass.clip && e.b > 0 && e.b < cap) {   // the context's room cuts the pass's cap and the reply's
                     max_new = std::min(max_new, n_pass0 + e.b);
                     cap = e.b;
@@ -1535,10 +1955,12 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
                 return true;
             }
             if (e.kind == GenEvent::Kind::Heartbeat) {
+                if (!begun) return true;   // nothing goes out before the prompt is counted
                 if (!sink.ping()) sink.gone = true;
                 return !sink.gone;
             }
             if (e.kind != GenEvent::Kind::Token) return true;
+            if (!ensure_begun(prompt_tokens)) return false;
             const int32_t t = (int32_t) e.a;
             ++generated;
             if (std::find(eos_ids_.begin(), eos_ids_.end(), t) != eos_ids_.end()) {
@@ -1688,6 +2110,7 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
         o.err_request = err_request;
         return o;
     }
+    if (!sink.gone && !ensure_begun(prompt_tokens ? prompt_tokens : done.prompt)) sink.gone = true;
     if (sink.gone) {
         o.gone = true;
         return o;
@@ -1807,7 +2230,7 @@ void Front::chat(http::Response& res, const Json& body_in) {
         if (stream && !res.sse_data(c.dump())) sink.gone = true;
         return !sink.gone;
     };
-    sink.begin = [&] {
+    sink.begin = [&](int64_t) {
         if (!stream) return true;
         if (!res.sse_begin()) return false;
         Json d = Json::object();
@@ -1960,6 +2383,298 @@ void Front::chat(http::Response& res, const Json& body_in) {
     json_reply(res, 200, out);
 }
 
+// ---- Anthropic Messages (serve/handler.py _anthropic, serve/api/anthropic.py): the request read by
+// anthropic_to_template, the shared run, its output as Messages events (streamed) or the message they build
+
+void Front::messages(http::Response& res, const Json& body_in, bool count_only) {
+    const Json body = with_defaults(body_in, cfg_.sampling_defaults);
+    std::string err;
+    ChatJob job;
+    job.api = "anthropic";
+    Json kwargs, image_parts;
+    // tool_choice "any" or {"type": "tool", "name": N} opens the call; "none" offers no tools (serve/frontend.py forced_call)
+    std::string tc_kind, tc_name;
+    if (!tool_choice_of(body.get("tool_choice"), tc_kind, tc_name, err)) return error_reply(res, 400, err);
+    Json body_r = body;
+    if (tc_kind == "none") body_r.erase("tools");
+    if (!render(body_r, job.prompt, err, &job.tools, &kwargs, &job.plain, &image_parts, true)) return error_reply(res, 400, err);
+    if (!forced_opening(tc_kind, tc_name, job.tools, qwen4_, llama_, job.force, err)) return error_reply(res, 400, err);
+    job.stops = stop_list(body);
+    if (count_only) {   // Anthropic's token count: the rendered, tokenized prompt (serve/handler.py _count_tokens)
+        std::vector<int32_t> ids;
+        if (!vocab_.encode_spans(job.prompt, job.plain, ids, err)) return error_reply(res, 500, "the prompt could not be tokenized: " + err, "server_error");
+        Json out = Json::object();
+        out["input_tokens"] = (int64_t) ids.size();
+        return json_reply(res, 200, out);
+    }
+    if (!checked_max_tokens(body, {"max_tokens"}, job.want, err)) return error_reply(res, 400, err);
+    // structured outputs (serve/api/structured.py anthropic_format): output_config.format, or the older output_format
+    Json rf;
+    {
+        const Json* oc = body.get("output_config");
+        const Json* fmt = oc && oc->is_object() ? oc->get("format") : nullptr;
+        std::string where = "output_config.format";
+        if ((!fmt || fmt->is_null()) && body.get("output_format") && !body.get("output_format")->is_null()) {
+            fmt = body.get("output_format");
+            where = "output_format";
+        }
+        if (fmt && !fmt->is_null()) {
+            if (!fmt->is_object() || fmt->get_string("type") != "json_schema") return error_reply(res, 400, where + ".type must be json_schema");
+            rf = Json::object();
+            rf["type"] = "json_schema";
+            rf["json_schema"] = Json::object();
+            rf["json_schema"]["name"] = "output";
+            rf["json_schema"]["schema"] = fmt->get("schema") ? *fmt->get("schema") : Json();
+            bool json_format = false;
+            if (!check_format(&rf, json_format, err)) {
+                for (const std::string from : {"response_format.json_schema", "response_format"})
+                    for (size_t at; (at = err.find(from)) != std::string::npos;) err.replace(at, from.size(), where);
+                return error_reply(res, 400, err);
+            }
+            if (grammar_spec(cfg_.grammar, Json(), nullptr, nullptr, &rf).is_null())
+                return error_reply(res, 400, "output_config.format json_schema asks for JSON, which needs the grammar (the server option grammar)");
+        }
+    }
+    job.spec = grammar_spec(cfg_.grammar, job.tools, body.get("tool_choice"), body.get("tools"), rf.is_null() ? nullptr : &rf);
+    const bool off = kwargs.get("enable_thinking") && kwargs.get("enable_thinking")->is_bool() && !kwargs.get("enable_thinking")->as_bool();
+    job.thinking = (thinks_ || qwen4_) && !off;
+    if (!job.spec.is_null() && !job.thinking && qwen4_) job.spec["think"] = false;
+    if (!logprobs_of(body, job.top_lp, err)) return error_reply(res, 400, err);   // Basalt's logprobs, as Chat Completions takes them
+    for (const Json& part : image_parts.items()) {
+        std::string bytes;
+        if (!vision_.read(part, bytes, err)) return error_reply(res, 400, err);
+        job.images.push_back(std::move(bytes));
+    }
+    if (std::string lerr; !ensure_engine(lerr)) return error_reply(res, 503, lerr, "server_error");
+    job.stream = body.get_bool("stream", false);
+    const bool stream = job.stream;
+    sampling_keys(body, job.keys);
+    request_budget(body, job.explicit_budget, job.req_budget);
+    const std::string mid = "msg_" + new_call_id().substr(5);
+    const int top_lp = job.top_lp;
+
+    // the message the events build (anthropic_collect), for a reply that is not streamed
+    Json msg, blocks = Json::array();
+    std::vector<Json> c_content, c_reasoning;
+    std::map<int, std::vector<Json>> c_tools;
+    bool c_lp = false;
+    int tool_n = -1;
+    std::vector<std::string> json_of;   // a tool_use block's input pieces, parsed when it closes
+    ChatSink sink;
+    // one event: written to the stream, or taken into the message
+    const auto emit = [&](const char* name, const Json& e) {
+        if (stream) {
+            if (!res.sse_data(e.dump(), name)) sink.gone = true;
+            return;
+        }
+        const std::string n = name;
+        if (n == "content_block_start" && e.get("content_block")->get_string("type") == "tool_use") ++tool_n;
+        if (const Json* lps = e.get("logprobs")) {
+            c_lp = true;
+            if (n == "message_delta") {
+                if (const Json* c = lps->get("content"))
+                    for (const Json& x : c->items()) c_content.push_back(x);
+                if (const Json* r = lps->get("reasoning_content"))
+                    for (const Json& x : r->items()) c_reasoning.push_back(x);
+                if (const Json* t = lps->get("tool_calls"))
+                    for (const Json& one : t->items())
+                        for (const Json& x : one.get("content")->items()) c_tools[(int) one.get_int("index")].push_back(x);
+            } else {
+                const std::string dt = e.get("delta")->get_string("type");
+                for (const Json& x : lps->items()) {
+                    if (dt == "text_delta") c_content.push_back(x);
+                    else if (dt == "thinking_delta") c_reasoning.push_back(x);
+                    else c_tools[tool_n].push_back(x);
+                }
+            }
+        }
+        if (n == "message_start") {
+            msg = *e.get("message");
+        } else if (n == "content_block_start") {
+            blocks.push_back(*e.get("content_block"));
+            json_of.emplace_back();
+        } else if (n == "content_block_delta") {
+            const Json& d = *e.get("delta");
+            Json& b = blocks.items().back();
+            const std::string dt = d.get_string("type");
+            if (dt == "text_delta") b["text"] = b.get_string("text") + d.get_string("text");
+            else if (dt == "thinking_delta") b["thinking"] = b.get_string("thinking") + d.get_string("thinking");
+            else json_of.back() += d.get_string("partial_json");
+        } else if (n == "content_block_stop" && !blocks.empty() && blocks.items().back().get_string("type") == "tool_use") {
+            Json input;
+            std::string perr;
+            const std::string& text = json_of.back();
+            if (Json::parse(text.empty() ? "{}" : text, input, perr)) blocks.items().back()["input"] = input;
+            else {   // a call the output ended inside: it has no input to give
+                blocks.items().pop_back();
+                json_of.pop_back();
+            }
+        } else if (n == "message_delta") {
+            msg["stop_reason"] = *e.get("delta")->get("stop_reason");
+            msg["stop_sequence"] = e.get("delta")->get("stop_sequence") ? *e.get("delta")->get("stop_sequence") : Json();
+            for (const auto& [k, v] : e.get("usage")->members()) msg["usage"][k] = v;
+            if (const Json* t = e.get("timings")) msg["timings"] = *t;
+        }
+    };
+    // the events (anthropic_events): message_start once the prompt is counted, a block per thinking, text or call
+    int index = -1, calls = -1;
+    std::string open_kind;
+    bool used_tool = false;
+    std::vector<Json> lp_content, lp_reasoning;
+    std::map<int, std::vector<Json>> lp_tools;
+    std::vector<std::string> streamed, finished;
+    const auto close_block = [&] {
+        Json e = Json::object();
+        e["type"] = "content_block_stop";
+        e["index"] = index;
+        emit("content_block_stop", e);
+    };
+    const auto delta = [&](Json d, int channel) {   // 0 reasoning, 1 content, 2 tool
+        Json e = Json::object();
+        e["type"] = "content_block_delta";
+        e["index"] = index;
+        e["delta"] = std::move(d);
+        if (top_lp >= 0) {
+            Json arr = Json::array();
+            if (channel == 2) {
+                for (const Json& x : lp_tools[calls]) arr.push_back(x);
+                lp_tools.erase(calls);
+            } else {
+                std::vector<Json>& src = channel == 0 ? lp_reasoning : lp_content;
+                for (const Json& x : src) arr.push_back(x);
+                src.clear();
+            }
+            e["logprobs"] = arr;
+        }
+        emit("content_block_delta", e);
+    };
+    int64_t input_tokens = 0;
+    sink.begin = [&](int64_t prompt_tokens) {
+        input_tokens = prompt_tokens;
+        if (stream && !res.sse_begin()) return false;
+        Json m = Json::object();
+        m["id"] = mid;
+        m["type"] = "message";
+        m["role"] = "assistant";
+        m["model"] = cfg_.alias;
+        m["content"] = Json::array();
+        m["stop_reason"] = Json();
+        m["stop_sequence"] = Json();
+        m["usage"] = Json::object();
+        m["usage"]["input_tokens"] = prompt_tokens;
+        m["usage"]["output_tokens"] = 0;
+        Json e = Json::object();
+        e["type"] = "message_start";
+        e["message"] = m;
+        emit("message_start", e);
+        return !sink.gone;
+    };
+    sink.ping = [&] { return !res.client_gone() && (!stream || res.sse_comment("keep-alive")); };
+    sink.lp = [&](std::vector<LpChannels::Item> items) {
+        for (auto& it : items) {
+            if (it.channel == LpChannels::Content) lp_content.push_back(std::move(it.entry));
+            else if (it.channel == LpChannels::Reasoning) lp_reasoning.push_back(std::move(it.entry));
+            else lp_tools[it.index].push_back(std::move(it.entry));
+        }
+    };
+    sink.event = [&](const Event& ev) {
+        if (ev.kind == Event::Kind::ToolArgs) {
+            Json d = Json::object();
+            d["type"] = "input_json_delta";
+            d["partial_json"] = ev.text;
+            return delta(d, 2);
+        }
+        if (ev.kind == Event::Kind::ToolCall && std::find(streamed.begin(), streamed.end(), ev.call.id) != streamed.end()) {
+            finished.push_back(ev.call.id);
+            return;
+        }
+        const std::string want = ev.kind == Event::Kind::Reasoning ? "thinking" : ev.kind == Event::Kind::Content ? "text" : "tool_use";
+        if (ev.kind == Event::Kind::ToolStart) {
+            streamed.push_back(ev.call.id);
+            used_tool = true;
+        }
+        if (open_kind != want || want == "tool_use") {
+            if (!open_kind.empty()) close_block();
+            ++index;
+            open_kind = want;
+            Json block = Json::object();
+            block["type"] = want;
+            if (want == "thinking") {
+                block["thinking"] = "";
+                block["signature"] = "";
+            } else if (want == "text") {
+                block["text"] = "";
+            } else {
+                block["id"] = ev.call.id;
+                block["name"] = ev.call.name;
+                block["input"] = Json::object();
+                ++calls;
+            }
+            Json e = Json::object();
+            e["type"] = "content_block_start";
+            e["index"] = index;
+            e["content_block"] = block;
+            emit("content_block_start", e);
+        }
+        Json d = Json::object();
+        if (want == "thinking") {
+            d["type"] = "thinking_delta";
+            d["thinking"] = ev.text;
+            delta(d, 0);
+        } else if (want == "text") {
+            d["type"] = "text_delta";
+            d["text"] = ev.text;
+            delta(d, 1);
+        } else if (ev.kind == Event::Kind::ToolCall) {
+            used_tool = true;
+            d["type"] = "input_json_delta";
+            d["partial_json"] = ev.call.arguments.dump_py(false);
+            delta(d, 2);
+        }
+    };
+    const ChatOutcome o = run_chat(job, sink);
+    if (!o.ok) {
+        if (stream && o.started) {
+            Json e = Json::object();
+            e["type"] = "error";
+            e["error"] = Json::object();
+            e["error"]["type"] = "api_error";
+            e["error"]["message"] = o.err;
+            res.sse_data(e.dump(), "error");
+            return;
+        }
+        const int status = o.status ? o.status : o.err_request ? 400 : 500;
+        return error_reply(res, status, o.err, status == 400 ? "invalid_request_error" : "server_error");
+    }
+    if (o.gone) return;
+    if (!open_kind.empty()) close_block();
+    bool whole = true;
+    for (const auto& id : streamed) whole = whole && std::find(finished.begin(), finished.end(), id) != finished.end();
+    const char* stop = !o.stop_matched.empty() ? "stop_sequence" : used_tool && whole && o.finish == "stop" ? "tool_use"
+                     : o.finish == "length" ? "max_tokens" : "end_turn";
+    const int64_t reused = std::min<int64_t>(o.done.reused, input_tokens);   // input_tokens excludes the cached part
+    Json last = Json::object();
+    last["type"] = "message_delta";
+    last["delta"] = Json::object();
+    last["delta"]["stop_reason"] = stop;
+    last["delta"]["stop_sequence"] = o.stop_matched.empty() ? Json() : Json(o.stop_matched);
+    last["usage"] = Json::object();
+    last["usage"]["input_tokens"] = input_tokens - reused;
+    last["usage"]["cache_read_input_tokens"] = reused;
+    last["usage"]["output_tokens"] = o.generated;
+    last["timings"] = o.timings;   // llama.cpp's field: the speed its clients show
+    if (top_lp >= 0) last["logprobs"] = lp_part(lp_content, lp_reasoning, lp_tools);   // entries no delta took
+    emit("message_delta", last);
+    Json stop_e = Json::object();
+    stop_e["type"] = "message_stop";
+    emit("message_stop", stop_e);
+    if (stream) return;
+    if (msg.get("stop_reason") == nullptr || msg.get("stop_reason")->is_null()) msg["stop_reason"] = "end_turn";
+    msg["content"] = blocks;
+    if (c_lp) msg["logprobs"] = lp_part(c_content, c_reasoning, c_tools);
+    json_reply(res, 200, msg);
+}
+
 void Front::handle(const http::Request& req, http::Response& res) {
     if (!cfg_.api_key.empty() && req.method != "OPTIONS" && req.path != "/health") {
         const std::string* auth = req.header("authorization");
@@ -2067,6 +2782,9 @@ void Front::handle(const http::Request& req, http::Response& res) {
     if (path == "/apply-template") return apply_template(res, body);
     if (path == "/v1/completions" || path == "/completions") return completions(req, res, body);
     if (path == "/v1/chat/completions" || path == "/chat/completions") return chat(res, body);
+    // Anthropic clients add /v1/messages to their base URL themselves: /v1/v1/messages is the same route
+    if (path == "/v1/messages" || path == "/v1/v1/messages") return messages(res, body, false);
+    if (path == "/v1/messages/count_tokens" || path == "/v1/v1/messages/count_tokens") return messages(res, body, true);
     return error_reply(res, 404, "no route " + path);
 }
 
