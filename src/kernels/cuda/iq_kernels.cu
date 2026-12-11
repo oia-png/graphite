@@ -3562,6 +3562,11 @@ __global__ void __launch_bounds__(128) embed_rows_kernel(int ty, const uint8_t* 
     const int t = blockIdx.x;
     const int32_t tok = tokens[t];
     const uint8_t* row = (tok < n_hot ? hot : table) + (size_t) tok * row_bytes;
+    if (ty == 30) {   // BF16 rows: any width (the dense decoders' embedding; Qwen2.5-0.5B's 896 is no whole 256-value step)
+        const uint16_t* r = reinterpret_cast<const uint16_t*>(row);
+        for (int64_t i = threadIdx.x; i < n_embd; i += blockDim.x) y[(size_t) t * n_embd + i] = __uint_as_float((uint32_t) r[i] << 16);
+        return;
+    }
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int64_t b = warp; b < n_embd / QK_K; b += 4)
         dq_dispatch<float>(ty, row, b, y + (size_t) t * n_embd + b * QK_K, lane);
@@ -3571,7 +3576,10 @@ __global__ void __launch_bounds__(128) embed_rows_kernel(int ty, const uint8_t* 
 void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd,
                    float* out, void* stream, const void* hot, int64_t n_hot) {
     if (n_tok <= 0) return;
-    if (n_embd % 256 != 0 || !embed_type_supported(t)) { basalt::log::error("basalt", "iq_embed_rows: bad arguments"); std::exit(1); }
+    if ((n_embd % 256 != 0 && t != 30) || !embed_type_supported(t)) {
+        basalt::log::error("basalt", "iq_embed_rows: bad arguments");
+        std::exit(1);
+    }
     if (hot == nullptr) n_hot = 0;
     // a block a token: the grid is a token count (at most 2^31 - 1), not limited as a grid's y dimension is
     embed_rows_kernel<<<(unsigned) n_tok, 128, 0, (cudaStream_t) stream>>>(

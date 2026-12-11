@@ -738,18 +738,20 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
                                                               const __half* __restrict__ vc, int n_head, int n_kv,
                                                               int64_t pos0, int64_t T, float* __restrict__ out, KvFar far_kv,
                                                               int64_t cs) {
-    constexpr float kScaleW = 1.4426950408889634f / (W == 256 ? 16.0f : 11.313708498984760f);   // log2(e) / sqrt(W)
+    // log2(e) / sqrt(W)
+    constexpr float kScaleW = 1.4426950408889634f / (W == 256 ? 16.0f : W == 128 ? 11.313708498984760f : 8.0f);
     extern __shared__ __align__(16) unsigned char smem_raw[];
     PromptSmem16<W>& sm = *reinterpret_cast<PromptSmem16<W>*>(smem_raw);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int G = n_head / n_kv, PB = PROWS / G;   // query heads per KV head, positions per tile
+    const int RA = PB * G;                          // the tile's rows in use (a group size not dividing PROWS leaves some idle)
     const int kvh = blockIdx.y;
     const int64_t q0 = (int64_t) (gridDim.x - 1 - blockIdx.x) * PB;   // the longest tiles first
     const int64_t last_pos = min(T, q0 + PB) - 1;
     const int64_t cells = pos0 + last_pos + 1;
     const int g = lane >> 2, tq = lane & 3;
     const int ra = warp * 16 + g, rb = ra + 8;                         // this thread's two rows
-    const int64_t pos_a = q0 + ra / G, pos_b = q0 + rb / G;
+    const int64_t pos_a = ra < RA ? q0 + ra / G : T, pos_b = rb < RA ? q0 + rb / G : T;   // idle rows: past the end
     const int head_a = kvh * G + ra % G, head_b = kvh * G + rb % G;
 
     for (int i = tid; i < PROWS * W / 4; i += PNW * 32) {
@@ -757,7 +759,7 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
         const int64_t pos = q0 + r / G;
         const int head = kvh * G + r % G;
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (pos < T) v = *reinterpret_cast<const float4*>(q + (pos * n_head + head) * W + c);
+        if (pos < T && r < RA) v = *reinterpret_cast<const float4*>(q + (pos * n_head + head) * W + c);
         *reinterpret_cast<__half2*>(&sm.q[r][c]) = __floats2half2_rn(v.x, v.y);
         *reinterpret_cast<__half2*>(&sm.q[r][c + 2]) = __floats2half2_rn(v.z, v.w);
     }
@@ -1574,7 +1576,7 @@ void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
                      const int32_t* pos_dev, KvInt8 q8, const float* gate_q, uint16_t* gated16, KvFar far_kv,
                      const uint32_t* tree_mask, int head_dim) {
     if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || pos0 + T > max_cells ||
-        (head_dim != 256 && (head_dim != 128 || q8.k != nullptr))) {
+        (head_dim != 256 && ((head_dim != 128 && head_dim != 64) || q8.k != nullptr))) {
         basalt::log::error("basalt", "gqa_decode_attn: invalid arguments");
         std::exit(1);
     }
@@ -1587,6 +1589,9 @@ void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     if (head_dim == 128)
         launch_window<128>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q,
                            gated16, far_kv);
+    else if (head_dim == 64)
+        launch_window<64>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q,
+                          gated16, far_kv);
     else
         launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q,
                            gated16, far_kv);
@@ -1624,7 +1629,7 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
                               const AttnSegKv* kv, int kv_stride, bool i8, bool f4, float* scratch, int64_t max_cells,
                               float* out, void* stream, const float* gate_q, uint16_t* gated16, int head_dim) {
     if (rows < 1 || rows > kGqaMaxWindow || total_tiles < 1 || !meta || !kv || kv_stride < 1 || n_kv < 1 ||
-        n_head % n_kv || n_head / n_kv > GMAX || max_cells < 1 || (head_dim != 256 && (head_dim != 128 || i8))) {
+        n_head % n_kv || n_head / n_kv > GMAX || max_cells < 1 || (head_dim != 256 && ((head_dim != 128 && head_dim != 64) || i8))) {
         basalt::log::error("basalt", "gqa_decode_attn_segs_dev: invalid arguments");
         std::exit(1);
     }
@@ -1641,6 +1646,14 @@ void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, in
         run(decode_mma_kernel<128, false, false, 1, DevDecSegs>);
         check("gqa decode attention dev");
         launch_pdl(decode_merge_kernel<128, DevDecSegs>, dim3((unsigned) n_head, (unsigned) rows), dim3(128), 0, s,
+                   (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
+        check("gqa decode attention/merge dev");
+        return;
+    }
+    if (head_dim == 64) {    // likewise
+        run(decode_mma_kernel<64, false, false, 1, DevDecSegs>);
+        check("gqa decode attention dev");
+        launch_pdl(decode_merge_kernel<64, DevDecSegs>, dim3((unsigned) n_head, (unsigned) rows), dim3(64), 0, s,
                    (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
         check("gqa decode attention/merge dev");
         return;
@@ -1779,8 +1792,8 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
                      int64_t pos0, int64_t T, float* out, void* stream, KvInt8 q8, float* split_scratch, size_t split_floats,
                      KvFar far_kv, int head_dim) {
     if (T <= 0) return;
-    if (n_kv < 1 || n_head % n_kv || (!q8.k && PROWS % (n_head / n_kv)) || pos0 + T > INT32_MAX || q8.fp4 ||
-        (head_dim != 256 && (head_dim != 128 || q8.k != nullptr))) {
+    if (n_kv < 1 || n_head % n_kv || n_head / n_kv > PROWS || pos0 + T > INT32_MAX || q8.fp4 ||
+        (head_dim != 256 && ((head_dim != 128 && head_dim != 64) || q8.k != nullptr))) {
         basalt::log::error("basalt", "gqa_prompt_attn: unsupported head layout or cell count (an NVFP4 cache: kv4_to_int8 first)");
         std::exit(1);
     }
@@ -1794,6 +1807,8 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
         else launch_prompt_i8<8, true>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, p.splits, split_scratch, st, far_kv);
     } else if (head_dim == 128) {
         launch_prompt_f16<128>(q, k_cache, v_cache, n_head, n_kv, pos0, T, out, far_kv, q8.cs, st);
+    } else if (head_dim == 64) {
+        launch_prompt_f16<64>(q, k_cache, v_cache, n_head, n_kv, pos0, T, out, far_kv, q8.cs, st);
     } else {
         launch_prompt_f16<256>(q, k_cache, v_cache, n_head, n_kv, pos0, T, out, far_kv, q8.cs, st);
     }

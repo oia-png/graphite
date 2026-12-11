@@ -61,9 +61,12 @@ int Geometry::attn_layers() const { return (int) std::count(kinds.begin(), kinds
 
 std::string Geometry::check() const {
     if ((int) kinds.size() != n_layers || n_layers <= 0) return "the layer kinds do not cover the layers";
-    if (n_embd % 256 || n_ff % 256) return "widths must be whole 256-value blocks";
+    // the attention-only stacks run their products on MMQ, which takes rows of whole 32-value blocks (their buffers
+    // leave it the bytes it reads past a row: prefill::mmq::read_past_bytes); the GDN and expert kernels step 256 values
+    const int step = gdn_layers() > 0 || moe_experts > 0 ? 256 : 64;
+    if (n_embd % step || n_ff % step) return "widths must be whole " + std::to_string(step) + "-value blocks";
     if (attn_layers() > 0) {
-        if (head_dim != 256 && head_dim != 128) return "attention heads must be 128 or 256 wide";
+        if (head_dim != 256 && head_dim != 128 && head_dim != 64) return "attention heads must be 64, 128 or 256 wide";
         if (n_kv <= 0 || n_head % n_kv || n_head / n_kv > kernels::kGqaMaxGroup) return "attention head grouping not supported";
         if (rope.rot <= 0 || rope.rot > head_dim || rope.rot % 2 || rope.rot / 2 > 64) return "rotary width not supported";
     }

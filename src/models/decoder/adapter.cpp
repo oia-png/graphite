@@ -16,6 +16,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/rope_flags.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/program/glm_forms.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/program/qwen_forms.hpp"
@@ -66,7 +67,7 @@ std::string validate_meta(const GgufFile& g) {
     if (key_u(g, arch, "expert_count") > 0) return arch + " with routed experts is not supported yet";
     if (key_u(g, arch, "attention.sliding_window") > 0) return "a sliding attention window is not supported yet";
     const int hd = head_dim_of(g, arch);
-    if (hd != 128 && hd != 256) return "attention heads " + std::to_string(hd) + " wide: the kernels take 128 or 256";
+    if (hd != 64 && hd != 128 && hd != 256) return "attention heads " + std::to_string(hd) + " wide: the kernels take 64, 128 or 256";
     const MetaValue* v = key(g, arch, "attention.value_length");
     if (v && (int) v->u != hd) return "value heads of another width than the key heads";
     const MetaValue* model = g.get("tokenizer.ggml.model");
@@ -286,7 +287,7 @@ private:
         // one allocation for every tensor the stack reads from the card
         uint64_t bytes = 0;
         for (const auto& [name, t] : tensors_)
-            if (on_card(name)) bytes += (tensor_payload_bytes(t) + 255) & ~(uint64_t) 255;
+            if (on_card(name)) bytes += (tensor_payload_bytes(t) + read_past(t) + 255) & ~(uint64_t) 255;
         if (cudaMalloc((void**) &block_, bytes) != cudaSuccess) {
             (void) cudaGetLastError();
             err = "decoder: out of device memory for " + std::to_string((unsigned long long) (bytes >> 20)) + " MiB of weights";
@@ -484,8 +485,19 @@ private:
         cudaGetDevice(&it.device);
         reads_.add(it);
     }
+    // the bytes MMQ reads past a matrix whose rows are not whole 256-value steps (Qwen2.5-0.5B's 896): zeros after it
+    static uint64_t read_past(const TensorInfo& t) {
+        if (t.shape.size() != 2 || !prefill::mmq::supported((int) t.type)) return 0;
+        return prefill::mmq::read_past_bytes((int) t.type, (int64_t) t.shape[0]);
+    }
     void* upload(const TensorInfo& t, std::string& err) {
-        void* d = take(tensor_payload_bytes(t), t.name, err);
+        const uint64_t n = tensor_payload_bytes(t), pad = read_past(t);
+        void* d = take(n + pad, t.name, err);
+        if (d && pad && cudaMemset((uint8_t*) d + n, 0, pad) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "decoder: clearing the bytes after " + t.name;
+            return nullptr;
+        }
         if (d) queue(t, d);
         return d;
     }

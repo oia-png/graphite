@@ -101,8 +101,8 @@ struct Geometry {
     /// The attention output is gated by the query's second half (Qwen3.5); false: plain attention (Llama, Qwen2, Qwen3),
     /// whose q product gives the queries alone.
     bool attn_gated = true;
-    /// Several sessions' windows as one batch (the batch kernels take 128- and 256-wide heads, gated or plain).
-    bool batch_windows() const { return head_dim == 256 || head_dim == 128; }
+    /// Several sessions' windows as one batch (the batch kernels take 64-, 128- and 256-wide heads, gated or plain).
+    bool batch_windows() const { return head_dim == 256 || head_dim == 128 || head_dim == 64; }
     float eps = 1e-6f;
     std::vector<Mixer> kinds;
     int64_t context_length = 0;          ///< the longest context the model supports

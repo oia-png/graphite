@@ -1,7 +1,8 @@
-// tests/kernels/gqa_attn128_parity.cpp - the plain attention of the Llama-like decoders at head width 128
+// tests/kernels/gqa_attn128_parity.cpp - the plain attention of the Llama-like decoders at head widths 128 and 64
 // (docs/design/families.md): attn_qk_prepare without q/k norms and ungated, with per-pair frequency factors (Llama 3's
 // rope_freqs), then gqa_prompt_attn and gqa_decode_attn on the fp16 cache, against a CPU reference in double precision.
-// Two geometries: 16 query heads on 8 KV heads (Qwen3-0.6B) and 12 on 2 (Qwen2.5-1.5B). Exit 77 without a GPU.
+// Four geometries: 16 query heads on 8 KV heads (Qwen3-0.6B) and 12 on 2 (Qwen2.5-1.5B) at 128; 14 on 2 (Qwen2.5-0.5B, a
+// group of 7 that leaves rows of the prompt tile idle) and 32 on 8 (Llama-3.2-1B) at 64. Exit 77 without a GPU.
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
@@ -17,7 +18,6 @@
 
 namespace {
 
-constexpr int HD = 128, ROT = 128;
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -43,18 +43,21 @@ struct Err {
     void add(double got, double want) { abs = std::max(abs, std::fabs(got - want)); }
 };
 
-// one row's heads rotated as the kernel does: NEOX pairs (i, i + 64), the angle the fp32 position times the fp32 frequency
+// one row's heads rotated as the kernel does: NEOX pairs (i, i + HD / 2), the angle the fp32 position times the fp32
+// frequency
+template <int HD>
 void ref_rope(const float* x, int heads, int64_t pos, const std::vector<float>& inv, double* y) {
     for (int h = 0; h < heads; ++h)
-        for (int i = 0; i < ROT / 2; ++i) {
+        for (int i = 0; i < HD / 2; ++i) {
             const double ang = (double) ((float) pos * inv[(size_t) i]);
-            const double a = x[h * HD + i], b = x[h * HD + i + ROT / 2];
+            const double a = x[h * HD + i], b = x[h * HD + i + HD / 2];
             y[h * HD + i] = a * std::cos(ang) - b * std::sin(ang);
-            y[h * HD + i + ROT / 2] = b * std::cos(ang) + a * std::sin(ang);
+            y[h * HD + i + HD / 2] = b * std::cos(ang) + a * std::sin(ang);
         }
 }
 
-// out[h][d] of one query row over cells [0, visible), the scale 1/sqrt(128)
+// out[h][d] of one query row over cells [0, visible), the scale 1/sqrt(HD)
+template <int HD>
 void ref_attn(const float* q, const std::vector<uint16_t>& kc, const std::vector<uint16_t>& vc, int nh, int nkv,
               int64_t visible, double* out) {
     for (int h = 0; h < nh; ++h) {
@@ -81,7 +84,9 @@ void ref_attn(const float* q, const std::vector<uint16_t>& kc, const std::vector
     }
 }
 
+template <int HD>
 int run(int nh, int nkv) {
+    constexpr int ROT = HD;
     std::mt19937 rng(11 + nh);
     std::normal_distribution<float> nd(0.f, 1.f);
     const int T = 300, W = 4;   // a prompt of 300 positions, then a decode window of 4 rows
@@ -130,9 +135,9 @@ int run(int nh, int nkv) {
     Err eq, ek, ev, ep, ed;
     std::vector<double> y((size_t) std::max(nh, nkv) * HD);
     for (int t = 0; t < R; ++t) {
-        ref_rope(q.data() + (size_t) t * nh * HD, nh, t, inv, y.data());
+        ref_rope<HD>(q.data() + (size_t) t * nh * HD, nh, t, inv, y.data());
         for (int i = 0; i < nh * HD; ++i) eq.add(qo[(size_t) t * nh * HD + i], y[(size_t) i]);
-        ref_rope(k.data() + (size_t) t * nkv * HD, nkv, t, inv, y.data());
+        ref_rope<HD>(k.data() + (size_t) t * nkv * HD, nkv, t, inv, y.data());
         for (int i = 0; i < nkv * HD; ++i) {
             ek.add(basalt::kernels::f32_from_f16(kc[(size_t) t * nkv * HD + i]), y[(size_t) i]);
             ev.add(basalt::kernels::f32_from_f16(vc[(size_t) t * nkv * HD + i]), v[(size_t) t * nkv * HD + i]);
@@ -141,11 +146,11 @@ int run(int nh, int nkv) {
     // the attention: every prompt row past a few cells, and every decode row (each sees its own cell and those before)
     std::vector<double> ref((size_t) nh * HD);
     for (int t = 0; t < R; t += (t < T ? 7 : 1)) {
-        ref_attn(qo.data() + (size_t) t * nh * HD, kc, vc, nh, nkv, t + 1, ref.data());
+        ref_attn<HD>(qo.data() + (size_t) t * nh * HD, kc, vc, nh, nkv, t + 1, ref.data());
         Err& e = t < T ? ep : ed;
         for (int i = 0; i < nh * HD; ++i) e.add(out[(size_t) t * nh * HD + i], ref[(size_t) i]);
     }
-    std::printf("heads %d/%d: rope q %.2e, k %.2e (fp16), v %.2e; prompt attention %.2e, decode attention %.2e\n", nh, nkv,
+    std::printf("width %d, heads %d/%d: rope q %.2e, k %.2e (fp16), v %.2e; prompt attention %.2e, decode attention %.2e\n", HD, nh, nkv,
                 eq.abs, ek.abs, ev.abs, ep.abs, ed.abs);
     if (eq.abs > 1e-3 || ek.abs > 2e-3 || ev.abs > 2e-3) ++fails;
     if (ep.abs > 5e-3) ++fails;   // fp16 q, K, V and P V sums on the tensor cores
@@ -164,7 +169,8 @@ int main() {
         std::printf("no GPU\n");
         return 77;
     }
-    const int fails = run(16, 8) + run(12, 2);
+    // Qwen3-0.6B, Qwen2.5-1.5B (128 wide); Qwen2.5-0.5B (a group of 7: the prompt tile leaves rows idle), Llama-3.2-1B (64)
+    const int fails = run<128>(16, 8) + run<128>(12, 2) + run<64>(14, 2) + run<64>(32, 8);
     std::printf("%s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;
 }

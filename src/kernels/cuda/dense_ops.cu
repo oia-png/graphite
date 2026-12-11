@@ -1086,7 +1086,7 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
                      float* q_out, uint16_t* k_cache, uint16_t* v_cache, int64_t cell0, void* stream, int hd, bool gated,
                      int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv) {
     if (T <= 0) return;
-    if (rope.rot <= 0 || rope.rot > hd || rope.rot % 2 || (hd != 128 && hd != 256)) {
+    if (rope.rot <= 0 || rope.rot > hd || rope.rot % 2 || (hd != 64 && hd != 128 && hd != 256)) {
         basalt::log::error("basalt", "attn_qk_prepare: a rotary width of %d in %d-wide heads", rope.rot, hd);
         std::exit(1);
     }
@@ -1097,8 +1097,12 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
         launch_pdl(attn_qk_prepare_kernel<256>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v, q_norm, k_norm, eps, r,
                    pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv,
                    NoPrepSegs{});
-    else
+    else if (hd == 128)
         launch_pdl(attn_qk_prepare_kernel<128>, grid, dim3(128), 0, (cudaStream_t) stream, q_full, k, v, q_norm, k_norm, eps, r,
+                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv,
+                   NoPrepSegs{});
+    else
+        launch_pdl(attn_qk_prepare_kernel<64>, grid, dim3(64), 0, (cudaStream_t) stream, q_full, k, v, q_norm, k_norm, eps, r,
                    pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv,
                    NoPrepSegs{});
     check("attn_qk_prepare");
@@ -1108,7 +1112,8 @@ void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* 
                               float eps, const RopeSpec& rope, const int32_t* pos, int rows, int n_head, int n_kv,
                               float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream,
                               int hd, bool gated) {
-    if (rows <= 0 || !meta || !kv || kv_stride < 1 || rope.rot <= 0 || rope.rot > hd || rope.rot % 2 || (hd != 128 && hd != 256)) {
+    if (rows <= 0 || !meta || !kv || kv_stride < 1 || rope.rot <= 0 || rope.rot > hd || rope.rot % 2 ||
+        (hd != 64 && hd != 128 && hd != 256)) {
         basalt::log::error("basalt", "attn_qk_prepare_segs_dev: invalid arguments");
         std::exit(1);
     }
@@ -1118,6 +1123,10 @@ void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* 
     const int qs = gated ? 2 * hd : hd;
     if (hd == 256)
         launch_pdl(attn_qk_prepare_kernel<256, float, float, DevPrepSegs>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v,
+                   q_norm, k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, qs,
+                   (int64_t) 0, (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
+    else if (hd == 64)
+        launch_pdl(attn_qk_prepare_kernel<64, float, float, DevPrepSegs>, grid, dim3(64), 0, (cudaStream_t) stream, q_full, k, v,
                    q_norm, k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, qs,
                    (int64_t) 0, (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
     else
