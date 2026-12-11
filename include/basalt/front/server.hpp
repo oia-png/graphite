@@ -60,6 +60,10 @@ private:
     void completions(const http::Request& req, http::Response& res, const Json& body);
     void chat(http::Response& res, const Json& body);
     void messages(http::Response& res, const Json& body, bool count_only);
+    void responses(http::Response& res, const Json& body);
+    // template messages, tools and keywords as the prompt (the server's default effort applied; Qwen4's encoder or the template)
+    bool render_messages(const Json& messages, const Json& tools, Json kwargs, std::string& prompt, std::string& err, Json* tools_out,
+                         Json* kwargs_out, std::vector<std::pair<size_t, size_t>>* plain);
     // the run every chat API shares (src/front/server.cpp): a request as its API read it, how the API shapes the output,
     // and what the run came to
     struct ChatJob;
