@@ -452,7 +452,7 @@ if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_LLAMA OR BASALT
 # The shared dense stack (gated or plain attention, GDN layers, dense FFN or routed experts): the Qwen3.5 family and the
 # Llama-like decoders run on it
 # the native front (docs/design/native-front.md): JSON, HTTP, chat templates, the engine client, the APIs
-add_library(front STATIC src/front/json.cpp src/front/jinja.cpp src/front/http.cpp src/front/engine.cpp src/front/tokens.cpp src/front/dialect.cpp src/front/server.cpp)
+add_library(front STATIC src/front/json.cpp src/front/jinja.cpp src/front/http.cpp src/front/engine.cpp src/front/tokens.cpp src/front/dialect.cpp src/front/qwen_parser.cpp src/front/qwen4.cpp src/front/server.cpp)
 target_include_directories(front PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(front PUBLIC core tokenizer platform warnings)
 if(WIN32)
@@ -2296,6 +2296,9 @@ if(BUILD_TESTING)
   add_executable(front_jinja_render tests/front/jinja_render.cpp)
   add_executable(front_serve tests/front/front_serve.cpp)
   add_executable(front_dialect_test tests/front/dialect_test.cpp)
+  add_executable(front_qwen_parser_test tests/front/qwen_parser_test.cpp)
+  target_link_libraries(front_qwen_parser_test PRIVATE front warnings)
+  basalt_cpu_test(NAME front_qwen_parser_test COMMAND front_qwen_parser_test)
   target_link_libraries(front_dialect_test PRIVATE front warnings)
   basalt_cpu_test(NAME front_dialect_test COMMAND front_dialect_test)
   target_link_libraries(front_serve PRIVATE front warnings)
