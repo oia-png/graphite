@@ -1309,18 +1309,45 @@ bool chunk_finish(Model& m, SessionState& st, int T, int64_t pos, std::string& e
                      pos3 != nullptr ? mtp_pos3.data() : nullptr);
 }
 
-// BASALT_DUMP_HIDDEN=<file> (experiments: drafters keyed on the model's state): every prompt chunk's final hidden rows,
+// BASALT_DUMP_HIDDEN=<file> (experiments: drafters that read the model's state): every prompt chunk's final hidden rows,
 // after the output norm, appended to the file as {int64 first position, int32 rows, int32 width} and rows x width BF16.
+// With BASALT_DUMP_TAPS=l,l,... (the residual rows after those layers, BF16) or BASALT_DUMP_KV=l,l,... (those attention
+// layers' K and V cells of the chunk's positions, fp16 as cached) a record is instead
+// {u32 'HDR2', int32 rows, int64 first position, int32 width, int32 taps, int32 kv layers, int32 kv width,
+//  int32 tap layers[], int32 kv layers[]}, the final rows, each tap's rows, then each kv layer's K rows and V rows.
 // The prompt's last token runs as a decode window, so its row is not among them.
-std::FILE* hidden_dump() {
-    static std::FILE* f = [] {
-        const char* p = std::getenv("BASALT_DUMP_HIDDEN");
-        return p && *p ? std::fopen(p, "ab") : nullptr;
-    }();
-    return f;
+struct DumpSpec {
+    std::FILE* f = nullptr;
+    std::vector<int> taps, kv;
+};
+std::vector<int> int_list(const char* env) {
+    std::vector<int> v;
+    const char* p = std::getenv(env);
+    while (p && *p) {
+        char* end = nullptr;
+        const long x = std::strtol(p, &end, 10);
+        if (end == p) break;
+        v.push_back((int) x);
+        p = *end == ',' ? end + 1 : end;
+    }
+    std::sort(v.begin(), v.end());
+    return v;
 }
-void dump_hidden(Model& m, SessionState& st, int T, int64_t pos) {
-    std::FILE* f = hidden_dump();
+const DumpSpec& dump_spec() {
+    static const DumpSpec d = [] {
+        DumpSpec s;
+        const char* p = std::getenv("BASALT_DUMP_HIDDEN");
+        s.f = p && *p ? std::fopen(p, "ab") : nullptr;
+        s.taps = int_list("BASALT_DUMP_TAPS");
+        s.kv = int_list("BASALT_DUMP_KV");
+        return s;
+    }();
+    return d;
+}
+std::FILE* hidden_dump() { return dump_spec().f; }
+void dump_hidden(Model& m, SessionState& st, int T, int64_t pos, const std::vector<std::vector<uint16_t>>& tap_rows) {
+    const DumpSpec& d = dump_spec();
+    std::FILE* f = d.f;
     ChunkScratch& b = m.cs;
     const int H = m.g.n_embd;
     const cudaStream_t s = st.stream;
@@ -1328,11 +1355,37 @@ void dump_hidden(Model& m, SessionState& st, int T, int64_t pos) {
     kernels::to_bf16(b.xn, reinterpret_cast<uint16_t*>(b.tmp), (int64_t) T * H, s);
     std::vector<uint16_t> host((size_t) T * H);
     cudaMemcpyAsync(host.data(), b.tmp, host.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, s);
+    const int64_t kv_row = (int64_t) m.g.n_kv * m.g.head_dim;
+    std::vector<uint16_t> kv((size_t) d.kv.size() * 2 * T * kv_row);
+    for (size_t i = 0; i < d.kv.size(); ++i) {
+        const int il = d.kv[i];
+        const int ai = il >= 0 && il < m.g.n_layers ? m.attn_index[(size_t) il] : -1;
+        if (ai < 0 || !st.kc[(size_t) ai] || !st.vc[(size_t) ai]) continue;   // not an attention layer on the fp16 cache
+        const size_t pitch = st.kq[(size_t) ai].cs > 0 ? (size_t) st.kq[(size_t) ai].cs : (size_t) kv_row * 2;
+        for (int kvi = 0; kvi < 2; ++kvi) {
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(kvi == 0 ? st.kc[(size_t) ai] : st.vc[(size_t) ai]) + (size_t) pos * pitch;
+            cudaMemcpy2DAsync(kv.data() + ((i * 2 + kvi) * (size_t) T * kv_row), (size_t) kv_row * 2, src, pitch, (size_t) kv_row * 2,
+                              (size_t) T, cudaMemcpyDeviceToHost, s);
+        }
+    }
     cudaStreamSynchronize(s);
-    const int32_t th[2] = {T, H};
-    std::fwrite(&pos, sizeof pos, 1, f);
-    std::fwrite(th, sizeof th, 1, f);
+    if (d.taps.empty() && d.kv.empty()) {
+        const int32_t th[2] = {T, H};
+        std::fwrite(&pos, sizeof pos, 1, f);
+        std::fwrite(th, sizeof th, 1, f);
+    } else {
+        const uint32_t magic = 0x32524448u;   // "HDR2"
+        const int32_t a[5] = {H, (int32_t) d.taps.size(), (int32_t) d.kv.size(), (int32_t) kv_row, 0};
+        std::fwrite(&magic, 4, 1, f);
+        std::fwrite(&T, 4, 1, f);
+        std::fwrite(&pos, sizeof pos, 1, f);
+        std::fwrite(a, 4, 4, f);
+        std::fwrite(d.taps.data(), 4, d.taps.size(), f);
+        std::fwrite(d.kv.data(), 4, d.kv.size(), f);
+    }
     std::fwrite(host.data(), sizeof(uint16_t), host.size(), f);
+    for (const auto& t : tap_rows) std::fwrite(t.data(), sizeof(uint16_t), t.size(), f);
+    std::fwrite(kv.data(), sizeof(uint16_t), kv.size(), f);
     std::fflush(f);
 }
 
@@ -1343,9 +1396,21 @@ bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const floa
     chunk_start(m, st, tokens, rows, T, pos3);
     const BlockDrafter* taps = m.o.drafter == Drafter::Block ? &m.w.dflash : nullptr;
     const bool dump = hidden_dump() != nullptr;   // the last layer's FFN then runs too
-    if (!paced || dump) {
-        chunk_layers(m, st, T, pos, 0, m.g.n_layers, taps, dump);
-        if (dump) dump_hidden(m, st, T, pos);
+    if (dump) {   // the layers in slices, each tap's residual rows after its layer
+        std::vector<std::vector<uint16_t>> tap_rows;
+        int l0 = 0;
+        for (int tl : dump_spec().taps) {
+            if (tl < l0 || tl >= m.g.n_layers) continue;
+            chunk_layers(m, st, T, pos, l0, tl + 1, taps, true);
+            tap_rows.emplace_back((size_t) T * m.g.n_embd);
+            cudaMemcpyAsync(tap_rows.back().data(), residual(m.cs), tap_rows.back().size() * sizeof(uint16_t), cudaMemcpyDeviceToHost,
+                            st.stream);
+            l0 = tl + 1;
+        }
+        if (l0 < m.g.n_layers) chunk_layers(m, st, T, pos, l0, m.g.n_layers, taps, true);
+        dump_hidden(m, st, T, pos, tap_rows);
+    } else if (!paced) {
+        chunk_layers(m, st, T, pos, 0, m.g.n_layers, taps);
     } else {
         constexpr int kSlice = 2;   // layers a slice launches
         for (int l0 = 0, i = 0; l0 < m.g.n_layers; l0 += kSlice, ++i) {

@@ -874,6 +874,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/elementwise.cu
                         src/kernels/cuda/bf16_gemv.cu
                         src/kernels/cuda/native_mmvq.cu
+                        src/kernels/cuda/kitty_attn.cu
                         src/kernels/cuda/q80_screen.cu
                         src/kernels/cuda/native_bf16.cu
                         src/kernels/cuda/dequant_bf16.cu
@@ -2275,12 +2276,28 @@ endif()
 # speculation components that need no GPU.
 add_library(spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp src/spec/markov_table.cpp)
 target_include_directories(spec PUBLIC include)
+# the Kitty page codec of the far K/V tier (include/basalt/kernels/kitty.hpp; the magnifier's compressed pages)
+add_library(kv_kitty STATIC src/kernels/kitty.cpp)
+target_include_directories(kv_kitty PUBLIC include)
+target_link_libraries(kv_kitty PRIVATE warnings)
+if(BUILD_TESTING)
+  add_executable(kitty_test tests/kernels/kitty_test.cpp)
+  target_link_libraries(kitty_test PRIVATE kv_kitty warnings)
+  basalt_cpu_test(NAME kitty_test COMMAND kitty_test)
+  # attention to Kitty pages against a CPU reference over the decoded pages
+  add_executable(kitty_attn_parity tests/kernels/kitty_attn_parity.cpp)
+  target_link_libraries(kitty_attn_parity PRIVATE kernels kv_kitty warnings ${_gpu_runtime_target})
+  basalt_gpu_test(NAME kitty_attn_parity COMMAND kitty_attn_parity)
+endif()
 # the GRU drafter's chain on the GPU (the engine's --draft-gru) and its trainer, a tool beside the engine
 add_library(spec_gru STATIC src/spec/gru_drafter.cu)
 target_include_directories(spec_gru PUBLIC include)
 target_link_libraries(spec_gru PUBLIC warnings ${_gpu_runtime_target})
 add_executable(gru_train src/spec/gru_train.cu)
 target_link_libraries(gru_train PRIVATE kernels artifact warnings ${_gpu_runtime_target} ${_gpu_blas_target})
+# the leech drafter's trainer (src/spec/leech_train.cu): the GRU that also reads layer taps and the model's K/V cache
+add_executable(leech_train src/spec/leech_train.cu)
+target_link_libraries(leech_train PRIVATE kernels artifact warnings ${_gpu_runtime_target} ${_gpu_blas_target})
 if(BUILD_TESTING)
   add_executable(spec_tests
     tests/spec/spec_suite_main.cpp

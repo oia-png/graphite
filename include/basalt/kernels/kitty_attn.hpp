@@ -1,0 +1,29 @@
+// include/basalt/kernels/kitty_attn.hpp - attention to the far tier's Kitty pages (kitty.hpp) on the tensor cores, straight
+// from the blocks: the part of an attention call that the pages older than the exact cells give, as split slots of the
+// decode attention's partials ([max in log2 units, sum, sum of p v]), merged with the exact cells' splits after.
+#pragma once
+
+#include <cstdint>
+
+namespace basalt::kernels {
+
+/// The far pages of one attention layer of one sequence.
+struct KittyPages {
+    /// Blocks [slot][n_kv][layout(head_dim, n_boost).size] (kitty.hpp), on the card.
+    const uint8_t* pool = nullptr;
+    /// On the card: list[0] the pages listed, then their slots in pool (every listed page full, every position of it in
+    /// every row's past). Read on the device, so a captured call follows the list as it grows.
+    const int32_t* list = nullptr;
+    int cap = 0;        ///< the most entries the list holds
+    int splits = 0;     ///< the chunks the listed pages are dealt into (the call's extra split slots); 0: no far part
+    int n_boost = 0;    ///< 0 or head_dim / 4
+};
+
+/// For each of `rows` rows (q [rows][n_head][head_dim], fp32, unscaled) and each query head, chunk c of the listed pages into
+/// partial slot s0 + c of the row and head, the partials being [rows][n_head][stride] slots of head_dim + 2 floats: the
+/// chunk's largest logit (log2 units: logits are q.k scale_log2), the sum of exp2(logit - largest) and the sum of
+/// exp2(logit - largest) v. A chunk with no page gives (-1e30, 0, zeros). head_dim 64 or 128, n_head / n_kv at most 16.
+void kitty_attn_partials(const float* q, int rows, int n_head, int n_kv, int head_dim, float scale_log2, const KittyPages& pages,
+                         float* part, int stride, int s0, void* stream);
+
+}  // namespace basalt::kernels
