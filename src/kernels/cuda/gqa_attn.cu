@@ -54,6 +54,8 @@ __device__ __forceinline__ bool row_vis(const Range& r, int t, int64_t pos, int6
     return true;
 }
 __device__ __forceinline__ int64_t row_pos0(const Range& r) { return r.pos_dev ? (int64_t) *r.pos_dev : r.pos0; }
+// Paged residency (KvFar::res): whether the block holding position p is on the card
+__device__ __forceinline__ bool kv_res(const KvFar& f, int64_t p) { return f.res == nullptr || f.res[p >> f.res_shift] != 0; }
 // A split cache (KvFar): true when cell c lives in the far buffers, `c` then its row there
 __device__ __forceinline__ bool kv_far(const KvFar& f, int64_t& c) {
     if (c < f.at) return false;
@@ -384,7 +386,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
     if (first_c0 >= hi_max) return;   // a split past every row's cells: the merge reads none of its rows
     const int64_t own = row_pos0(r);   // cells from the window's first position on are this window's (written just before)
     const int pre = (int) max((int64_t) 0, min((int64_t) CHUNK, own - first_c0));
-    if ((int) blockIdx.x < n_chunks && first_c0 < hi_max && pre > 0) load_kv(first_c0, hi_max, 0, pre);
+    if ((int) blockIdx.x < n_chunks && first_c0 < hi_max && pre > 0 && kv_res(fr, first_c0)) load_kv(first_c0, hi_max, 0, pre);
     pdl_wait();
     for (int idx = tid; idx < R * HD; idx += 128) {
         const int i = idx / HD, d = idx - i * HD, m = m0 + i;
@@ -402,13 +404,14 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
     for (int chunk = blockIdx.x; chunk < n_chunks; chunk += gx) {
         const int64_t c0 = (int64_t) (r.base + chunk) * CHUNK;
         if (c0 >= hi_max) break;   // past every row's cells
+        if (!kv_res(fr, c0)) continue;   // archived, not magnified: neither read nor counted (nothing was staged for it)
         if (staged) commit();
         else load_kv(c0, hi_max, chunk == (int) blockIdx.x ? pre : 0, CHUNK);   // the first chunk's earlier cells are in
         staged = false;
         __syncthreads();
         if (!q8.k8v5 && chunk + gx < n_chunks) {   // the chunk after this one, in flight while this one is computed
             const int64_t c02 = (int64_t) (r.base + chunk + gx) * CHUNK;
-            if (c02 < hi_max) {
+            if (c02 < hi_max && kv_res(fr, c02)) {
                 fetch(c02, hi_max);
                 staged = true;
             }
@@ -772,6 +775,7 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
 
     for (int ti = 0; ti < n_tiles; ++ti) {
         const int64_t c0 = (int64_t) ti * PBN;
+        if (!kv_res(far_kv, c0)) continue;   // archived, not magnified (the same for the whole block: no barrier is split)
         __syncthreads();   // the previous tile is consumed (and the query tile is written)
         for (int i = tid; i < PBN * W / 8; i += PNW * 32) {
             const int r = i / (W / 8), c = (i % (W / 8)) * 8;

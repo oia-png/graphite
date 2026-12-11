@@ -58,6 +58,11 @@ struct KvFar {
     uint16_t* k = nullptr;
     uint16_t* v = nullptr;
     KvInt8 q8 = {};
+    /// Paged residency (the K/V archive's magnifier): when set, the block of positions b << res_shift .. on the card only
+    /// when res[b] is nonzero; the fp16 decode and prompt kernels skip a block that is not (they read none of its cells and
+    /// count none of them). A block is at least a decode chunk (res_shift >= 5). Null: every position is on the card.
+    const uint8_t* res = nullptr;
+    int res_shift = 0;
 };
 
 /// Scratch floats gqa_decode_attn needs for up to `max_cells` cells and `T` rows (gqa_window_attn: cells its window

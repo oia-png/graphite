@@ -57,14 +57,19 @@ void ref_rope(const float* x, int heads, int64_t pos, const std::vector<float>& 
 }
 
 // out[h][d] of one query row over cells [0, visible), the scale 1/sqrt(HD)
+// res (optional): cells of block c >> 6 count only when res[c >> 6] is nonzero (the magnifier's paged residency)
 template <int HD>
 void ref_attn(const float* q, const std::vector<uint16_t>& kc, const std::vector<uint16_t>& vc, int nh, int nkv,
-              int64_t visible, double* out) {
+              int64_t visible, double* out, const std::vector<uint8_t>* res = nullptr) {
     for (int h = 0; h < nh; ++h) {
         const int kvh = h / (nh / nkv);
         std::vector<double> s((size_t) visible);
         double mx = -1e300;
         for (int64_t c = 0; c < visible; ++c) {
+            if (res && !(*res)[(size_t) (c >> 6)]) {
+                s[(size_t) c] = -1e300;
+                continue;
+            }
             double d = 0;
             for (int i = 0; i < HD; ++i)
                 d += (double) q[h * HD + i] * basalt::kernels::f32_from_f16(kc[((size_t) c * nkv + kvh) * HD + i]);
@@ -73,7 +78,7 @@ void ref_attn(const float* q, const std::vector<uint16_t>& kc, const std::vector
         }
         double l = 0;
         for (auto& x : s) {
-            x = std::exp(x - mx);
+            x = x <= -1e299 ? 0.0 : std::exp(x - mx);
             l += x;
         }
         for (int i = 0; i < HD; ++i) {
@@ -155,6 +160,33 @@ int run(int nh, int nkv) {
     if (eq.abs > 1e-3 || ek.abs > 2e-3 || ev.abs > 2e-3) ++fails;
     if (ep.abs > 5e-3) ++fails;   // fp16 q, K, V and P V sums on the tensor cores
     if (ed.abs > 1e-3) ++fails;
+
+    // paged residency: blocks of 64 positions, blocks 1 and 3 archived (not on the card); the prompt and the window again,
+    // each row whose own block is on the card against the reference over the resident cells only
+    {
+        std::vector<uint8_t> res((size_t) (cap >> 6), 1);
+        res[1] = res[3] = 0;
+        uint8_t* d_res = dev<uint8_t>(res.size());
+        ck(cudaMemcpy(d_res, res.data(), res.size(), cudaMemcpyHostToDevice), "copy");
+        basalt::kernels::KvFar paged;
+        paged.res = d_res;
+        paged.res_shift = 6;
+        basalt::kernels::gqa_prompt_attn(d_qo, d_kc, d_vc, nh, nkv, 0, T, d_out, nullptr, {}, nullptr, 0, paged, HD);
+        basalt::kernels::gqa_decode_attn(d_qo + (size_t) T * nh * HD, d_kc, d_vc, nh, nkv, T, W, d_scr, cap,
+                                         d_out + (size_t) T * nh * HD, nullptr, nullptr, {}, nullptr, nullptr, paged, nullptr, HD);
+        ck(cudaDeviceSynchronize(), "paged kernels");
+        const std::vector<float> out2 = down(d_out, q.size());
+        Err epp, edp;
+        for (int t = 0; t < R; t += (t < T ? 5 : 1)) {
+            if (!res[(size_t) (t >> 6)]) continue;
+            ref_attn<HD>(qo.data() + (size_t) t * nh * HD, kc, vc, nh, nkv, t + 1, ref.data(), &res);
+            Err& e = t < T ? epp : edp;
+            for (int i = 0; i < nh * HD; ++i) e.add(out2[(size_t) t * nh * HD + i], ref[(size_t) i]);
+        }
+        std::printf("  paged (blocks 1, 3 archived): prompt attention %.2e, decode attention %.2e\n", epp.abs, edp.abs);
+        if (epp.abs > 5e-3 || edp.abs > 1e-3) ++fails;
+        cudaFree(d_res);
+    }
     for (void* p : {(void*) d_q, (void*) d_k, (void*) d_v, (void*) d_qo, (void*) d_out, (void*) d_pos, (void*) d_kc, (void*) d_vc,
                     (void*) d_scr})
         cudaFree(p);
