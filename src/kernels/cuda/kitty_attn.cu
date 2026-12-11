@@ -130,7 +130,7 @@ __device__ __forceinline__ void load_block(uint8_t* dst, const uint8_t* src) {
 // MT: the tiles of 16 head rows a block takes (G query heads a window row); TR window rows a block
 template <int HD, int NB, int MT>
 __global__ void __launch_bounds__(kN, 2) kitty_attn_kernel(const float* q_all, int rows, int n_head, int G, float c_l2, KittyPages f,
-                                                           float* part, int stride, int s0) {
+                                                           float* part, int stride, int s0, float* ml) {
     using C = Cfg<HD, NB>;
     using L = Blk<HD, NB>;
     constexpr int QS = C::QS, PS = C::PS, JD = HD / 32, DW = HD / 4;   // DW: the value dims a warp takes
@@ -384,6 +384,15 @@ __global__ void __launch_bounds__(kN, 2) kitty_attn_kernel(const float* q_all, i
     for (int r = w; r < R; r += 4) {
         const int wr = r / G, iq = qt * TR + wr;
         if (wr >= TR || iq >= rows) continue;
+        if (ml) {   // the probe: the chunk's (largest, sum) alone, [chunk][row][head]
+            if (lane == 0) {
+                const float4 ls = *reinterpret_cast<const float4*>(s_red + 4 * r);
+                const float m = s_m[r];
+                *reinterpret_cast<float2*>(ml + 2 * (((size_t) (s0 + pc) * rows + iq) * n_head + (size_t) (G * h + r % G))) =
+                    make_float2(m <= -3.0e38f ? kNegL : m, (ls.x + ls.y) + (ls.z + ls.w));
+            }
+            continue;
+        }
         float* out = part + (((size_t) iq * n_head + (size_t) (G * h + r % G)) * (size_t) stride + (size_t) (s0 + pc)) * (HD + 2);
         const float m = s_m[r];
         if (lane == 0) {
@@ -399,7 +408,7 @@ __global__ void __launch_bounds__(kN, 2) kitty_attn_kernel(const float* q_all, i
 
 template <int HD, int NB>
 void launch(const float* q, int rows, int n_head, int n_kv, float c_l2, const KittyPages& f, float* part, int stride, int s0,
-            cudaStream_t s) {
+            cudaStream_t s, float* ml = nullptr) {
     const int G = n_head / n_kv;
     const int mt = rows * G <= 16 ? 1 : rows * G <= 32 ? 2 : rows * G <= 48 ? 3 : 4;   // the tiles a block needs for the window
     const int tr = 16 * mt / G;
@@ -417,12 +426,55 @@ void launch(const float* q, int rows, int n_head, int n_kv, float c_l2, const Ki
                 if (e != cudaSuccess) basalt::log::error("basalt", "kitty_attn: %d bytes of shared memory: %s", smem, cudaGetErrorString(e));
             }
         }
-        launch_pdl(kernel, grid, dim3(kN), (size_t) smem, s, q, rows, n_head, G, c_l2, f, part, stride, s0);
+        launch_pdl(kernel, grid, dim3(kN), (size_t) smem, s, q, rows, n_head, G, c_l2, f, part, stride, s0, ml);
     };
     if (mt == 1) go(kitty_attn_kernel<HD, NB, 1>);
     else if (mt == 2) go(kitty_attn_kernel<HD, NB, 2>);
     else if (mt == 3) go(kitty_attn_kernel<HD, NB, 3>);
     else go(kitty_attn_kernel<HD, NB, 4>);
+}
+
+// The probe's sum: for each row and head (a block), every page's share of the row's attention to the pages, added to
+// score[the page's slot]
+__global__ void kitty_probe_score_kernel(const float2* ml, int pages, int rows_heads, const int32_t* list, float* score) {
+    __shared__ float red[32];
+    const int rh = blockIdx.x, tid = threadIdx.x;
+    const auto block_reduce = [&](float v, bool is_max) {
+        for (int o = 16; o > 0; o >>= 1) {
+            const float u = __shfl_xor_sync(0xffffffffu, v, o);
+            v = is_max ? fmaxf(v, u) : v + u;
+        }
+        if ((tid & 31) == 0) red[tid >> 5] = v;
+        __syncthreads();
+        v = tid < (int) (blockDim.x >> 5) ? red[tid] : (is_max ? kNegL : 0.0f);
+        if (tid < 32)
+            for (int o = 16; o > 0; o >>= 1) {
+                const float u = __shfl_xor_sync(0xffffffffu, v, o);
+                v = is_max ? fmaxf(v, u) : v + u;
+            }
+        if (tid == 0) red[0] = v;
+        __syncthreads();
+        v = red[0];
+        __syncthreads();
+        return v;
+    };
+    float mx = kNegL;
+    for (int p = tid; p < pages; p += blockDim.x) mx = fmaxf(mx, ml[(size_t) p * rows_heads + rh].x);
+    mx = block_reduce(mx, true);
+    if (mx <= kNegL) return;   // no page holds anything for this row and head
+    float z = 0.0f;
+    for (int p = tid; p < pages; p += blockDim.x) {
+        const float2 v = ml[(size_t) p * rows_heads + rh];
+        z += v.y * exp2f(v.x - mx);
+    }
+    z = block_reduce(z, false);
+    if (!(z > 0.0f)) return;
+    const float inv = 1.0f / z;
+    for (int p = tid; p < pages; p += blockDim.x) {
+        const float2 v = ml[(size_t) p * rows_heads + rh];
+        const float share = v.y * exp2f(v.x - mx) * inv;
+        if (share > 0.0f) atomicAdd(score + list[1 + p], share);
+    }
 }
 
 template <int HD, int NB>
@@ -445,6 +497,32 @@ void kitty_attn_prepare(int head_dim, int n_boost) {
         else prepare_all<64, 0>();
     }
     (void) cudaGetLastError();
+}
+
+void kitty_attn_probe(const float* q, int rows, int n_head, int n_kv, int head_dim, float scale_log2, const KittyPages& pages,
+                      float* ml, float* score, void* stream) {
+    if (rows <= 0 || pages.splits <= 0) return;
+    if (n_kv < 1 || n_head % n_kv || n_head / n_kv > 16 || !pages.pool || !pages.list || pages.splits > pages.cap ||
+        (head_dim != 128 && head_dim != 64) || (pages.n_boost != 0 && pages.n_boost != head_dim / 4) || !ml || !score) {
+        basalt::log::error("basalt", "kitty_attn_probe: invalid arguments (heads %d/%d, width %d, pages %d)", n_head, n_kv, head_dim,
+                           pages.splits);
+        std::exit(1);
+    }
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (head_dim == 128) {
+        if (pages.n_boost) launch<128, 32>(q, rows, n_head, n_kv, scale_log2, pages, nullptr, 0, 0, s, ml);
+        else launch<128, 0>(q, rows, n_head, n_kv, scale_log2, pages, nullptr, 0, 0, s, ml);
+    } else {
+        if (pages.n_boost) launch<64, 16>(q, rows, n_head, n_kv, scale_log2, pages, nullptr, 0, 0, s, ml);
+        else launch<64, 0>(q, rows, n_head, n_kv, scale_log2, pages, nullptr, 0, 0, s, ml);
+    }
+    kitty_probe_score_kernel<<<rows * n_head, 256, 0, s>>>(reinterpret_cast<const float2*>(ml), pages.splits, rows * n_head, pages.list,
+                                                           score);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "kitty_attn_probe: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
 }
 
 void kitty_attn_partials(const float* q, int rows, int n_head, int n_kv, int head_dim, float scale_log2, const KittyPages& pages,

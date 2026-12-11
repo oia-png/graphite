@@ -95,43 +95,52 @@ per model instance (not a global), and a small interface each model family imple
 4. A second family: standard-attention MoE (Qwen3.6-35B-A3B) with the lossless codec and key summaries.
 5. Dense standard attention, then MLA.
 
-## The dense family: the far tier (Kitty pages)
+## The dense family: the far tier (Kitty pages) and the magnifier
 
 Done for the decoder family (llama, qwen2, qwen3 GGUFs) with the pooled fp16 cache at head widths 64 and 128
 (`src/dense/far_tier.*`, flags `--kv-window`, `--kv-magnifier-cells`, `--kv-archive-dir`).
 
-- The newest `--kv-window` cells and `--kv-magnifier-cells` under them stay exact in the pooled range. Every older page
-  of 128 positions is coded as Kitty blocks (keys per channel at 2 bits with the loudest quarter of the channels at 4,
-  values per row at 2 bits: 22.5 KiB a position against 144 for Qwen3-8B) into a pool beside the KV pool, and its
-  exact cells go to an archive file (`graphite-far-*.bin`, removed when the session ends). The front of the pooled
-  range is then given back to the KV pool (`PooledKv::release_front`, one VMM extent a step).
+- The newest `--kv-window` cells stay exact in the pooled range. Every older page of 128 positions is coded as Kitty
+  blocks (keys per channel at 2 bits with the loudest quarter of the channels at 4, values per row at 2 bits: 22.5 KiB
+  a position against 144 for Qwen3-8B) into a pool beside the KV pool, and its exact cells go to an archive file
+  (`graphite-far-*.bin`, removed when the session ends). The front of the pooled range is then given back to the KV
+  pool (`PooledKv::release_front`, one VMM extent a step); the pages between the true front and the window stay exact.
 - Attention reads the pages straight from the coded blocks with tensor cores (`kitty_attn_partials`): the decode
   window kernel merges them as one more split, the prompt kernel starts its online softmax from them (parts of 512
   rows). A residency map (`KvFar::res`, a byte a page) makes both kernels skip the archived cells.
-- Rewinds: a write below what was coded brings the pages back from the archive (`FarTier::rewind`); a new conversation
-  drops every cell (`PooledKv::drop_cells`) and the next chunk backs what it writes. A trim into a released front keeps
-  no cell (`PooledKv::trim`), and the pool is credited with the mapped bytes only.
+- **The magnifier** (`--kv-magnifier-cells`): a probe (`kitty_attn_probe`: each coded page its own split, only its
+  largest logit and sum written) scores every coded page by its share of each row's and head's attention to the pages,
+  summed over the layers; the last 16 rows of every prompt chunk and every 32nd decode window (run outside its graph)
+  probe. Scores decay by half from probe to probe into a heat; the hottest units come back exact from the archive to
+  their own addresses, as islands of the pooled range below its front (`ElasticArray::map_island`), and leave the
+  Kitty list; a held unit keeps its place against a new one within 25%. A unit is the fewest pages that are whole VMM
+  granules (1 page for Qwen3-8B and Llama-3.2-1B, 4 for Qwen2.5-1.5B); beyond 8 pages the magnifier keeps the newest
+  coded pages exact instead. The probe scores the held pages too (its own list), so they do not flicker.
+- Rewinds: a write below the window brings its pages back from the archive (`FarTier::rewind`, the window exact again,
+  the magnifier chosen again from the heat); a new conversation drops every cell (`PooledKv::drop_cells`) and the next
+  chunk backs what it writes. A trim into a released front keeps no cell nor island (`PooledKv::trim`), and the pool is
+  credited with the mapped bytes only.
 - A conversation whose front is coded is not captured by the conversation cache (it is read again when it comes back);
-  a cached conversation longer than the exact cells is read again rather than restored.
+  a cached conversation longer than the exact cells is read again rather than restored. A regenerated answer may differ
+  from the first: the re-read tail of the prompt probes again.
 - One conversation at a time (`--max-running` 1); the batched windows read no pages.
 
-Measured on the RTX 5070 Laptop (8 GB), window 2048 + 1024 under it:
+Measured on the RTX 5070 Laptop (8 GB). Needles: three codes at 10%, 45% and 80% of a haystack, then follow-up turns.
 
-| Model | Prompt | Full cache | Far tier |
-| --- | --- | --- | --- |
-| Qwen3-8B Q4_K_M | 28k tokens | does not fit (about 11k at most) | 3 of 3 codes found; 1377 tok/s read, 49 tok/s decode, 53 with nothing coded |
-| Qwen3-8B + GRU drafter | 21k | does not fit | 3 of 3; 81-86 tok/s on a long answer (52 without drafts) |
-| Qwen3-8B | 8.4k | 3 of 3, follow-ups right | 3 of 3; one follow-up of two wrong |
-| Llama-3.2-1B Q8_0 | 25k | 3 of 3 | 1 of 3 (window 8192: 3 of 3, a follow-up wrong) |
+| Model | Prompt | Full cache | Window 2048, newest 1024 exact | Window 2048 + magnifier 1024 |
+| --- | --- | --- | --- | --- |
+| Qwen3-8B Q4_K_M | 8.4k | 3/3, follow-ups 2 of 2 | 3/3, follow-ups 1 of 2; long answer equal to the full cache's for 8 chars | 3/3, 2 of 2; equal for 357 chars (95 of 192 words in place) |
+| Qwen3-8B | 28k | does not fit (about 11k at most) | 3/3; 1377 tok/s read, 49 tok/s decode | - |
+| Qwen3-8B + GRU drafter | 21k | does not fit | 3/3, 1 of 2; 81-86 tok/s long answer | 3/3, 1 of 2; 80 tok/s; read 3% slower |
+| Llama-3.2-1B Q8_0 | 25k | 3/3, follow-ups as below | 1/3 (window 4096: 1/3) | 2/3; **window 4096 + magnifier 1024: 3/3, every answer as the full cache's** |
 
-The loss is the codec's, not the kernels' (they match the codec's own decoding, `kitty_attn_parity`; the part size
-of the prompt path changes nothing): small models need the magnifier proper.
+Small models want a window of 4096. The kernels match the codec's own decoding (`kitty_attn_parity`, the probe to
+1e-5 of a CPU reference); the loss is the codec's, and the magnifier takes back what matters. Coding a page costs
+about 6.5 ms on the CPU (a 25k prompt on Llama-1B reads in 3.4 s against 2.1 s with the full cache).
 
 Open:
 
-1. The magnifier proper: per chunk and every few windows, score the coded pages against the queries (the attention mass
-   the Kitty kernel already computes per page) and bring the hottest pages back exact from the archive into magnifier
-   slots, so a question about one fact reads that fact's page exactly.
-2. KL and top-1 agreement against the full cache on long prompts (teacher-forced), per model, in `docs/precision/`.
+1. KL and top-1 agreement against the full cache on long prompts (teacher-forced), per model, in `docs/precision/`.
+2. Coding the pages on the card (the CPU codec is the prompt's bottleneck on small models).
 3. The conversation cache through the archive: capture the coded front from the archive file rather than refusing.
 4. The quantized caches (q8, k8v5) and width 256.

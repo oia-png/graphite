@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <numeric>
 #include <thread>
 
 namespace basalt::dense {
@@ -34,6 +36,9 @@ void parallel(int n, F&& f) {
     for (auto& th : ts) th.join();
 }
 
+constexpr float kDecay = 0.5f;   // the heat a probe leaves for the next
+constexpr float kKeep = 1.25f;   // a held unit's edge over a new one (no swap for a near tie)
+
 }  // namespace
 
 FarTier::~FarTier() {
@@ -42,15 +47,16 @@ FarTier::~FarTier() {
         std::error_code ec;
         std::filesystem::remove(archive_path_, ec);
     }
-    if (d_list_) cudaFree(d_list_);
-    if (d_res_) cudaFree(d_res_);
+    for (void* p : {(void*) d_list_, (void*) d_plist_, (void*) d_res_, (void*) d_score_, (void*) d_ml_})
+        if (p) cudaFree(p);
 }
 
-bool FarTier::init(int64_t window, int64_t mag, const std::string& dir, int n_attn, int n_kv, int head_dim, int64_t max_positions,
-                   const uint8_t* cells, int64_t stride, const std::vector<int64_t>& k_off, const std::vector<int64_t>& v_off,
-                   std::string& err) {
+bool FarTier::init(int64_t window, int64_t mag, const std::string& dir, int n_attn, int n_head, int n_kv, int head_dim,
+                   int64_t max_positions, const uint8_t* cells, int64_t stride, uint64_t granule, const std::vector<int64_t>& k_off,
+                   const std::vector<int64_t>& v_off, std::string& err) {
     if (window <= 0) return true;
-    if ((head_dim != 64 && head_dim != 128) || n_attn < 1 || (int) k_off.size() != n_attn || (int) v_off.size() != n_attn || !cells) {
+    if ((head_dim != 64 && head_dim != 128) || n_attn < 1 || (int) k_off.size() != n_attn || (int) v_off.size() != n_attn || !cells ||
+        n_kv < 1 || n_head % n_kv) {
         err = "the far tier (--kv-window) takes the fp16 cache at head widths 64 and 128";
         return false;
     }
@@ -58,6 +64,7 @@ bool FarTier::init(int64_t window, int64_t mag, const std::string& dir, int n_at
     mag_pages_ = std::max<int64_t>(0, (mag + kPage - 1) / kPage);
     max_positions_ = max_positions;
     n_attn_ = n_attn;
+    n_head_ = n_head;
     n_kv_ = n_kv;
     hd_ = head_dim;
     cells_ = cells;
@@ -68,18 +75,32 @@ bool FarTier::init(int64_t window, int64_t mag, const std::string& dir, int n_at
     L_ = kernels::kitty::layout(head_dim, kernels::kitty::boost(head_dim));
     slot_bytes_ = ((uint64_t) n_attn * n_kv * L_.size + 255) / 256 * 256;
     page_bytes_ = (uint64_t) kPage * (uint64_t) stride;
+    // the magnifier's unit: the fewest pages that are whole granules (an island maps whole granules at a page's address)
+    if (granule > 0) {
+        const uint64_t u = granule / std::gcd(granule, page_bytes_);
+        if (u <= (uint64_t) kMaxUnit) unit_ = (int) u;
+    }
+    slots_ = unit_ > 0 ? (int) (mag_pages_ / unit_) : 0;
     if (!pool_.open((uint64_t) max_pages_ * slot_bytes_, err, 4)) {
         err = "the far tier's pages: " + err;
         return false;
     }
-    if (cudaMalloc(&d_list_, (size_t) (1 + max_pages_) * 4) != cudaSuccess || cudaMalloc(&d_res_, (size_t) max_pages_ + 1) != cudaSuccess) {
+    const size_t ml_floats = (size_t) 2 * kProbeRows * n_head * max_pages_;
+    if (cudaMalloc(&d_list_, (size_t) (1 + max_pages_) * 4) != cudaSuccess ||
+        cudaMalloc(&d_plist_, (size_t) (1 + max_pages_) * 4) != cudaSuccess || cudaMalloc(&d_res_, (size_t) max_pages_ + 1) != cudaSuccess ||
+        (slots_ > 0 && (cudaMalloc(&d_score_, (size_t) max_pages_ * 4) != cudaSuccess || cudaMalloc(&d_ml_, ml_floats * 4) != cudaSuccess))) {
         (void) cudaGetLastError();
         err = "no device memory for the far tier's tables";
         return false;
     }
+    if (d_score_) cudaMemset(d_score_, 0, (size_t) max_pages_ * 4);
     h_list_.assign((size_t) 1 + max_pages_, 0);
+    h_plist_.assign((size_t) 1 + max_pages_, 0);
+    for (int p = 0; p < max_pages_; ++p) h_plist_[(size_t) 1 + p] = p;
     h_res_.assign((size_t) max_pages_ + 1, 1);
-    for (int p = 0; p < max_pages_; ++p) h_list_[(size_t) 1 + p] = p;
+    held_.assign((size_t) max_pages_, 0);
+    heat_.assign((size_t) max_pages_, 0.0f);
+    h_score_.assign((size_t) max_pages_, 0.0f);
     kp_.resize((size_t) n_attn);
     for (int ai = 0; ai < n_attn; ++ai) {
         kernels::KittyPages& k = kp_[(size_t) ai];
@@ -106,22 +127,42 @@ bool FarTier::init(int64_t window, int64_t mag, const std::string& dir, int n_at
     h_blocks_.resize((size_t) n_attn * n_kv * L_.size);
     kernels::kitty_attn_prepare(head_dim, L_.n_boost);   // the kernels' shared memory, before any window is captured
     on_ = true;
-    if (!sync_device(err)) return false;
-    basalt::log::info("basalt dense", "far tier: %lld exact cells + %lld under them, older pages as Kitty blocks (%.1f KiB a position "
-                                      "against %.1f), archive %s",
-                      (long long) window_, (long long) (mag_pages_ * kPage), slot_bytes_ / 1024.0 / kPage, stride / 1024.0,
-                      archive_path_.c_str());
+    if (!rebuild(err)) return false;
+    char how[160];
+    if (slots_ > 0)
+        std::snprintf(how, sizeof how, "a magnifier of %d units of %d page%s, probed", slots_, unit_, unit_ == 1 ? "" : "s");
+    else
+        std::snprintf(how, sizeof how, "the newest %lld coded positions exact (pages are not whole granules: no probe)",
+                      (long long) (mag_pages_ * kPage));
+    basalt::log::info("basalt dense", "far tier: %lld exact cells, %s; older pages as Kitty blocks (%.1f KiB a position against %.1f), "
+                                      "archive %s",
+                      (long long) window_, how, slot_bytes_ / 1024.0 / kPage, stride / 1024.0, archive_path_.c_str());
     return true;
 }
 
-bool FarTier::sync_device(std::string& err) {
-    h_list_[0] = far_;
-    if (cudaMemcpy(d_list_, h_list_.data(), h_list_.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+bool FarTier::rebuild(std::string& err) {
+    int n = 0;
+    for (int p = 0; p < max_pages_; ++p) {
+        const bool kitty = p < far_ && !held_[(size_t) p];
+        h_res_[(size_t) p] = kitty ? 0 : 1;
+        if (kitty) h_list_[(size_t) 1 + n++] = p;
+    }
+    h_list_[0] = n;
+    n_list_ = n;
+    h_plist_[0] = far_;
+    if (cudaMemcpy(d_list_, h_list_.data(), (size_t) (1 + n) * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_plist_, h_plist_.data(), 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+        (far_ > 0 && cudaMemcpy(d_plist_ + 1, h_plist_.data() + 1, (size_t) far_ * 4, cudaMemcpyHostToDevice) != cudaSuccess) ||
         cudaMemcpy(d_res_, h_res_.data(), h_res_.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
         err = std::string("the far tier's tables: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
     return true;
+}
+
+int FarTier::front_page(const core::PooledKv& kv) const {
+    const int64_t f = kv.front();   // rounded down: a page from (f + kPage) / kPage on starts past the true front
+    return f <= 0 ? 0 : (int) std::min<int64_t>(coded_, (f + kPage) / kPage);
 }
 
 bool FarTier::code_page(int page, std::string& err) {
@@ -151,6 +192,19 @@ bool FarTier::code_page(int page, std::string& err) {
     return true;
 }
 
+bool FarTier::read_page(int page, std::string& err) {
+    if (seek(archive_, (uint64_t) page * page_bytes_) || std::fread(h_page_.data(), 1, (size_t) page_bytes_, archive_) != (size_t) page_bytes_) {
+        err = "reading the far tier's archive " + archive_path_;
+        return false;
+    }
+    if (cudaMemcpy(const_cast<uint8_t*>(cells_) + (size_t) page * page_bytes_, h_page_.data(), (size_t) page_bytes_, cudaMemcpyHostToDevice) !=
+        cudaSuccess) {
+        err = std::string("bringing a page's cells back: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
+}
+
 bool FarTier::advance(int64_t end, core::PooledKv& kv, core::SharedKvPool& pool, cudaStream_t s, std::string& err) {
     if (!on_ || coded_ >= max_pages_ || (int64_t) (coded_ + 1) * kPage + window_ > end) return true;   // no page to code
     if (cudaStreamSynchronize(s) != cudaSuccess) {
@@ -161,12 +215,104 @@ bool FarTier::advance(int64_t end, core::PooledKv& kv, core::SharedKvPool& pool,
         if (!code_page(coded_, err)) return false;
         ++coded_;
     }
-    const int want = (int) std::max<int64_t>(0, coded_ - mag_pages_);
-    if (want <= far_) return true;
-    for (int p = far_; p < want; ++p) h_res_[(size_t) p] = 0;
-    far_ = want;
-    if (!sync_device(err)) return false;
-    kv.release_front(floor(), pool);
+    // with the probe every coded page leaves the card (the magnifier brings the wanted ones back); without it the newest
+    // mag_pages_ stay
+    const int target = slots_ > 0 ? coded_ : (int) std::max<int64_t>(0, coded_ - mag_pages_);
+    if (target <= 0) return true;
+    kv.release_front((int64_t) target * kPage, pool);
+    const int far = front_page(kv);
+    if (far == far_) return true;
+    far_ = far;
+    return rebuild(err);
+}
+
+void FarTier::drop_held(core::PooledKv& kv, core::SharedKvPool& pool) {
+    if (units_.empty()) return;
+    kv.drop_islands(pool);
+    units_.clear();
+    std::fill(held_.begin(), held_.end(), (uint8_t) 0);
+}
+
+bool FarTier::unmagnify(core::PooledKv& kv, core::SharedKvPool& pool, std::string& err) {
+    if (!on_ || units_.empty()) return true;
+    drop_held(kv, pool);
+    return rebuild(err);
+}
+
+void FarTier::probe_layer(int ai, const float* q, int rows, cudaStream_t s) {
+    if (!probing_ || far_ <= 0 || rows <= 0) return;
+    const int r = std::min(rows, kProbeRows);
+    kernels::KittyPages k = kp_[(size_t) ai];
+    k.list = d_plist_;
+    k.splits = far_;
+    const float scale = 1.4426950408889634f / std::sqrt((float) hd_);
+    kernels::kitty_attn_probe(q + (size_t) (rows - r) * n_head_ * hd_, r, n_head_, n_kv_, hd_, scale, k, d_ml_, d_score_, s);
+    scored_ = true;
+}
+
+bool FarTier::magnify(core::PooledKv& kv, core::SharedKvPool& pool, cudaStream_t s, std::string& err) {
+    if (!scored_) return true;
+    scored_ = false;
+    windows_ = 0;
+    const int n = far_;
+    if (cudaMemcpyAsync(h_score_.data(), d_score_, (size_t) n * 4, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaMemsetAsync(d_score_, 0, (size_t) max_pages_ * 4, s) != cudaSuccess || cudaStreamSynchronize(s) != cudaSuccess) {
+        err = std::string("the magnifier's scores: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    for (int p = 0; p < n; ++p) heat_[(size_t) p] = kDecay * heat_[(size_t) p] + h_score_[(size_t) p];
+    return select(kv, pool, err);
+}
+
+bool FarTier::select(core::PooledKv& kv, core::SharedKvPool& pool, std::string& err) {
+    if (!probes()) return true;
+    const int n = far_;
+    // the units wholly below the front (an island maps under it), by heat; a held one keeps its place against a near tie
+    const int64_t front = kv.front();
+    std::vector<std::pair<float, int>> cand;
+    for (int u = 0; (int64_t) (u + 1) * unit_ * kPage <= front && (u + 1) * unit_ <= n; ++u) {
+        float h = 0.0f;
+        for (int p = u * unit_; p < (u + 1) * unit_; ++p) h += heat_[(size_t) p];
+        if (h <= 0.0f) continue;
+        const bool held = std::find(units_.begin(), units_.end(), u) != units_.end();
+        cand.push_back({held ? h * kKeep : h, u});
+    }
+    std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<int> want;
+    for (size_t i = 0; i < cand.size() && (int) want.size() < slots_; ++i) want.push_back(cand[i].second);
+    std::vector<int> drop, add;
+    for (int u : units_)
+        if (std::find(want.begin(), want.end(), u) == want.end()) drop.push_back(u);
+    for (int u : want)
+        if (std::find(units_.begin(), units_.end(), u) == units_.end()) add.push_back(u);
+    if (drop.empty() && add.empty()) return true;
+    for (int u : drop) {
+        kv.unmap_island((int64_t) u * unit_ * kPage, pool);
+        for (int p = u * unit_; p < (u + 1) * unit_; ++p) held_[(size_t) p] = 0;
+        units_.erase(std::find(units_.begin(), units_.end(), u));
+    }
+    int added = 0;
+    for (int u : add) {
+        bool refused = false;
+        std::string e;
+        if (!kv.map_island((int64_t) u * unit_ * kPage, (int64_t) unit_ * kPage, pool, refused, e)) {
+            if (refused) break;   // the pool is short: the magnifier holds fewer units for now
+            err = "the magnifier: " + e;
+            return false;
+        }
+        for (int p = u * unit_; p < (u + 1) * unit_; ++p)
+            if (!read_page(p, err)) return false;
+        for (int p = u * unit_; p < (u + 1) * unit_; ++p) held_[(size_t) p] = 1;
+        units_.push_back(u);
+        ++added;
+    }
+    if (!rebuild(err)) return false;
+    std::string pages;
+    std::vector<int> sorted = units_;
+    std::sort(sorted.begin(), sorted.end());
+    for (int u : sorted) pages += (pages.empty() ? "" : " ") + std::to_string(u * unit_);
+    basalt::log::info("basalt dense", "far tier: the magnifier holds page%s %s (%d in, %d out, %d of %d pages read as Kitty)",
+                      unit_ == 1 ? "s" : " units at", pages.c_str(), added, (int) drop.size(), n_list_, far_);
     return true;
 }
 
@@ -180,40 +326,39 @@ bool FarTier::restore_pages(int from, int to, core::PooledKv& kv, core::SharedKv
         err = std::string("the far tier: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
-    for (int p = from; p < to; ++p) {
-        if (seek(archive_, (uint64_t) p * page_bytes_) || std::fread(h_page_.data(), 1, (size_t) page_bytes_, archive_) != (size_t) page_bytes_) {
-            err = "reading the far tier's archive " + archive_path_;
-            return false;
-        }
-        if (cudaMemcpy(const_cast<uint8_t*>(cells_) + (size_t) p * page_bytes_, h_page_.data(), (size_t) page_bytes_, cudaMemcpyHostToDevice) !=
-            cudaSuccess) {
-            err = std::string("bringing a page's cells back: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
-        h_res_[(size_t) p] = 1;
-    }
+    // every page the run now maps in full, from the archive (the front is a step, maybe below `from`)
+    for (int p = std::min(from, front_page(kv)); p < to; ++p)
+        if (!read_page(p, err)) return false;
     return true;
 }
 
 bool FarTier::rewind(int64_t pos, core::PooledKv& kv, core::SharedKvPool& pool, cudaStream_t s, std::string& err) {
     if (!on_) return true;
-    const int page = (int) std::max<int64_t>(0, pos / kPage);
-    if (page >= coded_) return true;   // nothing coded from there on
-    const int want = (int) std::max<int64_t>(0, page - mag_pages_);
+    // the window behind pos exact again (and the newest pages under it without the probe): its pages come back from
+    // the archive and count as uncoded (coded again, the same cells, when they fall behind)
+    const int want = (int) std::max<int64_t>(0, std::max<int64_t>(0, pos - window_) / kPage - (slots_ > 0 ? 0 : mag_pages_));
+    if (want >= coded_) return true;   // nothing coded from there on
+    drop_held(kv, pool);
     if (want < far_ && !restore_pages(want, far_, kv, pool, s, err)) return false;
-    coded_ = page;
-    far_ = std::min(far_, want);
-    return sync_device(err);
+    coded_ = want;
+    far_ = std::min(front_page(kv), coded_);
+    std::fill(heat_.begin() + std::min<int64_t>(coded_, max_pages_), heat_.end(), 0.0f);
+    // the magnifier as the heat had it (a regenerated answer reads what the first one read)
+    return rebuild(err) && select(kv, pool, err);
 }
 
 bool FarTier::reset(core::PooledKv& kv, core::SharedKvPool& pool, cudaStream_t s, std::string& err) {
     if (!on_ || (coded_ == 0 && far_ == 0)) return true;
     (void) s;
+    drop_held(kv, pool);
     // a new conversation: no cell is kept (the caller backs the ones it writes), rather than the whole front mapped again
     if (far_ > 0) kv.drop_cells(pool);
-    std::fill(h_res_.begin(), h_res_.end(), (uint8_t) 1);
     coded_ = far_ = 0;
-    return sync_device(err);
+    std::fill(heat_.begin(), heat_.end(), 0.0f);
+    scored_ = false;
+    windows_ = 0;
+    if (d_score_) cudaMemset(d_score_, 0, (size_t) max_pages_ * 4);
+    return rebuild(err);
 }
 
 }  // namespace basalt::dense

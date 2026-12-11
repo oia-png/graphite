@@ -28,6 +28,12 @@ struct KittyPages {
 /// exp2(logit - largest) v. A chunk with no page gives (-1e30, 0, zeros). head_dim 64 or 128, n_head / n_kv at most 16.
 void kitty_attn_partials(const float* q, int rows, int n_head, int n_kv, int head_dim, float scale_log2, const KittyPages& pages,
                          float* part, int stride, int s0, void* stream);
+/// The magnifier's probe: each listed page its own chunk (pages.splits = the pages listed, at most cap), for each of
+/// `rows` rows and query head the page's share of the row's and head's attention to the listed pages, added to
+/// score[the page's slot] (each row and head adds 1 over the pages). `ml`: scratch of 2 * pages.splits * rows * n_head
+/// floats. Not for capture: the page count is the host's.
+void kitty_attn_probe(const float* q, int rows, int n_head, int n_kv, int head_dim, float scale_log2, const KittyPages& pages,
+                      float* ml, float* score, void* stream);
 /// The kernels' shared-memory opt-in for head_dim and n_boost, done before a call is captured into a graph.
 void kitty_attn_prepare(int head_dim, int n_boost);
 

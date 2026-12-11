@@ -798,7 +798,8 @@ uint64_t far_bytes(const Geometry& g, const Options& o) {
     const kernels::kitty::Layout L = kernels::kitty::layout(g.head_dim, kernels::kitty::boost(g.head_dim));
     const uint64_t pages = (uint64_t) ((o.max_context + FarTier::kPage - 1) / FarTier::kPage);
     const uint64_t slot = ((uint64_t) g.attn_layers() * g.n_kv * L.size + 255) / 256 * 256;
-    return pages * slot + 5 * pages + 4096;
+    // the blocks, the lists and the residency map, the magnifier's scores and probe scratch
+    return pages * slot + 13 * pages + (uint64_t) 2 * FarTier::kProbeRows * g.n_head * pages * 4 + 8192;
 }
 
 bool room_for_session(Model& m, uint64_t reserve) {

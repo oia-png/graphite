@@ -60,6 +60,16 @@ public:
     int64_t front() const;
     /// Every per-position cache unmapped (the fixed regions stay): the next back maps cells from position 0 again.
     void drop_cells(SharedKvPool& shared);
+    /// The far tier's magnifier: positions [pos, pos + n) below front() backed again, an island of each per-position
+    /// cache (whole granules of each), taken from `shared`, not cleared. False with nothing counted when the pool is short
+    /// (`refused`) or a map failed (`err`).
+    bool map_island(int64_t pos, int64_t n, SharedKvPool& shared, bool& refused, std::string& err);
+    /// The island at `pos` given back to `shared` (the device synchronised first).
+    void unmap_island(int64_t pos, SharedKvPool& shared);
+    /// Every island given back.
+    void drop_islands(SharedKvPool& shared);
+    /// The allocation granularity of the per-position caches (0: no virtual memory, no islands).
+    uint64_t granule() const;
     bool empty() const { return arrays_.empty(); }
     int64_t backed() const { return backed_; }
     /// The device bytes the caches map now.

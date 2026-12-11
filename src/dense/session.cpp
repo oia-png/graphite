@@ -232,8 +232,8 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
             v_off.push_back((const uint8_t*) st.vc[ai] - base);
         }
         st.far = std::make_unique<FarTier>();
-        if (!st.far->init(m.o.far_window, m.o.far_mag, m.o.far_dir, (int) st.kc.size(), g.n_kv, g.head_dim, m.o.max_context, base,
-                          st.pooled.stride(), k_off, v_off, err))
+        if (!st.far->init(m.o.far_window, m.o.far_mag, m.o.far_dir, (int) st.kc.size(), g.n_head, g.n_kv, g.head_dim, m.o.max_context,
+                          base, st.pooled.stride(), st.pooled.granule(), k_off, v_off, err))
             return false;
         for (kernels::KvFar& f : st.far_kv) {
             f.res = st.far->res();
@@ -757,9 +757,12 @@ public:
         if (Result f = far_rewind(r.pos); !f.ok()) return f;
         if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
         if (Result s = settle(r.pos); !s.ok()) return s;
-        if (st_.far) {
+        if (st_.far) {   // the pages behind the window coded, the magnifier fed by the last probe, the windows counted
             std::string ferr;
-            if (!st_.far->advance(r.pos, st_.pooled, m_.kv_pool, st_.stream, ferr)) return fail(m_.o.arch + ": " + ferr);
+            if (!st_.far->advance(r.pos, st_.pooled, m_.kv_pool, st_.stream, ferr) ||
+                !st_.far->magnify(st_.pooled, m_.kv_pool, st_.stream, ferr))
+                return fail(m_.o.arch + ": " + ferr);
+            st_.far->tick();
         }
         const int T = r.n_tokens;
         const bool use_tree = has_tree_ && r.tree_accepted != nullptr && T >= 2 && T <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
@@ -1170,11 +1173,17 @@ public:
             pos3.resize((size_t) n * 3);
             for (int t = 0; t < n; ++t) pos3[(size_t) t * 3] = pos3[(size_t) t * 3 + 1] = pos3[(size_t) t * 3 + 2] = (int32_t) (p + t + st_.rope_delta);
             std::string err;
-            if (st_.far)
+            if (st_.far) {
                 if (Result b = kv_back(p + n); !b.ok()) return b;
-            if (!forward_chunk(m_, st_, r.tokens + at, nullptr, n, p, pos3.data(), err, r.beside)) return fail(err);
+                st_.far->set_probe(true);   // the chunk's last rows score the coded pages
+            }
+            const bool chunk_ok = forward_chunk(m_, st_, r.tokens + at, nullptr, n, p, pos3.data(), err, r.beside);
+            if (st_.far) st_.far->set_probe(false);
+            if (!chunk_ok) return fail(err);
             if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
-            if (st_.far && !st_.far->advance(p + n, st_.pooled, m_.kv_pool, st_.stream, err)) return fail(m_.o.arch + ": " + err);
+            if (st_.far && (!st_.far->advance(p + n, st_.pooled, m_.kv_pool, st_.stream, err) ||
+                            !st_.far->magnify(st_.pooled, m_.kv_pool, st_.stream, err)))
+                return fail(m_.o.arch + ": " + err);
             at += n;
             if (r.progress) r.progress(at);
             if (at < r.n_tokens && r.stop && r.stop()) break;
@@ -1388,6 +1397,10 @@ public:
     // a slot that holds nothing gives back its own buffers and its window graphs (their memory is counted in the pool's)
     void kv_trim(int64_t positions) override {
         const core::OnDevice on(m_.dev);
+        if (st_.far && positions <= st_.pooled.front()) {   // the cells go below the front: the magnified pages with them
+            std::string err;
+            (void) st_.far->unmagnify(st_.pooled, m_.kv_pool, err);
+        }
         if (positions <= 0 && !st_.pooled.empty()) {
             if (!sync_chain(st_)) return;
             drop_graphs(st_);

@@ -30,6 +30,7 @@ ElasticArray::~ElasticArray() {
     }
     if (cudaDeviceSynchronize() != cudaSuccess) return;
     for (const Extent& e : extents_) vmm::unmap(base_ + e.off, e.bytes, e.handle);
+    for (const Extent& e : islands_) vmm::unmap(base_ + e.off, e.bytes, e.handle);
     vmm::release_range(base_, reserved_);
 }
 
@@ -151,6 +152,60 @@ uint64_t ElasticArray::front_growth(uint64_t bytes) const {
     return lo < front_ ? front_ - lo : 0;
 }
 
+bool ElasticArray::map_island(uint64_t off, uint64_t n, std::string& err) {
+    out_of_memory_ = false;
+    if (unusable_ || plain_ || !base_ || gran_ == 0) {
+        err = "the array has no virtual memory to map an island";
+        return false;
+    }
+    if (n == 0 || off % gran_ || n % gran_ || off + n > front_) {
+        err = "an island must be whole granules below the front";
+        return false;
+    }
+    for (const Extent& e : islands_)
+        if (off < e.off + e.bytes && e.off < off + n) {
+            err = "the island overlaps another";
+            return false;
+        }
+    const OnDevice on_device(device_);
+    const unsigned long long h = vmm::map(base_ + off, n, &out_of_memory_);
+    if (!h) {
+        unusable_ = !out_of_memory_;
+        err = out_of_memory_ ? "out of device memory for an island" : "an island could not be mapped";
+        return false;
+    }
+    islands_.push_back(Extent{off, n, h});
+    return true;
+}
+
+uint64_t ElasticArray::unmap_island(uint64_t off) {
+    for (size_t i = 0; i < islands_.size(); ++i) {
+        if (islands_[i].off != off) continue;
+        const OnDevice on_device(device_);
+        if (cudaDeviceSynchronize() != cudaSuccess || !vmm::unmap(base_ + islands_[i].off, islands_[i].bytes, islands_[i].handle)) {
+            unusable_ = true;   // its record goes: the range is not mapped again
+            islands_.erase(islands_.begin() + (ptrdiff_t) i);
+            return 0;
+        }
+        const uint64_t n = islands_[i].bytes;
+        islands_.erase(islands_.begin() + (ptrdiff_t) i);
+        return n;
+    }
+    return 0;
+}
+
+uint64_t ElasticArray::drop_islands() {
+    uint64_t n = 0;
+    while (!islands_.empty()) n += unmap_island(islands_.back().off);   // a failed one is dropped from the records too
+    return n;
+}
+
+uint64_t ElasticArray::island_bytes() const {
+    uint64_t n = 0;
+    for (const Extent& e : islands_) n += e.bytes;
+    return n;
+}
+
 bool ElasticArray::restore_front(uint64_t bytes, std::string& err, void* stream) {
     out_of_memory_ = false;
     if (unusable_) {
@@ -158,6 +213,10 @@ bool ElasticArray::restore_front(uint64_t bytes, std::string& err, void* stream)
         return false;
     }
     if (front_growth(bytes) == 0) return true;
+    if (!islands_.empty()) {   // the run maps down over them: the caller drops them first
+        err = "islands lie below the front";
+        return false;
+    }
     const OnDevice on_device(device_);
     const uint64_t lo = bytes / step_ * step_;
     while (front_ > lo) {   // downwards from the front, so what a failed step leaves backed is one run
@@ -205,6 +264,7 @@ void ElasticArray::trim(uint64_t bytes) {
             extents_.pop_back();
         }
     }
+    if (extents_.empty() && !islands_.empty()) drop_islands();   // no run left above them: nothing of theirs is read again
     if (extents_.empty()) {   // nothing is backed: the next grow starts where the trim ends (0 unless a front was released)
         front_ = backed_ = std::min(front_, step_ ? bytes / step_ * step_ : 0);
         return;

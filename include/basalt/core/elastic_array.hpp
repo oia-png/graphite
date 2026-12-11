@@ -35,6 +35,16 @@ public:
     bool restore_front(uint64_t bytes, std::string& err, void* stream = nullptr);
     /// The device bytes restore_front(bytes) would back.
     uint64_t front_growth(uint64_t bytes) const;
+    /// An island: [off, off + n) below front(), backed as an allocation of its own and not cleared (the far tier's
+    /// magnifier fills it). off and n whole granules, clear of the other islands. False with `err`.
+    bool map_island(uint64_t off, uint64_t n, std::string& err);
+    /// The island at `off` given back (the device synchronised first); its bytes (0: none there).
+    uint64_t unmap_island(uint64_t off);
+    /// Every island given back; their bytes.
+    uint64_t drop_islands();
+    uint64_t island_bytes() const;
+    /// The allocation granularity (0 without virtual memory management).
+    uint64_t granule() const { return plain_ ? 0 : gran_; }
     /// False once a new extent's map, clear or release could not be confirmed: the array is not grown or trimmed again.
     bool usable() const { return !unusable_; }
     /// The last ensure failed only because the device lacked the memory (nothing was mapped).
@@ -62,6 +72,7 @@ private:
     bool out_of_memory_ = false;
     bool plain_ = false;   // one cudaMalloc, no virtual memory
     std::vector<Extent> extents_;
+    std::vector<Extent> islands_;   // allocations below front_, outside [front_, backed_)
 };
 
 }  // namespace basalt::core

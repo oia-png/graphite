@@ -109,6 +109,9 @@ void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
     const int64_t cells = positions <= front() ? 0 : positions;
     const std::lock_guard<std::mutex> lk(shared.mu);
     uint64_t freed = 0;
+    if (cells == 0)   // the islands under the front go with the cells
+        for (size_t i = 0; i < arrays_.size(); ++i)
+            if (cell_[i] > 0) freed += arrays_[i]->drop_islands();
     for (size_t i = 0; i < arrays_.size(); ++i) {
         const uint64_t before = arrays_[i]->mapped();
         arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], cell_[i] > 0 ? cells : positions, arrays_[i]->capacity()));
@@ -125,6 +128,7 @@ void PooledKv::drop_cells(SharedKvPool& shared) {
     uint64_t freed = 0;
     for (size_t i = 0; i < arrays_.size(); ++i) {
         if (cell_[i] == 0) continue;
+        freed += arrays_[i]->drop_islands();
         const uint64_t before = arrays_[i]->mapped();
         arrays_[i]->trim(0);
         freed += before - arrays_[i]->mapped();
@@ -151,6 +155,12 @@ bool PooledKv::restore_front(int64_t positions, SharedKvPool& shared, void* stre
     if (arrays_.empty()) return true;
     if (positions < 0) positions = 0;
     const std::lock_guard<std::mutex> lk(shared.mu);
+    {   // the run comes back down over the islands: they go first
+        uint64_t freed = 0;
+        for (size_t i = 0; i < arrays_.size(); ++i)
+            if (cell_[i] > 0) freed += arrays_[i]->drop_islands();
+        shared.pool.give(freed);
+    }
     uint64_t grow = 0;
     for (size_t i = 0; i < arrays_.size(); ++i)
         if (cell_[i] > 0) grow += arrays_[i]->front_growth((uint64_t) positions * cell_[i]);
@@ -176,6 +186,52 @@ bool PooledKv::restore_front(int64_t positions, SharedKvPool& shared, void* stre
     return ok;
 }
 
+bool PooledKv::map_island(int64_t pos, int64_t n, SharedKvPool& shared, bool& refused, std::string& err) {
+    refused = false;
+    if (arrays_.empty() || n <= 0) return true;
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    uint64_t want = 0;
+    for (size_t i = 0; i < arrays_.size(); ++i) want += (uint64_t) n * cell_[i];
+    if (!shared.pool.take(want)) {
+        refused = true;
+        err = "the KV pool has no room for the magnifier's cells";
+        return false;
+    }
+    for (size_t i = 0; i < arrays_.size(); ++i) {
+        if (cell_[i] == 0) continue;
+        if (!arrays_[i]->map_island((uint64_t) pos * cell_[i], (uint64_t) n * cell_[i], err)) {
+            for (size_t j = 0; j < i; ++j)
+                if (cell_[j] > 0) arrays_[j]->unmap_island((uint64_t) pos * cell_[j]);
+            shared.pool.give(want);
+            refused = arrays_[i]->out_of_memory();
+            return false;
+        }
+    }
+    return true;
+}
+
+void PooledKv::unmap_island(int64_t pos, SharedKvPool& shared) {
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    uint64_t freed = 0;
+    for (size_t i = 0; i < arrays_.size(); ++i)
+        if (cell_[i] > 0) freed += arrays_[i]->unmap_island((uint64_t) pos * cell_[i]);
+    shared.pool.give(freed);
+}
+
+void PooledKv::drop_islands(SharedKvPool& shared) {
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    uint64_t freed = 0;
+    for (size_t i = 0; i < arrays_.size(); ++i)
+        if (cell_[i] > 0) freed += arrays_[i]->drop_islands();
+    shared.pool.give(freed);
+}
+
+uint64_t PooledKv::granule() const {
+    for (size_t i = 0; i < arrays_.size(); ++i)
+        if (cell_[i] > 0) return arrays_[i]->granule();
+    return 0;
+}
+
 int64_t PooledKv::front() const {
     int64_t f = 0;
     for (size_t i = 0; i < arrays_.size(); ++i)
@@ -185,14 +241,14 @@ int64_t PooledKv::front() const {
 
 uint64_t PooledKv::backing() const {
     uint64_t n = 0;
-    for (const auto& a : arrays_) n += a->mapped();
+    for (const auto& a : arrays_) n += a->mapped() + a->island_bytes();
     return n;
 }
 
 uint64_t PooledKv::cell_backing() const {
     uint64_t n = 0;
     for (size_t i = 0; i < arrays_.size(); ++i)
-        if (cell_[i] > 0) n += arrays_[i]->mapped();
+        if (cell_[i] > 0) n += arrays_[i]->mapped() + arrays_[i]->island_bytes();
     return n;
 }
 

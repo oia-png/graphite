@@ -83,6 +83,7 @@ int run(int nh, int nkv, int hd, bool boost, int rows, int pages, int splits) {
     cudaMemcpy(part.data(), d_part, part.size() * 4, cudaMemcpyDeviceToHost);
     double worst = 0.0;
     const int G = nh / nkv;
+    std::vector<double> ref_score((size_t) slots, 0.0);   // the probe's reference: each page's share, over rows and heads
     for (int r = 0; r < rows; ++r)
         for (int h = 0; h < nh; ++h) {
             const int kvh = h / G;
@@ -102,6 +103,11 @@ int run(int nh, int nkv, int hd, bool boost, int rows, int pages, int splits) {
                 }
             double l = 0;
             for (auto& x : s) l += (x = std::exp2(x - mx));
+            for (int p = 0; p < pages; ++p) {
+                double sp = 0;
+                for (int i = 0; i < kt::kPage; ++i) sp += s[(size_t) p * kt::kPage + i];
+                ref_score[(size_t) perm[(size_t) p]] += sp / l;
+            }
             // the kernel: its splits' slots merged
             const float* pr = part.data() + ((size_t) r * nh + h) * stride * (hd + 2);
             double M = -1e300;
@@ -122,13 +128,31 @@ int run(int nh, int nkv, int hd, bool boost, int rows, int pages, int splits) {
                 worst = std::max(worst, std::fabs(ka[(size_t) d] / kl - a / l));
             }
         }
+    // the probe: each page alone, its share summed into its slot's score
+    double probe_worst = 0.0;
+    {
+        float* d_ml = dev<float>((size_t) 2 * pages * rows * nh);
+        float* d_score = dev<float>((size_t) slots);
+        cudaMemset(d_score, 0, (size_t) slots * 4);
+        basalt::kernels::KittyPages pk = kp;
+        pk.splits = pages;
+        basalt::kernels::kitty_attn_probe(d_q, rows, nh, nkv, hd, scale_log2, pk, d_ml, d_score, nullptr);
+        std::vector<float> score((size_t) slots);
+        if (cudaMemcpy(score.data(), d_score, score.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            std::printf("probe failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+            return 1;
+        }
+        for (int i = 0; i < slots; ++i) probe_worst = std::max(probe_worst, std::fabs(score[(size_t) i] - ref_score[(size_t) i]) / (rows * nh));
+        cudaFree(d_ml);
+        cudaFree(d_score);
+    }
     cudaFree(d_pool);
     cudaFree(d_list);
     cudaFree(d_q);
     cudaFree(d_part);
-    const bool ok = worst < 6e-3;
-    std::printf("heads %2d/%d width %3d boost %-3s rows %2d pages %d splits %d: largest output error %.2e %s\n", nh, nkv, hd,
-                boost ? "yes" : "no", rows, pages, splits, worst, ok ? "" : "FAIL");
+    const bool ok = worst < 6e-3 && probe_worst < 1e-3;
+    std::printf("heads %2d/%d width %3d boost %-3s rows %2d pages %d splits %d: largest output error %.2e, probe %.2e %s\n", nh, nkv,
+                hd, boost ? "yes" : "no", rows, pages, splits, worst, probe_worst, ok ? "" : "FAIL");
     return ok ? 0 : 1;
 }
 

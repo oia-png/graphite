@@ -320,7 +320,7 @@ kernels::KvInt8 mtp_cells(const SessionState& st) {
 
 void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64_t pos, cudaStream_t s,
               kernels::KvInt8 q8 = {}, kernels::KvFar far_kv = {}, const uint32_t* tree_mask = nullptr,
-              const kernels::KittyPages* kitty = nullptr) {
+              const kernels::KittyPages* kitty = nullptr, FarTier* probe = nullptr, int ai = 0) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
@@ -336,6 +336,7 @@ void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64
     const bool gated = g.attn_gated && on_wg(L.o.type) && !k5;
     kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, m.o.max_context, gated ? nullptr : b.ao, s, b.pos0, q8,
                              gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv, tree_mask, g.head_dim, kitty);
+    if (probe) probe->probe_layer(ai, b.qo, T, s);   // the magnifier's probe: the window's rows score the coded pages
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
     win_attn_out(m, L, T, s, k5);
 }
@@ -564,7 +565,7 @@ kernels::KvInt8 prompt_cells(Model& m, const kernels::KvInt8& q8, int64_t cells,
 // streamed cache's far cells (the chunk's rows are written there and read from the stage; stage_prefetch has run).
 void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64_t pos, cudaStream_t s,
                 kernels::KvInt8 q8 = {}, bool cells_only = false, kernels::KvFar far_kv = {},
-                const kernels::KittyPages* kitty = nullptr) {
+                const kernels::KittyPages* kitty = nullptr, FarTier* probe = nullptr, int ai = 0) {
     const Geometry& g = m.g;
     ChunkScratch& b = m.cs;
     const int H = g.n_embd, AQ = g.n_head * g.head_dim;
@@ -645,6 +646,7 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
     kernels::gqa_prompt_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, prompt_cells(m, q8, pos + T, s), b.attn_split,
                              kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits), stage_far(m, far_kv, pos, T, s),
                              g.head_dim, kitty, kitty ? b.attn_split : nullptr, FarTier::kPromptRows);
+    if (probe) probe->probe_layer(ai, b.qo, T, s);   // the magnifier's probe: the chunk's last rows score the coded pages
     if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
     if (!g.attn_gated) {   // plain attention: the output rows as they are
         chunk_residual(m, L.o, b.ao, AQ, T, s);
@@ -871,7 +873,8 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
         } else {
             const int ai = m.attn_index[(size_t) il];
             win_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], st.far_kv[(size_t) ai],
-                     tree ? tree->mask : nullptr, st.far ? st.far->pages(ai) : nullptr);
+                     tree ? tree->mask : nullptr, st.far ? st.far->pages(ai) : nullptr,
+                     st.far && st.far->probing() ? st.far.get() : nullptr, ai);
         }
         win_ffn(m, L, T, s);
     }, s);
@@ -906,6 +909,13 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     // a one-row window writes the other state buffer (st.alt_ready); the graph is the one of the buffer in use
     st.alt_ready = T == 1 && st.gdn_alt != nullptr;
     st.rec_row = 0;   // a lone window's GDN rows from the window scratch's first row
+    // the magnifier's probe runs in a window launched as it is, outside the graphs (its page count is the host's)
+    if (st.far && st.far->probe_due() && !m.split) {
+        st.far->set_probe(true);
+        window_body(m, st, T, pos, tree);
+        st.far->set_probe(false);
+        return cuda_ok("dense window", err);
+    }
     cudaGraphExec_t& wg = (tree ? st.tree_wg : st.wg)[st.gdn != st.gdn_first ? 1 : 0][T];
     if (wg) {
         if (const cudaError_t e = core::window_sync::timed_graph_launch(wg, s); e != cudaSuccess) return cuda_fail("dense window graph", e);
@@ -1230,7 +1240,7 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
         } else {
             const int ai = m.attn_index[(size_t) il];
             chunk_attn(m, L, st.kc[(size_t) ai], st.vc[(size_t) ai], T, pos, s, st.kq[(size_t) ai], unread, st.far_kv[(size_t) ai],
-                       st.far ? st.far->pages(ai) : nullptr);
+                       st.far ? st.far->pages(ai) : nullptr, st.far && st.far->probing() ? st.far.get() : nullptr, ai);
             if (!unread) prefetch_from(il + 1);
         }
         if (unread) break;
