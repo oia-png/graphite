@@ -1,0 +1,314 @@
+// src/front/engine.cpp - the native front's engine client (include/basalt/front/engine.hpp).
+#include "basalt/front/engine.hpp"
+
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/process.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+
+namespace basalt::front {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+std::vector<std::string> split_ws(const std::string& s) {
+    std::vector<std::string> out;
+    std::istringstream in(s);
+    std::string w;
+    while (in >> w) out.push_back(w);
+    return out;
+}
+
+bool starts(const std::string& s, const char* p) { return s.rfind(p, 0) == 0; }
+
+// the engine's last error lines in its log (an engine that died before READY says why there)
+std::string last_error(const std::string& log_path) {
+    std::ifstream f(log_path, std::ios::binary);
+    if (!f) return {};
+    std::string line, last, last_err;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        last = line;
+        if (line.find("error") != std::string::npos) last_err = line;
+    }
+    return last_err.empty() ? last : last_err;
+}
+
+// a request's fault (HTTP 400) rather than the engine's (500)
+bool request_error(const std::string& e) {
+    static const char* prefixes[] = {"prompt (", "bad request:", "sampling ", "logit_bias:", "grammar:", "ppl:", "context_overflow",
+                                     "context_no_room", "a token id is outside the vocabulary",
+                                     "this engine was started without --vision", "the prompt cannot end in an image"};
+    for (const char* p : prefixes)
+        if (starts(e, p)) return true;
+    return false;
+}
+
+}  // namespace
+
+Engine::~Engine() { close(5000); }
+
+bool Engine::start(const std::string& exe, const std::vector<std::string>& args, const std::string& log_path, std::string& err,
+                   int ready_s) {
+    auto* pc = new platform::PipedChild();
+    std::vector<std::string> argv{exe, "--serve"};
+    argv.insert(argv.end(), args.begin(), args.end());
+    if (!platform::spawn_piped(argv, log_path, *pc, err)) {
+        delete pc;
+        err = "the engine could not be started: " + err;
+        return false;
+    }
+    proc_ = pc;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        eof_ = false;
+        lines_.clear();
+    }
+    pump_ = std::thread([this] { pump(); });
+    const auto deadline = Clock::now() + std::chrono::seconds(ready_s);
+    while (true) {
+        const int left = (int) std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        if (left <= 0) {
+            err = "the engine did not report READY within " + std::to_string(ready_s) + " s";
+            close(1000);
+            return false;
+        }
+        std::string line;
+        bool eof = false;
+        if (!next_line(line, left, eof)) {
+            if (eof) {
+                const std::string why = last_error(log_path);
+                err = why.empty() ? "the engine exited before it was ready" : why;
+                close(1000);
+                return false;
+            }
+            continue;
+        }
+        if (starts(line, "INFO ")) {
+            const auto f = split_ws(line);
+            for (size_t i = 1; i < f.size(); ++i) {
+                const size_t eq = f[i].find('=');
+                if (eq != std::string::npos) info_[f[i].substr(0, eq)] = f[i].substr(eq + 1);
+            }
+        } else if (starts(line, "READY")) {
+            const auto f = split_ws(line);
+            context_ = f.size() > 1 ? std::atoll(f[1].c_str()) : 0;
+            for (size_t i = 2; i < f.size(); ++i) can_stop_ = can_stop_ || f[i] == "stop";
+            return context_ > 0;
+        }
+    }
+}
+
+bool Engine::alive() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return proc_ != nullptr && !eof_;
+}
+
+std::vector<int32_t> Engine::eos_ids() const {
+    std::vector<int32_t> out;
+    const std::string s = info_.get_string("eos_ids");
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t j = s.find(',', i);
+        if (j == std::string::npos) j = s.size();
+        if (j > i) out.push_back((int32_t) std::atol(s.substr(i, j - i).c_str()));
+        i = j + 1;
+    }
+    return out;
+}
+
+void Engine::pump() {
+    auto* pc = static_cast<platform::PipedChild*>(proc_);
+    std::string buf;
+    char tmp[65536];
+    while (true) {
+        const int64_t n = platform::pipe_read(pc->out_fd, tmp, sizeof tmp);
+        if (n <= 0) break;
+        buf.append(tmp, (size_t) n);
+        size_t start = 0;
+        std::vector<std::string> got;
+        while (true) {
+            const size_t nl = buf.find('\n', start);
+            if (nl == std::string::npos) break;
+            std::string line = buf.substr(start, nl - start);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            got.push_back(std::move(line));
+            start = nl + 1;
+        }
+        buf.erase(0, start);
+        if (!got.empty()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& l : got)
+                if (!starts(l, "CONV ") && !starts(l, "REUSED ")) lines_.push_back(std::move(l));   // figures, not replies
+            cv_.notify_all();
+        }
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    eof_ = true;
+    cv_.notify_all();
+}
+
+bool Engine::next_line(std::string& line, int timeout_ms, bool& eof) {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait_for(lk, std::chrono::milliseconds(std::max(0, timeout_ms)), [&] { return !lines_.empty() || eof_; });
+    if (!lines_.empty()) {
+        line = std::move(lines_.front());
+        lines_.pop_front();
+        eof = false;
+        return true;
+    }
+    eof = eof_;
+    return false;
+}
+
+bool Engine::send_line(const std::string& s) {
+    auto* pc = static_cast<platform::PipedChild*>(proc_);
+    if (!pc) return false;
+    std::lock_guard<std::mutex> lk(write_mu_);
+    return platform::pipe_write_all(pc->in_fd, s.data(), s.size());
+}
+
+bool Engine::generate(const GenRequest& r, const std::function<bool(const GenEvent&)>& on_event, GenDone& done, std::string& err,
+                      bool& err_request, double beat_s, double silence_s) {
+    err_request = false;
+    if (!alive()) {
+        err = "the engine is unavailable";
+        return false;
+    }
+    {   // lines left from an earlier request (a drained one) are not this one's
+        std::lock_guard<std::mutex> lk(mu_);
+        lines_.clear();
+    }
+    std::string keys;
+    for (const auto& [k, v] : r.keys) keys += " " + k + "=" + v;
+    std::string head;
+    if (r.use_text) {
+        std::string plain;
+        for (const auto& [a, b] : r.plain) plain += (plain.empty() ? " plain=" : ",") + std::to_string(a) + ":" + std::to_string(b);
+        head = "GENT " + std::to_string(r.max_new) + keys + (r.clip ? " clip=1" : "") + " " + std::to_string(r.text.size()) + plain + "\n";
+        if (!send_line(head + r.text)) {
+            err = "the engine is gone";
+            return false;
+        }
+    } else {
+        std::string ids;
+        for (size_t i = 0; i < r.ids.size(); ++i) ids += (i ? "," : "") + std::to_string(r.ids[i]);
+        if (!send_line("GEN " + std::to_string(r.max_new) + keys + " " + ids + "\n")) {
+            err = "the engine is gone";
+            return false;
+        }
+    }
+    auto heard = Clock::now(), beat = heard;
+    bool stopped = false;
+    GenEvent lp;   // a P line waits for its T line
+    bool have_lp = false;
+    const auto stop = [&]() {
+        if (!stopped) send_line("STOP\n");
+        stopped = true;
+    };
+    while (true) {
+        std::string line;
+        bool eof = false;
+        if (!next_line(line, 500, eof)) {
+            if (eof) {
+                err = "the engine died during the request";
+                return false;
+            }
+            const double quiet = std::chrono::duration<double>(Clock::now() - heard).count();
+            if (silence_s > 0 && quiet > silence_s) {
+                err = "the engine said nothing for " + std::to_string((int) quiet) + " s during the request";
+                return false;
+            }
+            if (!stopped && std::chrono::duration<double>(Clock::now() - beat).count() >= beat_s) {
+                beat = Clock::now();
+                GenEvent e;
+                e.kind = GenEvent::Kind::Heartbeat;
+                if (!on_event(e)) stop();
+            }
+            continue;
+        }
+        heard = beat = Clock::now();
+        if (starts(line, "DONE")) {
+            const auto f = split_ws(line);
+            done = GenDone{};
+            done.fields = f;
+            const auto num = [&](size_t i) { return i < f.size() ? std::atoll(f[i].c_str()) : 0LL; };
+            const auto dbl = [&](size_t i) { return i < f.size() ? std::atof(f[i].c_str()) : 0.0; };
+            done.generated = num(1);
+            done.prompt = num(2);
+            done.prompt_ms = dbl(3);
+            done.decode_ms = dbl(4);
+            done.finish = f.size() > 5 ? f[5] : "";
+            done.drafts_accepted = num(6);
+            done.drafts_offered = num(7);
+            done.reused = num(8);
+            done.windows = num(16);
+            return true;
+        }
+        if (starts(line, "ERR")) {
+            err = line.size() > 4 ? line.substr(4) : "the engine failed";
+            err_request = request_error(err);
+            return false;
+        }
+        if (stopped) continue;   // after STOP only DONE matters
+        GenEvent e;
+        if (starts(line, "P ")) {
+            const auto f = split_ws(line);
+            lp = GenEvent{};
+            lp.has_logprob = f.size() >= 3;
+            if (lp.has_logprob) lp.logprob = std::atof(f[2].c_str());
+            for (size_t i = 3; i < f.size(); ++i) {
+                const size_t c = f[i].find(':');
+                if (c != std::string::npos) lp.top.emplace_back((int32_t) std::atol(f[i].substr(0, c).c_str()), std::atof(f[i].substr(c + 1).c_str()));
+            }
+            have_lp = true;
+            continue;
+        }
+        if (starts(line, "T ")) {
+            e = have_lp ? lp : GenEvent{};
+            have_lp = false;
+            e.kind = GenEvent::Kind::Token;
+            e.a = std::atoll(line.c_str() + 2);
+        } else if (starts(line, "PT ")) {
+            const auto f = split_ws(line);
+            e.kind = GenEvent::Kind::Counted;
+            e.a = f.size() > 1 ? std::atoll(f[1].c_str()) : 0;
+            e.b = f.size() > 2 ? std::atoll(f[2].c_str()) : 0;
+        } else if (starts(line, "PP ") || starts(line, "PL ")) {
+            const auto f = split_ws(line);
+            e.kind = GenEvent::Kind::Progress;
+            e.a = f.size() > 1 ? std::atoll(f[1].c_str()) : 0;
+            e.b = f.size() > 2 ? std::atoll(f[2].c_str()) : 0;
+            e.rate = f.size() > 4 ? std::atof(f[4].c_str()) : 0.0;
+        } else if (starts(line, "RESUME ")) {
+            e.kind = GenEvent::Kind::Resume;
+            e.a = std::atoll(line.c_str() + 7);
+        } else {
+            continue;   // INFO, VRAM, console figures: not this request's
+        }
+        if (!on_event(e)) stop();
+    }
+}
+
+void Engine::close(int wait_ms) {
+    auto* pc = static_cast<platform::PipedChild*>(proc_);
+    if (!pc) return;
+    send_line("QUIT\n");
+    if (platform::child_wait(pc->child, wait_ms) < 0) {
+        platform::child_terminate(pc->child);
+        platform::child_wait(pc->child, 5000);
+    }
+    platform::close_fd(pc->in_fd);
+    platform::close_fd(pc->out_fd);
+    if (pump_.joinable()) pump_.join();
+    platform::child_close(pc->child);
+    delete pc;
+    proc_ = nullptr;
+}
+
+}  // namespace basalt::front

@@ -1,0 +1,62 @@
+// include/basalt/front/server.hpp - the native front's server (docs/design/native-front.md), phase 0/1: one model's
+// engine child, its tokenizer and chat template, and the routes /health, /v1/models, /tokenize, /detokenize,
+// /apply-template and /v1/completions (stream or not). Requests run one at a time on the solo engine.
+#pragma once
+
+#include "basalt/front/engine.hpp"
+#include "basalt/front/http.hpp"
+#include "basalt/front/jinja.hpp"
+#include "basalt/front/json.hpp"
+#include "basalt/front/tokens.hpp"
+
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace basalt::front {
+
+struct FrontConfig {
+    std::string pack;                 ///< the model's .basalt (or companion pack of a GGUF)
+    std::string alias;                ///< the model's name in the API
+    std::string engine_exe;           ///< basalt.exe
+    std::vector<std::string> engine_args;   ///< after --serve (--model is added from `pack`)
+    std::string engine_log;           ///< the engine's stderr
+    std::string host = "127.0.0.1";
+    int port = 8080;
+    std::string api_key;              ///< empty: none
+};
+
+class Front {
+public:
+    /// Loads the tokenizer and template, starts the engine; false with `err`.
+    bool start(const FrontConfig& cfg, std::string& err);
+    /// Serves HTTP until stop().
+    bool serve(std::string& err);
+    void stop();
+
+    /// The routes, for tests and for a server that embeds the front.
+    void handle(const http::Request& req, http::Response& res);
+
+private:
+    void json_reply(http::Response& res, int status, const Json& body);
+    void error_reply(http::Response& res, int status, const std::string& message, const char* type = "invalid_request_error");
+    void completions(const http::Request& req, http::Response& res, const Json& body);
+    void apply_template(http::Response& res, const Json& body);
+    bool render(const Json& body, std::string& prompt, std::string& err);
+
+    FrontConfig cfg_;
+    Engine engine_;
+    Vocab vocab_;
+    jinja::Template tmpl_;
+    std::string bos_text_, eos_text_;
+    std::vector<int32_t> eos_ids_;
+    std::mutex gen_mu_;   // the solo engine runs one request at a time
+    http::Server server_;
+};
+
+/// The OpenAI chat request's messages and tools as the chat templates take them (serve/frontend.py
+/// openai_to_messages): developer as system, tool results with _call_id, calls as {function: {name, arguments as an
+/// object}, _call_id}, flat tools; and the template keywords (enable_thinking passed only when off). False with `err`.
+bool openai_to_template(const Json& req, Json& messages, Json& tools, Json& kwargs, std::string& err);
+
+}  // namespace basalt::front

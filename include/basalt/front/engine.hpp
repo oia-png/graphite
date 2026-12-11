@@ -1,0 +1,96 @@
+// include/basalt/front/engine.hpp - the native front's engine client (docs/design/native-front.md): one engine child
+// (`basalt --serve <args>`) driven over its stdin/stdout line protocol (src/program/serve/protocol.cpp, commands.cpp;
+// the protocol's summary is at the head of serve/engine/process.py): start and READY, the INFO facts, a solo request
+// (GENT with the text, or GEN with token ids) and its events, STOP, QUIT.
+#pragma once
+
+#include "basalt/front/json.hpp"
+
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace basalt::front {
+
+/// One request: the prompt as text (the engine tokenizes it; `plain` byte spans stay text) or as token ids.
+struct GenRequest {
+    std::string text;
+    std::vector<std::pair<size_t, size_t>> plain;
+    std::vector<int32_t> ids;
+    bool use_text = true;
+    int64_t max_new = 0;
+    bool clip = false;   ///< cut max_new to the room the context leaves
+    /// Sampling and request keys as the engine reads them (request_parse.cpp): temperature, top_p, top_k, min_p,
+    /// seed, penalty_*, logit_bias, grammar, gprompt, logprobs, ... Values are written as they are.
+    std::vector<std::pair<std::string, std::string>> keys;
+};
+
+/// The run's figures from its DONE line.
+struct GenDone {
+    int64_t generated = 0, prompt = 0, reused = 0;
+    double prompt_ms = 0, decode_ms = 0;
+    std::string finish;
+    int64_t drafts_accepted = 0, drafts_offered = 0, windows = 0;
+    std::vector<std::string> fields;   ///< every field as sent
+};
+
+struct GenEvent {
+    enum class Kind { Counted, Progress, Resume, Token, Heartbeat } kind = Kind::Heartbeat;
+    int64_t a = 0, b = 0;   ///< Counted: prompt tokens, max_new; Progress: read, total; Resume: reused; Token: id
+    double rate = 0;        ///< Progress: tok/s
+    /// Token with logprobs: the pick's log probability and the alternatives (id, logprob).
+    bool has_logprob = false;
+    double logprob = 0;
+    std::vector<std::pair<int32_t, double>> top;
+};
+
+class Engine {
+public:
+    Engine() = default;
+    ~Engine();
+    Engine(const Engine&) = delete;
+    Engine& operator=(const Engine&) = delete;
+
+    /// Starts `exe --serve args...`, its stderr into `log_path`, and waits up to `ready_s` for READY. False with `err`
+    /// (the engine's own last error line when it left one).
+    bool start(const std::string& exe, const std::vector<std::string>& args, const std::string& log_path, std::string& err,
+               int ready_s = 900);
+    bool alive() const;
+    int64_t context() const { return context_; }
+    bool can_stop() const { return can_stop_; }
+    /// The INFO facts (k=v of every INFO line before READY), as strings.
+    const Json& info() const { return info_; }
+    std::vector<int32_t> eos_ids() const;
+
+    /// Runs one solo request: `on_event` gets each event (a heartbeat every `beat_s` seconds of quiet); returning
+    /// false stops the request (STOP, then the lines up to DONE are drained). False with `err` on ERR, a dead engine
+    /// or silence; `err_request` tells a client's fault (the prompt does not fit) from an engine failure.
+    bool generate(const GenRequest& r, const std::function<bool(const GenEvent&)>& on_event, GenDone& done, std::string& err,
+                  bool& err_request, double beat_s = 10.0, double silence_s = 300.0);
+    /// QUIT, then a wait, then a kill.
+    void close(int wait_ms = 20000);
+
+private:
+    bool send_line(const std::string& s);
+    // the next stdout line, waiting at most timeout_ms; false at the timeout; `eof` when the engine is gone
+    bool next_line(std::string& line, int timeout_ms, bool& eof);
+    void pump();
+
+    void* proc_ = nullptr;   // platform::PipedChild
+    std::thread pump_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::string> lines_;
+    bool eof_ = false;
+    int64_t context_ = 0;
+    bool can_stop_ = false;
+    Json info_ = Json::object();
+    std::mutex write_mu_;
+};
+
+}  // namespace basalt::front

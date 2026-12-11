@@ -452,9 +452,12 @@ if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_LLAMA OR BASALT
 # The shared dense stack (gated or plain attention, GDN layers, dense FFN or routed experts): the Qwen3.5 family and the
 # Llama-like decoders run on it
 # the native front (docs/design/native-front.md): JSON, HTTP, chat templates, the engine client, the APIs
-add_library(front STATIC src/front/json.cpp src/front/jinja.cpp)
+add_library(front STATIC src/front/json.cpp src/front/jinja.cpp src/front/http.cpp src/front/engine.cpp src/front/tokens.cpp src/front/server.cpp)
 target_include_directories(front PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(front PUBLIC warnings)
+target_link_libraries(front PUBLIC core tokenizer platform warnings)
+if(WIN32)
+  target_link_libraries(front PUBLIC ws2_32)
+endif()
 
 add_library(dense STATIC src/dense/model.cpp src/dense/forward.cpp src/dense/session.cpp src/dense/stage.cpp src/dense/far_tier.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
@@ -2291,6 +2294,8 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME kitty_test COMMAND kitty_test)
   add_executable(front_json_test tests/front/json_test.cpp)
   add_executable(front_jinja_render tests/front/jinja_render.cpp)
+  add_executable(front_serve tests/front/front_serve.cpp)
+  target_link_libraries(front_serve PRIVATE front warnings)
   target_link_libraries(front_jinja_render PRIVATE front core warnings)
   target_link_libraries(front_json_test PRIVATE front warnings)
   basalt_cpu_test(NAME front_json_test COMMAND front_json_test)
