@@ -130,6 +130,10 @@ struct CommonOptions {
     /// --draft-table FILE: a Markov table of the model's own text whose walks are the drafts (the decoder family;
     /// tools/markov_table.py; empty: none).
     std::string draft_table;
+    /// --draft-gru FILE: a GRU drafter of the model (src/spec/gru_train.cu) whose chain from the model's own state is the
+    /// drafts (the decoder family; empty: none). --draft-gru-floor P: its chain stops under this probability (0.2).
+    std::string draft_gru;
+    float draft_gru_floor = 0.2f;
     /// --reproducible: the decisions that otherwise follow measured times (the draft policy's window costs, the batch
     /// rounds' arms, the adaptive tier's steps, the prompt split's cut, the link speed the expert split plans with) use
     /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.

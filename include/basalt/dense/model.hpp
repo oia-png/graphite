@@ -130,6 +130,7 @@ class Model;
 }  // namespace basalt::dense
 namespace basalt::spec {
 class MarkovTable;
+class GruDrafter;
 }  // namespace basalt::spec
 namespace basalt::dense {
 
@@ -149,6 +150,10 @@ struct Options {
     Model* draft_model = nullptr;
     /// A Markov table of the model's own text (spec::MarkovTable) whose walks are the drafts when there is no draft model.
     const spec::MarkovTable* markov = nullptr;
+    /// A GRU drafter (spec::GruDrafter): its chain from the final hidden row that picked the bonus token, and that
+    /// token, is the drafts (before a Markov table; not with a draft model or a drafter of the pack's own).
+    const spec::GruDrafter* gru = nullptr;
+    float gru_floor = 0.2f;   ///< the chain stops at the first draft under this probability
     uint64_t host_embedding_bytes = 0;  ///< the token embedding the adapter keeps in page-locked RAM (a row lookup per token)
     uint64_t gpu_weight_bytes = 0;      ///< the weights the adapter put on the main card (its "GiB on the GPU" load figure, no KV cache)
     bool vision = false;                ///< requests may carry images

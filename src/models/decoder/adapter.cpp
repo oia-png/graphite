@@ -20,6 +20,7 @@
 #include "basalt/program/glm_forms.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/program/qwen_forms.hpp"
+#include "basalt/spec/gru_drafter.hpp"
 #include "basalt/spec/markov_table.hpp"
 
 #include <cuda_runtime.h>
@@ -277,6 +278,21 @@ private:
             basalt::log::info("basalt decoder", "Markov table %s: orders 1-%d, its walks are the drafts", req.draft_table.c_str(),
                               markov_.max_order());
         }
+        if (!req.draft_gru.empty() && !draft_) {
+            if (!gru_.load(req.draft_gru, err)) {
+                err = "decoder: --draft-gru: " + err;
+                return false;
+            }
+            if (gru_.n_embd() != g.n_embd || gru_.max_token() >= g.n_vocab) {
+                err = "decoder: --draft-gru " + req.draft_gru + " was trained for another model (width " +
+                      std::to_string(gru_.n_embd()) + ", this one " + std::to_string(g.n_embd) + ")";
+                return false;
+            }
+            o.gru = &gru_;
+            o.gru_floor = req.draft_gru_floor;
+            basalt::log::info("basalt decoder", "GRU drafter %s: %d entries, its chains are the drafts (floor %.2f)",
+                              req.draft_gru.c_str(), gru_.vocab(), (double) req.draft_gru_floor);
+        }
         if (draft_) o.sessions = 1;
         o.arch = arch_;
         o.kv_pool = req.kv_pool && !as_draft_;   // a draft model's sessions keep their own cells
@@ -533,6 +549,7 @@ private:
     dense::ModelPtr model_;
     std::unique_ptr<Loaded> draft_;     // the draft model (--draft-model), or null
     spec::MarkovTable markov_;          // the Markov table (--draft-table), empty without one
+    spec::GruDrafter gru_;              // the GRU drafter (--draft-gru), not loaded without one
     bool as_draft_ = false;             // this is a draft model: its sessions keep their own cells
     std::map<std::string, TensorInfo> tensors_;
     core::LoadPlan reads_;
@@ -601,6 +618,8 @@ public:
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
         else if (a == "--draft-model") o.draft_model = args.next("--draft-model");
         else if (a == "--draft-table") o.draft_table = args.next("--draft-table");
+        else if (a == "--draft-gru") o.draft_gru = args.next("--draft-gru");
+        else if (a == "--draft-gru-floor") o.draft_gru_floor = (float) std::atof(args.next("--draft-gru-floor"));
         else return false;
         return true;
     }
@@ -621,7 +640,7 @@ public:
     // (--suffix-draft, on by default)
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
-        return o.suffix_draft > 0 || !o.draft_model.empty() || !o.draft_table.empty() ? kLookupWindow : 0;
+        return o.suffix_draft > 0 || !o.draft_model.empty() || !o.draft_table.empty() || !o.draft_gru.empty() ? kLookupWindow : 0;
     }
 
 private:

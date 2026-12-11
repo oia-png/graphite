@@ -453,7 +453,7 @@ if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_LLAMA OR BASALT
 # Llama-like decoders run on it
 add_library(dense STATIC src/dense/model.cpp src/dense/forward.cpp src/dense/session.cpp src/dense/stage.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
-target_link_libraries(dense PUBLIC model kernels window_gemm mmq prefill_fp4 prefill_fp8 spec core warnings ${_gpu_runtime_target})
+target_link_libraries(dense PUBLIC model kernels window_gemm mmq prefill_fp4 prefill_fp8 spec spec_gru core warnings ${_gpu_runtime_target})
 endif()
 
 if(BASALT_MODEL_LLAMA OR BASALT_MODEL_QWEN2 OR BASALT_MODEL_QWEN3)
@@ -2275,6 +2275,12 @@ endif()
 # speculation components that need no GPU.
 add_library(spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp src/spec/markov_table.cpp)
 target_include_directories(spec PUBLIC include)
+# the GRU drafter's chain on the GPU (the engine's --draft-gru) and its trainer, a tool beside the engine
+add_library(spec_gru STATIC src/spec/gru_drafter.cu)
+target_include_directories(spec_gru PUBLIC include)
+target_link_libraries(spec_gru PUBLIC warnings ${_gpu_runtime_target})
+add_executable(gru_train src/spec/gru_train.cu)
+target_link_libraries(gru_train PRIVATE kernels artifact warnings ${_gpu_runtime_target} ${_gpu_blas_target})
 if(BUILD_TESTING)
   add_executable(spec_tests
     tests/spec/spec_suite_main.cpp

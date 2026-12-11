@@ -5,6 +5,7 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/spec/gru_drafter.hpp"
 #include "basalt/spec/markov_table.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -49,12 +50,15 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     }
     // the drafter's state, the logits and the picks on the card that holds layer 0
     const bool head = m.lb == 0, mtp = head && m.o.drafter == Drafter::Mtp, block = head && m.o.drafter == Drafter::Block;
+    // a GRU drafter reads the window's normed rows and keeps the one before the next anchor
+    const bool gru = head && !mtp && !block && m.o.gru != nullptr && m.o.draft_model == nullptr;
     size_t blockbytes = 0;
     if (block) {
         const BlockDrafter& bd = m.w.dflash;
         blockbytes = bd.layers.size() * 2 * (size_t) (bd.window + 256) * bd.n_kv * bd.head_dim * 2 +
                       (size_t) kWindow * (g.n_embd * 4 + 16) + 64 * 256;
     }
+    if (gru) blockbytes += ((size_t) (kWindow + 1) * g.n_embd * 4 + 255) / 256 * 256 + 512;
     // with the KV pool the arena holds no cells: each cache reserves the whole context's range and maps it as it is used
     const bool pooled = m.o.kv_pool;
     const bool alt = !pooled || m.sessions_made++ == 0;
@@ -160,6 +164,14 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         }
         q8.cs = st.pooled.stride();   // (the fp16 caches' too)
         st.kq.push_back(q8);
+    }
+    if (gru) {
+        st.hid = st.arena.take<float>((size_t) kWindow * g.n_embd);
+        st.tail = st.arena.take<float>(g.n_embd);
+        if (!st.tail) {
+            err = "the GRU drafter's rows do not fit the session";
+            return false;
+        }
     }
     if (mtp) {
         st.mtp_kc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
@@ -296,11 +308,12 @@ public:
     }
 
     int max_window() const override {
-        return block_ || drafter_ || dsess_ || m_.o.markov || m_.o.lookup ? std::clamp(m_.o.spec, 1, kWindow) : 1;
+        return block_ || drafter_ || dsess_ || m_.o.markov || m_.o.gru || m_.o.lookup ? std::clamp(m_.o.spec, 1, kWindow) : 1;
     }
 
     bool copy_drafts() const override { return max_window() > 1; }
-    bool drafts_cost_passes() const override { return dsess_ != nullptr; }
+    // a draft model's drafts cost a pass each and the GRU's chain a little: a long lookup match goes before them
+    bool drafts_cost_passes() const override { return dsess_ != nullptr || gru_drafts(); }
     MtpHist* hist_out_ = nullptr;   // set by a batched settle: the drafter's history is collected here, not run
 
     // The block drafter's width for n drafts: its own block, or wider (up to the window) right after a window that kept
@@ -318,6 +331,25 @@ public:
             Result r = draft_model_begin(anchor, pos, n);
             if (launch_hook_) (*launch_hook_)();   // the drafts are made: the window's tokens may go out
             return r;
+        }
+        if (gru_drafts()) {   // the GRU's chain on the card from the row before the anchor (settle keeps it)
+            draft_ids_.clear();
+            draft_conf_.clear();
+            if (Result s = settle(pos); !s.ok()) return s;
+            n = std::clamp(n, 1, max_window() - 1);
+            n = (int) std::min<int64_t>(n, m_.o.max_context - pos - 1);
+            if (n >= 1 && st_.tail_cell == pos - 1) {
+                m_.o.gru->draft(st_.tail, anchor, n, m_.o.gru_floor, st_.stream);
+                if (cudaStreamSynchronize(st_.stream) != cudaSuccess)
+                    return fail(m_.o.arch + ": the GRU drafter: " + cudaGetErrorString(cudaGetLastError()));
+                draft_ids_.resize((size_t) n);
+                draft_conf_.resize((size_t) n);
+                const int got = m_.o.gru->read(draft_ids_.data(), draft_conf_.data(), n);
+                draft_ids_.resize((size_t) got);
+                draft_conf_.resize((size_t) got);
+            }
+            n_draft_ = (int) draft_ids_.size();
+            return {};
         }
         if (markov_drafts()) {   // a walk of the Markov table, on the host
             draft_ids_.clear();
@@ -611,7 +643,7 @@ public:
     }
 
     Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
-        if (dsess_ || markov_drafts()) {
+        if (dsess_ || markov_drafts() || gru_drafts()) {
             n = std::min(n_draft_, max_n);
             for (int i = 0; i < n; ++i) {
                 ids[i] = draft_ids_[(size_t) i];
@@ -1285,7 +1317,8 @@ public:
     // The tokens this session holds at their positions, for the draft model (Options::draft_model): a write at pos drops
     // what was held past it; null tokens are rows it cannot be fed (-1).
     // a Markov table drafts when the model has no drafter of its own and no draft model
-    bool markov_drafts() const { return m_.o.markov != nullptr && !dsess_ && !drafter_ && !block_; }
+    bool markov_drafts() const { return m_.o.markov != nullptr && !gru_drafts() && !dsess_ && !drafter_ && !block_; }
+    bool gru_drafts() const { return m_.o.gru != nullptr && st_.hid != nullptr && !dsess_ && !drafter_ && !block_; }
     void note_tokens(const int32_t* t, int n, int64_t pos) {
         if ((!dsess_ && !markov_drafts()) || n <= 0 || pos < 0) return;
         hist_.resize((size_t) pos, -1);
@@ -1570,6 +1603,7 @@ private:
         // back to any earlier position: its cells from there on are written again. The others keep a prefix of the last
         // window only, the state of which the window left.
         if (n < 0 && m_.n_gdn == 0 && !drafter_ && !block_ && !m_.split) {
+            st_.tail_cell = -1;   // the GRU drafter's row is not the one before the position now
             st_.alt_ready = false;
             st_.state_written = false;
             return {};
@@ -1615,6 +1649,11 @@ private:
         if (block_ && n > 0) {   // the kept rows become the block drafter's context
             std::string err;
             if (!block_ctx_window(m_, st_, (int) n, pend_pos_, err)) return fail(err);
+        }
+        if (gru_drafts() && n > 0) {   // the last kept row picked the token at pos: the GRU's next input
+            cudaMemcpyAsync(st_.tail, st_.hid + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * sizeof(float),
+                            cudaMemcpyDeviceToDevice, st_.stream);
+            st_.tail_cell = pend_pos_ + n - 1;
         }
         if (drafter_ && n > 0 && hist_out_ != nullptr) {   // the batched settle runs the history for several sessions at once
             *hist_out_ = {&st_, (int) n, pend_pos_, st_.tail_cell == pend_pos_ - 1};

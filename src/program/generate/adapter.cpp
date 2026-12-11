@@ -458,6 +458,8 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.draft = o.spec >= 2 && o.spec_oracle.empty();
         lreq.draft_model = o.draft_model;
         lreq.draft_table = o.draft_table;
+        lreq.draft_gru = o.draft_gru;
+        lreq.draft_gru_floor = o.draft_gru_floor;
         lreq.drafter_device = o.drafter_device;
         lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
         lreq.draft_experts = o.draft_experts;
