@@ -454,6 +454,7 @@ struct Seq {
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);   // each epoch line as it ends, into a pipe or log too (MSVC has no line buffering)
     std::string dump, index, gguf, out;
     int vocab_n = 8192, R = 512, K = 8, epochs = 14, use_taps = 1, attn_layer = -1, accum = 4;
     float lr = 2e-3f, dropout = 0.3f, wd = 0.1f;

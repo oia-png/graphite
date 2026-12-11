@@ -7,6 +7,7 @@
 // back in the Hugging Face order once the weights have landed, which is exact for every quant type (blocks run along a
 // row). Llama 3's rope_freqs divide the pairs' frequencies.
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_file.hpp"
@@ -681,6 +682,7 @@ public:
         else if (a == "--kv-magnifier-cells") o.kv_magnifier = std::max(0LL, std::atoll(args.next("--kv-magnifier-cells")));
         else if (a == "--kv-archive-dir") o.kv_archive_dir = args.next("--kv-archive-dir");
         else if (a == "--draft-gru-floor") o.draft_gru_floor = (float) std::atof(args.next("--draft-gru-floor"));
+        else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");   // a line per verify window
         else return false;
         return true;
     }

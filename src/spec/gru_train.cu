@@ -5,6 +5,8 @@
 //   gru_train --dump hidden.bin --index hidden_index.bin --gguf MODEL.gguf --out MODEL.bgru
 //             [--vocab 8192] [--rank 512] [--steps 8] [--epochs 8] [--batch 512] [--lr 2e-3] [--dropout 0.3] [--wd 0.1]
 //             [--kind prose|code|think]   (the positions of one kind of text only: spec/text_state.hpp)
+//   gru_train --eval MODEL.bgru --dump ... --index ... --gguf ... [--kind K]   (no training: a drafter's held-out
+//             simulation on the index's held-out answers, e.g. answers the engine wrote, to set against its decoding)
 //
 // hidden.bin: what an engine run with BASALT_DUMP_HIDDEN wrote (prompt chunks' rows after the output norm, BF16).
 // hidden_index.bin: the answers in it, "HIDX" v1: u32 count, then per answer u32 set (0 held out, 1 training),
@@ -403,6 +405,7 @@ void mm(bool ta, bool tb, int M, int N, int K, const float* A, const float* B, f
 
 struct Args {
     std::string dump, index, gguf, out;
+    std::string eval;   // a drafter to check on the held-out answers, untrained
     std::string kind;   // prose, code or think: only the positions of that kind of text (spec/text_state.hpp); empty: all
     int vocab = 8192, rank = 512, steps = 8, epochs = 8, batch = 512;
     float lr = 2e-3f, dropout = 0.3f, wd = 0.1f;
@@ -435,6 +438,7 @@ struct Param {
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);   // each epoch line as it ends, into a pipe or log too (MSVC has no line buffering)
     Args a;
     for (int i = 1; i < argc; ++i) {
         const std::string k = argv[i];
@@ -447,6 +451,7 @@ int main(int argc, char** argv) {
         else if (k == "--gguf") a.gguf = val();
         else if (k == "--out") a.out = val();
         else if (k == "--kind") a.kind = val();
+        else if (k == "--eval") a.eval = val();
         else if (k == "--vocab") a.vocab = std::stoi(val());
         else if (k == "--rank") a.rank = std::stoi(val());
         else if (k == "--steps") a.steps = std::stoi(val());
@@ -457,7 +462,33 @@ int main(int argc, char** argv) {
         else if (k == "--wd") a.wd = std::stof(val());
         else die("unknown argument " + k);
     }
-    if (a.dump.empty() || a.index.empty() || a.gguf.empty() || a.out.empty()) die("give --dump, --index, --gguf and --out");
+    if (a.dump.empty() || a.index.empty() || a.gguf.empty() || (a.out.empty() && a.eval.empty())) die("give --dump, --index, --gguf and --out (or --eval)");
+    // --eval: the drafter's shape and vocabulary from its file; its arrays go into the parameters below
+    basalt::spec::GruHeader ehd{};
+    std::vector<int32_t> evocab;
+    std::vector<std::vector<float>> earrays;   // w_in, b_in, emb, w_ih, b_ih, w_hh, b_hh, w_out, b_out, head, bias
+    if (!a.eval.empty()) {
+        std::FILE* f = std::fopen(a.eval.c_str(), "rb");
+        if (!f || std::fread(&ehd, sizeof ehd, 1, f) != 1 || std::memcmp(ehd.magic, basalt::spec::kGruMagic, 4) != 0) die(a.eval + ": not a drafter");
+        evocab.resize(ehd.vocab);
+        if (std::fread(evocab.data(), 4, evocab.size(), f) != evocab.size()) die(a.eval + ": truncated");
+        const basalt::spec::GruSizes z(ehd);
+        for (const uint64_t n : {z.w_in, z.b_in, z.emb, z.w_ih, z.b_ih, z.w_hh, z.b_hh, z.w_out, z.b_out}) {
+            earrays.emplace_back((size_t) n);
+            if (std::fread(earrays.back().data(), 4, (size_t) n, f) != n) die(a.eval + ": truncated");
+        }
+        std::vector<__nv_bfloat16> hb((size_t) z.head_bf16);
+        if (std::fread(hb.data(), 2, hb.size(), f) != hb.size()) die(a.eval + ": truncated");
+        earrays.emplace_back(hb.size());
+        for (size_t i = 0; i < hb.size(); ++i) earrays.back()[i] = __bfloat162float(hb[i]);
+        earrays.emplace_back((size_t) z.bias);
+        if (std::fread(earrays.back().data(), 4, (size_t) z.bias, f) != z.bias) die(a.eval + ": truncated");
+        std::fclose(f);
+        a.rank = (int) ehd.rank;
+        a.steps = (int) ehd.steps;
+        a.vocab = (int) ehd.vocab;
+        a.epochs = 0;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     const auto secs = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
 
@@ -491,9 +522,9 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> cls;
         if (!a.kind.empty()) {
             basalt::GgufFile g(a.gguf);
-            const basalt::MetaValue* tt = g.get("tokenizer.ggml.tokens");
-            if (!tt) die(a.gguf + ": no tokenizer.ggml.tokens");
-            for (const auto& v : tt->items) cls.push_back(basalt::spec::token_class(v.s));
+            const std::vector<std::string> vocab = g.string_array("tokenizer.ggml.tokens");   // all of it, not get()'s sample
+            if (vocab.empty()) die(a.gguf + ": no tokenizer.ggml.tokens");
+            for (const std::string& v : vocab) cls.push_back(basalt::spec::token_class(v));
         }
         const basalt::spec::TextKind want = a.kind == "code" ? basalt::spec::TextKind::Code
                                             : a.kind == "think" ? basalt::spec::TextKind::Think : basalt::spec::TextKind::Prose;
@@ -543,23 +574,29 @@ int main(int argc, char** argv) {
     std::vector<std::pair<int64_t, int32_t>> order;
     for (auto& [t, c] : freq) order.push_back({-c, t});
     std::sort(order.begin(), order.end());
-    const int V = std::min<int>(a.vocab, (int) order.size()), V1 = V + 1;
+    const int V = a.eval.empty() ? std::min<int>(a.vocab, (int) order.size()) : (int) evocab.size(), V1 = V + 1;
     std::vector<int32_t> vocab((size_t) V);
     std::unordered_map<int32_t, int> to_v;
     int64_t covered = 0, total = 0;
     for (int i = 0; i < (int) order.size(); ++i) {
         total -= order[(size_t) i].first;
-        if (i < V) {
+        if (i < V && a.eval.empty()) {
             vocab[(size_t) i] = order[(size_t) i].second;
             to_v[order[(size_t) i].second] = i;
             covered -= order[(size_t) i].first;
         }
     }
+    if (!a.eval.empty()) {   // the drafter's own vocabulary
+        vocab = evocab;
+        for (int i = 0; i < V; ++i) to_v[vocab[(size_t) i]] = i;
+    }
     const auto vid = [&](int32_t t) { const auto it = to_v.find(t); return it == to_v.end() ? V : it->second; };
 
     // ---- examples: training (95% of the training answers), validation (5%), test (held-out answers, every position)
     std::vector<int> train_items, val_items, test_items;
-    for (int i = 0; i < (int) items.size(); ++i) (items[(size_t) i].set == 1 ? train_items : test_items).push_back(i);
+    for (int i = 0; i < (int) items.size(); ++i)
+        if (items[(size_t) i].set != 1) test_items.push_back(i);
+        else if (a.eval.empty()) train_items.push_back(i);
     std::mt19937 rng(0);
     std::shuffle(train_items.begin(), train_items.end(), rng);
     const size_t nval = train_items.size() / 20;
@@ -593,6 +630,7 @@ int main(int argc, char** argv) {
     // the rows on the card when they leave room for the training, else in page-locked RAM the kernels read over the bus
     // (a batch of 512 rows is 4 MiB: well under a millisecond a step)
     const auto load_rows = [&](const std::vector<uint64_t>& offs) {
+        if (offs.empty()) return (__nv_bfloat16*) nullptr;   // no rows (--eval trains nothing)
         const size_t n = offs.size() * (size_t) H, bytes = std::max<size_t>(2, n * 2);
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
@@ -679,6 +717,14 @@ int main(int argc, char** argv) {
     {   // the UNK row of the head is the parameter "unk": one buffer, the head's last row
         CK(cudaFree(P[iUnk].w));
         P[iUnk].w = head + (size_t) V * H;
+    }
+    if (!a.eval.empty()) {   // the drafter's arrays (its head rows are the model's, as bf16, and its UNK row)
+        if ((int) ehd.n_embd != H) die(a.eval + ": the drafter's width is not the dump's");
+        const size_t into[] = {iWin, ibin, 0, iWih, ibih, iWhh, ibhh, iWout, ibout};
+        for (size_t i = 0; i < 9; ++i)
+            if (i != 2) CK(cudaMemcpy(P[into[i]].w, earrays[i].data(), earrays[i].size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(head, earrays[9].data(), earrays[9].size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(P[ibias].w, earrays[10].data(), earrays[10].size() * 4, cudaMemcpyHostToDevice));
     }
 
     // ---- buffers
@@ -852,8 +898,12 @@ int main(int argc, char** argv) {
 
     // ---- the held-out answers: greedy drafts after every position, then the drafting loop
     float* EP = dalloc<float>((size_t) V1 * R);   // projected embedding rows (+ bias): the file's emb
-    mm(false, true, V1, R, H, embd, W(iWpe), EP);
-    k_bias_drop<<<grid_for((int64_t) V1 * R), 256>>>(EP, W(ibpe), V1, R, 0.0f, 0, 0);
+    if (a.eval.empty()) {
+        mm(false, true, V1, R, H, embd, W(iWpe), EP);
+        k_bias_drop<<<grid_for((int64_t) V1 * R), 256>>>(EP, W(ibpe), V1, R, 0.0f, 0, 0);
+    } else {
+        CK(cudaMemcpy(EP, earrays[2].data(), earrays[2].size() * 4, cudaMemcpyHostToDevice));
+    }
     {
         struct Pos { int item, q; };
         std::vector<Pos> pos;
@@ -946,7 +996,7 @@ int main(int argc, char** argv) {
     }
 
     // ---- the file
-    {
+    if (a.eval.empty()) {
         std::FILE* f = std::fopen(a.out.c_str(), "wb");
         if (!f) die("cannot write " + a.out);
         basalt::spec::GruHeader hd{};
