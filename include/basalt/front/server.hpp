@@ -125,6 +125,10 @@ private:
     std::thread idle_;                 // the idle unload's watch
     std::atomic<bool> stopping_{false};
     std::atomic<int64_t> ctx_{0};      // the engine's context (the same for every load of one config)
+    // the load under way, from the engine log's `basalt load: weights <done> <total>` lines (-1: no total yet)
+    std::atomic<int> load_pct_{-1};
+    std::atomic<int64_t> load_bytes_{0};
+    int gpu_index_ = 0;                // the main card as nvidia-smi numbers it (the config's gpu, first of a list)
     int64_t configured_ctx_ = 0;       // the config's, before the first load
     double started_at_ = 0;
     bool images_ = false;              // the engine encodes images (--vision)

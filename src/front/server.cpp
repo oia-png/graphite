@@ -3,6 +3,7 @@
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/front/machine.hpp"
 #include "basalt/front/qwen4.hpp"
 
 #include <algorithm>
@@ -1323,6 +1324,8 @@ std::string remote_reason(const http::Request& req) {
 
 bool Front::start(const FrontConfig& cfg, std::string& err) {
     cfg_ = cfg;
+    for (size_t i = 0; i + 1 < cfg.engine_args.size(); ++i)   // the main card: --gpu N, or the first of a list
+        if (cfg.engine_args[i] == "--gpu") gpu_index_ = std::max(0, std::atoi(cfg.engine_args[i + 1].c_str()));
     if (!vocab_.load_pack(cfg.pack, err)) return false;
     core::ModelFile m;
     std::vector<uint8_t> tbytes;
@@ -1461,7 +1464,43 @@ bool Front::load_engine(std::string& err) {
     std::vector<std::string> args{"--model", cfg_.pack};
     args.insert(args.end(), cfg_.engine_args.begin(), cfg_.engine_args.end());
     const double t0 = now_f();
-    if (!engine_.start(cfg_.engine_exe, args, cfg_.engine_log, err)) return false;
+    // the load's progress for /v1/status: the engine log's weights lines from this start on
+    load_pct_ = -1;
+    load_bytes_ = 0;
+    std::atomic<bool> started{false};
+    std::thread watch([this, &started] {
+        std::FILE* f = std::fopen(cfg_.engine_log.c_str(), "rb");
+        if (f) std::fseek(f, 0, SEEK_END);
+        std::string part;
+        char buf[8192];
+        while (!started.load()) {
+            if (!f) f = std::fopen(cfg_.engine_log.c_str(), "rb");   // (the engine makes the log)
+            size_t n = f ? std::fread(buf, 1, sizeof buf, f) : 0;
+            if (n == 0) {
+                if (f) std::clearerr(f);
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                continue;
+            }
+            part.append(buf, n);
+            size_t nl;
+            while ((nl = part.find('\n')) != std::string::npos) {
+                const std::string line = part.substr(0, nl);
+                part.erase(0, nl + 1);
+                const size_t at = line.find("basalt load: weights ");
+                if (at == std::string::npos) continue;
+                long long done = 0, total = 0;
+                if (std::sscanf(line.c_str() + at + 21, "%lld %lld", &done, &total) == 2 && total > 0) {
+                    load_bytes_ = done;
+                    load_pct_ = (int) std::min<long long>(99, 100 * done / total);
+                }
+            }
+        }
+        if (f) std::fclose(f);
+    });
+    const bool up = engine_.start(cfg_.engine_exe, args, cfg_.engine_log, err);
+    started = true;
+    watch.join();
+    if (!up) return false;
     ctx_ = engine_.context();
     size_lanes();
     if (!eos_merged_) {   // the first load, before any request reads them
@@ -1741,6 +1780,12 @@ Json Front::status_json() {
     s["loaded"] = st == Load::Loaded && engine_.alive();
     s["loading"] = st == Load::Loading;
     s["load"] = Json();
+    if (st == Load::Loading) {   // (serve/service.py load_progress: the weights placed so far)
+        s["load"] = Json::object();
+        s["load"]["kind"] = "weights";
+        s["load"]["percent"] = load_pct_.load() >= 0 ? Json((int64_t) load_pct_.load()) : Json();
+        s["load"]["gib"] = std::round(load_bytes_.load() / 107374182.4) / 10;
+    }
     s["asleep"] = false;
     s["auto_load"] = true;
     s["external_sleep"] = false;
@@ -1763,14 +1808,16 @@ Json Front::status_json() {
     s["context"]["max_positions"] = ctx;
     s["context"]["elastic_kv_ceiling"] = info.get("elastic_kv_ceiling") ? *info.get("elastic_kv_ceiling") : Json();
     s["concurrency"] = Json::object();
-    {
+    {   // (serve/service.py: the engine's batch slots, both; the requests waiting for a lane)
         std::lock_guard<std::mutex> lk(lane_mu_);
         s["concurrency"]["serving"] = (int64_t) std::max<size_t>(1, lanes_.size());
+        s["concurrency"]["requested"] = (int64_t) std::max<size_t>(1, lanes_.size());
+        s["concurrency"]["queued"] = (int64_t) (lane_tickets_ - lane_turn_);
     }
-    s["concurrency"]["requested"] = (int64_t) std::max(1, cfg_.max_running);
     Json dialects = Json::array();
     dialects.push_back("/v1/chat/completions");
-    dialects.push_back("/v1/completions");
+    dialects.push_back("/v1/messages");
+    dialects.push_back("/v1/responses");
     s["dialects"] = dialects;
     s["vision"] = Json::object();
     s["vision"]["enabled"] = images_;
@@ -1786,7 +1833,27 @@ Json Front::status_json() {
         s["activity"]["last_request_at"] = last_request_at_ > 0 ? Json((int64_t) last_request_at_) : Json();
         s["last_timings"] = last_timings_;
     }
-    s["machine"] = Json();
+    // the main card and the RAM (serve/service.py v1_status machine, from serve/util/telemetry.py)
+    s["machine"] = Json::object();
+    s["machine"]["at"] = (int64_t) now_f();
+    s["machine"]["gpu"] = Json();
+    s["machine"]["ram"] = Json();
+    if (const GpuReading g = read_gpu(gpu_index_); g.ok) {
+        Json gj = Json::object();
+        gj["name"] = g.name;
+        gj["used_mib"] = std::round(g.used_mib);
+        gj["total_mib"] = std::round(g.total_mib);
+        gj["util_pct"] = g.util_pct >= 0 ? Json((int64_t) g.util_pct) : Json();
+        gj["temp_c"] = g.temp_c >= 0 ? Json((int64_t) g.temp_c) : Json();
+        gj["power_w"] = g.power_w >= 0 ? Json(g.power_w) : Json();
+        s["machine"]["gpu"] = gj;
+    }
+    if (double used = 0, total = 0; read_ram(used, total)) {
+        Json rj = Json::object();
+        rj["used_gib"] = std::round(used * 10) / 10;
+        rj["total_gib"] = std::round(total * 10) / 10;
+        s["machine"]["ram"] = rj;
+    }
     return s;
 }
 
