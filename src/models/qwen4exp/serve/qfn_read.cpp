@@ -164,12 +164,13 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
         want_full = fixed_chunk;
         head_tok = chunk > 0 ? head : 0;
     }
-    // --exp prefill_layered=1: a part longer than one chunk reads in groups of chunks layer by layer (the prompt path's
+    // A part longer than one chunk reads in groups of chunks layer by layer (the default; --exp prefill_layered=0 reads
+    // chunk by chunk) (the prompt path's
     // execute_layered), each group passing the streamed experts once: the chunk and the group of the fewest passes within
     // the slots the read may lend (its planned chunk's).  The group goes back to 1 for the sizing done elsewhere.
     basalt::prefill::Prefill::set_group(1);
     struct GroupReset { ~GroupReset() { basalt::prefill::Prefill::set_group(1); } } group_reset;
-    static const bool layered_on = basalt::core::exp_flag("prefill_layered", 0) != 0;
+    static const bool layered_on = basalt::core::exp_flag("prefill_layered", 1) != 0;
     if (layered_on && !beside_ && rt_.stages.empty() && rt_.pf_parts.size() == 1 && rt_.pf_parts[0].first >= 0 &&
         fixed_chunk <= 0 && tokens > want_full) {
         PfPart& p0 = rt_.pf_parts[0];

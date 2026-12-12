@@ -59,11 +59,11 @@ bool Prefill::Run::execute() {
     return finish();
 }
 
-// A layered read (--exp prefill_layered=1) needs a layout of a group, a prompt of several chunks on one card in one stage
-// that streams its experts from this card's own sources, and a ring that holds every streamed expert of a layer at once
-// (the slots stay taken until the group's last chunk has read them).
+// A layered read (the default; --exp prefill_layered=0 reads chunk by chunk) needs a layout of a group, a prompt of
+// several chunks on one card in one stage that streams its experts from this card's own sources, and a ring that holds
+// every streamed expert of a layer at once (the slots stay taken until the group's last chunk has read them).
 bool Prefill::Run::can_layer() const {
-    static const bool on = basalt::core::exp_flag("prefill_layered", 0) != 0;
+    static const bool on = basalt::core::exp_flag("prefill_layered", 1) != 0;
     if (!on || m.group < 2 || n <= m.T || !first_stage || head > 0 || owner.next_ != nullptr || owner.hand_in_ != nullptr ||
         owner.keep_last_ || LB != 0 || LE != g.n_layers || m.src == nullptr || m.pp != nullptr || m.ring_peer != nullptr ||
         m.remote_dev >= 0)
