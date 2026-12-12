@@ -1,5 +1,5 @@
 // front_mock_engine: an engine stand-in for the native front's tests, on the CPU. It speaks the engine's line protocol
-// (INFO / READY, GENT / GEN / GENI, PT, P, T, DONE, STOP, QUIT) and writes a scripted reply as the model pack's tokens,
+// (INFO / READY, GENT / GEN / GENI, PT, P, T, DONE, STOP, VRAM / SLEEP / WAKE, TRACE, QUIT) and writes a scripted reply as the model pack's tokens,
 // so a front's whole path (templates, passes, parsers, the APIs' shapes, answer now, unload) runs without a GPU, as
 // serve/tests run the Python front on its mock engine.
 //   front_mock_engine --serve --model PACK [engine flags...]     (started by the front as its engine)
@@ -156,6 +156,16 @@ int main(int argc, char** argv) {
         if (f.empty()) continue;
         if (f[0] == "QUIT") break;
         if (f[0] == "STATS") continue;
+        if (f[0] == "VRAM" || f[0] == "SLEEP" || f[0] == "WAKE") {   // the controls between requests: a VRAM line
+            std::printf("VRAM reserve_mib=%s free_mib=1000\n", f[0] == "VRAM" && f.size() > 1 ? f[1].c_str() : "128");
+            std::fflush(stdout);
+            continue;
+        }
+        if (f[0] == "TRACE") {   // no flight recorder here
+            std::printf("TRACE ERR the recorder is off\n");
+            std::fflush(stdout);
+            continue;
+        }
         if (f[0] != "GENT" && f[0] != "GEN" && f[0] != "GENI") {
             std::printf("ERR bad request: the mock engine does not take %s\n", f[0].c_str());
             std::fflush(stdout);

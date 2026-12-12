@@ -475,6 +475,49 @@ bool Engine::slot_run(int slot, const std::function<bool(const GenEvent&)>& on_e
     }
 }
 
+bool Engine::command(const std::string& line, const std::vector<std::string>& replies, std::string& reply, std::string& err,
+                     double timeout_s) {
+    if (!alive()) {
+        err = "the engine is not running";
+        return false;
+    }
+    std::lock_guard<std::mutex> ctl(ctl_mu_);   // its reply comes on the control stream
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        lines_.clear();
+    }
+    if (!send_line(line + "\n")) {
+        err = "the engine is gone";
+        return false;
+    }
+    const auto deadline = Clock::now() + std::chrono::milliseconds((int64_t) (timeout_s * 1000));
+    while (true) {
+        const int left = (int) std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        if (left <= 0) {
+            err = "the engine did not answer " + line;
+            return false;
+        }
+        std::string l;
+        bool eof = false;
+        if (!next_line(l, std::min(left, 500), eof)) {
+            if (eof) {
+                err = "the engine ended";
+                return false;
+            }
+            continue;
+        }
+        if (starts(l, "ERR")) {
+            err = l.size() > 4 ? l.substr(4) : "the engine refused " + line;
+            return false;
+        }
+        for (const std::string& r : replies)
+            if (starts(l, r.c_str())) {
+                reply = l;
+                return true;
+            }
+    }
+}
+
 bool Engine::encode_images(const std::vector<std::pair<std::string, std::string>>& jobs, std::vector<int64_t>& tokens, std::string& err,
                            bool& refused, double timeout_s) {
     refused = false;

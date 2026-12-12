@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <random>
 #include <set>
+#include <sstream>
 
 namespace basalt::front {
 namespace {
@@ -1515,6 +1516,10 @@ bool Front::load_engine(std::string& err) {
 }
 
 bool Front::ensure_engine(std::string& err) {
+    if (asleep_) {
+        err = "GPU control is held; POST /wake before using the model";
+        return false;
+    }
     {
         std::unique_lock<std::mutex> lk(life_mu_);
         life_cv_.wait(lk, [&] { return load_ != Load::Loading; });
@@ -1549,6 +1554,109 @@ bool Front::ensure_engine(std::string& err) {
     return ok;
 }
 
+std::string Front::sleep_control(bool wake, std::string& err) {
+    std::unique_lock<std::shared_mutex> g(gen_mu_, std::try_to_lock);   // between requests only
+    if (!g.owns_lock()) return "busy";
+    {
+        std::lock_guard<std::mutex> lk(life_mu_);
+        if (load_ != Load::Loaded || !engine_.alive()) return "not loaded";
+    }
+    if (asleep_ != wake) return wake ? "awake" : "asleep";   // already so
+    std::string reply;
+    if (!engine_.command(wake ? "WAKE" : "SLEEP", {"VRAM"}, reply, err, 300.0)) return "refused";
+    asleep_ = !wake;
+    std::printf("[server] model %s\n", wake ? "awake" : "asleep: its expert cache gave its VRAM back");
+    std::fflush(stdout);
+    return wake ? "awake" : "asleep";
+}
+
+bool Front::control_route(const std::string& path, const Json& body, http::Response& res) {
+    if (path == "/v1/load" || path == "/v1/unload" || path == "/models/load" || path == "/models/unload") {
+        if (const Json* m = body.get("model"); m && !m->is_null() && !(m->is_string() && m->str() == cfg_.alias)) {
+            error_reply(res, 404, "model not found");
+            return true;
+        }
+        std::string result = "loaded";
+        if (path == "/v1/unload" || path == "/models/unload") {
+            result = unload_engine();
+            if (result == "busy") {
+                error_reply(res, 409, "a request is running or queued");
+                return true;
+            }
+        } else if (std::string lerr; !ensure_engine(lerr)) {
+            error_reply(res, 503, lerr, "server_error");
+            return true;
+        }
+        Json out = status_json();
+        out["status"] = result;
+        json_reply(res, 200, out);
+        return true;
+    }
+    if (path == "/sleep" || path == "/wake") {
+        if (!body.members().empty()) {
+            error_reply(res, 400, "send an empty JSON object");
+            return true;
+        }
+        std::string err;
+        const std::string r = sleep_control(path == "/wake", err);
+        Json out = Json::object();
+        out["status"] = r;
+        if (!err.empty()) out["message"] = err;
+        json_reply(res, r == "asleep" || r == "awake" ? 200 : r == "busy" ? 409 : 503, out);
+        return true;
+    }
+    if (path == "/v1/vram") {   // the VRAM reserve, between requests: VRAM [mib] -> VRAM k=v ...
+        const Json* r = body.get("reserve_mib");
+        if (r && !r->is_null() && (!r->is_number() || r->as_int() < 0)) {
+            error_reply(res, 400, "reserve_mib: a whole number of MiB (0 or more), or null for the start's");
+            return true;
+        }
+        std::unique_lock<std::shared_mutex> g(gen_mu_, std::try_to_lock);
+        if (!g.owns_lock()) {
+            Json out = Json::object();
+            out["status"] = "busy";
+            json_reply(res, 409, out);
+            return true;
+        }
+        std::string reply, err;
+        if (!engine_.command(r && !r->is_null() ? "VRAM " + std::to_string(r->as_int()) : "VRAM", {"VRAM"}, reply, err)) {
+            error_reply(res, 503, err, "server_error");
+            return true;
+        }
+        Json out = Json::object();
+        out["status"] = "ok";
+        std::istringstream in(reply.substr(4));
+        for (std::string kv; in >> kv;) {
+            const size_t eq = kv.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
+            char* end = nullptr;
+            const double d = std::strtod(v.c_str(), &end);
+            out[k] = end && *end == '\0' && !v.empty() ? Json(d) : Json(v);
+        }
+        json_reply(res, 200, out);
+        return true;
+    }
+    if (path == "/v1/trace") {   // a flight recorder dump (--trace-ring): TRACE -> TRACE path=<file> | TRACE ERR <why>
+        std::string reply, err;
+        if (!engine_.command("TRACE", {"TRACE"}, reply, err, 15.0)) {
+            error_reply(res, 503, err, "server_error");
+            return true;
+        }
+        Json out = Json::object();
+        if (reply.rfind("TRACE ERR", 0) == 0) {
+            error_reply(res, 409, reply.size() > 10 ? reply.substr(10) : "no trace", "server_error");
+            return true;
+        }
+        out["status"] = "ok";
+        const size_t at = reply.find("path=");
+        out["path"] = at != std::string::npos ? reply.substr(at + 5) : std::string();
+        json_reply(res, 200, out);
+        return true;
+    }
+    return false;
+}
+
 std::string Front::unload_engine() {
     std::unique_lock<std::shared_mutex> g(gen_mu_, std::try_to_lock);
     if (!g.owns_lock()) return "busy";
@@ -1577,7 +1685,10 @@ std::string Front::unload_engine() {
 
 bool Front::run_gen(int lane, const GenRequest& g, const std::function<bool(const GenEvent&)>& on_event, GenDone& done, std::string& err,
                     bool& err_request) {
-    const int slot = engine_.slots() > 0 ? lane : -1;
+    // a batch slot when there are several (requests run at once); an engine of one slot runs its request solo, as the
+    // Python front does for a request alone (serve/engine/process.py _may_go_solo): the solo path is the faster one
+    // (Qwen4: 44.9 tok/s solo, 27.8 in its one batch slot), and one slot runs nothing beside it anyway
+    const int slot = engine_.slots() > 1 ? lane : -1;
     return engine_.generate(g, [&](const GenEvent& e) {
         {
             std::lock_guard<std::mutex> lk(live_mu_);
@@ -1786,8 +1897,8 @@ Json Front::status_json() {
         s["load"]["percent"] = load_pct_.load() >= 0 ? Json((int64_t) load_pct_.load()) : Json();
         s["load"]["gib"] = std::round(load_bytes_.load() / 107374182.4) / 10;
     }
-    s["asleep"] = false;
-    s["auto_load"] = true;
+    s["asleep"] = asleep_.load();
+    s["auto_load"] = !asleep_.load();
     s["external_sleep"] = false;
     s["structured_output"] = Json::object();
     Json formats = Json::array();
@@ -4407,14 +4518,22 @@ void Front::handle(const http::Request& req, http::Response& res) {
         }
         if (!json_content_type(req)) return error_reply(res, 415, "send application/json");
     }
-    if (path == "/unload" || path == "/load") {
-        if (!json_content_type(req)) return error_reply(res, 415, "send application/json");
+    static const std::set<std::string> controls = {"/unload", "/load", "/v1/load", "/v1/unload", "/models/load", "/models/unload",
+                                                    "/sleep", "/wake", "/v1/vram", "/v1/trace"};
+    if (controls.count(path)) {   // (serve/handler.py OWN_PAGE_ROUTES)
+        if ((path == "/unload" || path == "/load") && !json_content_type(req)) return error_reply(res, 415, "send application/json");
         if (origin && !trim(*origin).empty()) {
             std::string o = lower(trim(*origin));
             while (!o.empty() && o.back() == '/') o.pop_back();
             const std::string host = req.header("host") ? lower(trim(*req.header("host"))) : "";
             const bool same = !host.empty() && (o == "http://" + host || o == "https://" + host);
-            if (!same) return error_reply(res, 403, "the model can be loaded or unloaded only from the server's own page", "forbidden");
+            if (!same)
+                return error_reply(res, 403, std::string(path == "/sleep" || path == "/wake" ? "the model can be put to sleep or woken"
+                                                         : path == "/v1/vram" ? "the VRAM reserve can be changed"
+                                                         : path == "/v1/trace" ? "a trace dump can be written"
+                                                                               : "the model can be loaded or unloaded") +
+                                                 " only from the server's own page",
+                                   "forbidden");
         }
     }
     if (path == "/unload") {   // between requests (serve/handler.py): 409 while one runs
@@ -4468,6 +4587,16 @@ void Front::handle(const http::Request& req, http::Response& res) {
     if (path == "/v1/messages" || path == "/v1/v1/messages") return messages(req, res, body, false);
     if (path == "/v1/responses") return responses(req, res, body);
     if (path == "/v1/answer_now") return answer_now(req, res, body);
+    if (control_route(path, body, res)) return;
+    if (path.rfind("/v1/responses/", 0) == 0) {   // nothing is stored (serve/handler.py)
+        Json e = Json::object();
+        e["error"] = Json::object();
+        e["error"]["message"] = "this server keeps no responses (stateless); send the whole conversation to POST /v1/responses";
+        e["error"]["type"] = "invalid_request_error";
+        e["error"]["param"] = Json();
+        e["error"]["code"] = "not_found";
+        return json_reply(res, 404, e);
+    }
     if (path == "/v1/messages/count_tokens" || path == "/v1/v1/messages/count_tokens") return messages(req, res, body, true);
     return error_reply(res, 404, "no route " + path);
 }

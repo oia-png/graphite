@@ -80,6 +80,10 @@ public:
     /// are a solo run's. Requests in different slots run at once.
     bool generate(const GenRequest& r, const std::function<bool(const GenEvent&)>& on_event, GenDone& done, std::string& err,
                   bool& err_request, double beat_s = 1.0, double silence_s = 300.0, int slot = -1);
+    /// A control command (VRAM [mib], SLEEP, WAKE, TRACE): its reply, the first line that starts with one of `replies`.
+    /// False with `err` on ERR (the engine's words), a dead engine or no reply within `timeout_s`.
+    bool command(const std::string& line, const std::vector<std::string>& replies, std::string& reply, std::string& err,
+                 double timeout_s = 120.0);
     /// ENC: the engine's own image encoder reads each (image file, output file); one token count per image. False with
     /// `err` (`refused`: the engine could not read an image, the client's fault).
     bool encode_images(const std::vector<std::pair<std::string, std::string>>& jobs, std::vector<int64_t>& tokens, std::string& err,

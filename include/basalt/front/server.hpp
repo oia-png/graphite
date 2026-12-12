@@ -91,6 +91,14 @@ private:
     // old engine's lines must not see it restarted under it (requests call it before they take a lane)
     bool ensure_engine(std::string& err);
     std::string unload_engine();            // "unloaded", "not loaded" or "busy"
+    // POST /sleep, /wake (serve/router.py sleep_control): the engine gives its expert cache's VRAM back between requests
+    // and takes it again; asleep, requests are refused until a wake. "asleep", "awake", "busy", "not loaded" or the
+    // engine's refusal
+    std::string sleep_control(bool wake, std::string& err);
+    // the control routes (serve/handler.py): /v1/load, /v1/unload, /models/load, /models/unload, /sleep, /wake,
+    // /v1/vram, /v1/trace; true when `path` was one
+    bool control_route(const std::string& path, const Json& body, http::Response& res);
+    std::atomic<bool> asleep_{false};
     Json model_row();
     Json slot_rows();
     Json status_json();
