@@ -11,6 +11,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 
 #include <cuda_runtime.h>
@@ -392,6 +393,9 @@ constexpr uint64_t kPartsDiskBytes = 20ull << 30;   // the parts on disk at most
 constexpr int64_t kScoreRows = 32768;          // part blocks a scoring pass takes
 constexpr int64_t kProbeRows = 64;
 constexpr int64_t kRowTop = 512;               // blocks a probe row picks among the parts (as its own selection does)
+// the most part blocks a probe brings into the zone (the hottest), in place of the coldest it holds: a zone swapped
+// whole at every probe read 4096 blocks a layer from disk (0.3-0.5 s); a few probes converge on the same zone
+constexpr int64_t kZoneSwapMax = 1024;
 
 // an indexer key's RoPE at `pos` removed, in place (NEOX pairs over the first n_rot dimensions)
 // The angles are the rope table's (build_rope_table, no scaling: add_layer refuses the codec with one), in float64 in the
@@ -654,6 +658,8 @@ bool magnify(const QsaState& st, const int32_t* blocks, int64_t n, std::string& 
 
 int64_t zone_max() { return on() && !A().codec_path.empty() ? kZoneCells : 0; }
 int64_t zone_blocks() { return A().zone; }
+namespace { int64_t g_epoch = 0; }
+int64_t conversation_epoch() { return g_epoch; }
 
 void enable_parts() {
     Archive& a = A();
@@ -743,6 +749,7 @@ bool keep_conversation(SessionState& s, int64_t cells, const Drain& drain, std::
 
 int64_t begin_conversation(SessionState& s, int64_t cells, const Drain& drain, std::string& err) {
     Archive& a = A();
+    ++g_epoch;
     if (!on()) return 0;
     const std::vector<Layer*> Ls = layers_of(s);
     if (Ls.empty()) return 0;
@@ -773,7 +780,12 @@ bool zone_probe(const QsaState& st, const float* q, int64_t R, const basalt::ker
     const std::vector<uint16_t>& pool = a.pool[(size_t) L->index];
     const int64_t nominal = a.zone * a.page / 2 / a.page * a.page;   // the parts are scored as if in mid-zone
     std::vector<std::vector<std::pair<float, int32_t>>> cand((size_t) R);
+    // a row's cut so far: no score at or under it can enter its kRowTop (the same picks, a fraction of the pushes)
+    std::vector<float> cut((size_t) R, -INFINITY);
     std::vector<int32_t> steps((size_t) (R * basalt::kernels::kStepCount));
+    // --exp prefill_profile=1: a line a probe, its scoring, picking and loading times
+    static const bool prof = basalt::core::exp_flag("prefill_profile", 0) != 0;
+    const auto pt0 = std::chrono::steady_clock::now();
     for (int64_t i0 = 0; i0 < nS; i0 += kScoreRows) {
         const int64_t n = std::min(kScoreRows, nS - i0), stride = n + 2;
         for (int64_t r = 0; r < R; ++r) {
@@ -799,9 +811,12 @@ bool zone_probe(const QsaState& st, const float* q, int64_t R, const basalt::ker
         for (int64_t r = 0; r < R; ++r) {
             auto& c = cand[(size_t) r];
             const float* sc = a.h_scores.data() + r * stride;
-            for (int64_t j = 0; j < n; ++j) c.emplace_back(sc[j], (int32_t) (i0 + j));
+            const float f = cut[(size_t) r];
+            for (int64_t j = 0; j < n; ++j)
+                if (sc[j] > f) c.emplace_back(sc[j], (int32_t) (i0 + j));
             if ((int64_t) c.size() > 2 * kRowTop) {
                 std::nth_element(c.begin(), c.begin() + kRowTop, c.end(), std::greater<>());
+                cut[(size_t) r] = c[(size_t) kRowTop].first;
                 c.resize((size_t) kRowTop);
             }
         }
@@ -810,6 +825,7 @@ bool zone_probe(const QsaState& st, const float* q, int64_t R, const basalt::ker
         err = std::string("K/V archive: scoring the parts failed: ") + cudaGetErrorString(e);
         return false;
     }
+    const auto pt1 = std::chrono::steady_clock::now();
     // heat: the earlier probes' share halved, this probe's rows' picks added
     for (float& h : L->part_heat) h *= 0.5f;
     for (auto& c : cand) {
@@ -836,6 +852,14 @@ bool zone_probe(const QsaState& st, const float* q, int64_t R, const basalt::ker
     }
     for (int64_t i = 0; i < Z; ++i)
         if (!held[(size_t) order[(size_t) i]]) incoming.push_back(order[(size_t) i]);
+    // the hottest newcomers into the empty slots first, then in place of the coldest blocks no longer wanted
+    if ((int64_t) incoming.size() > kZoneSwapMax) incoming.resize((size_t) kZoneSwapMax);
+    std::stable_sort(free_slots.begin(), free_slots.end(), [&](int32_t x, int32_t y) {
+        const int32_t gx = L->zone_src[(size_t) x], gy = L->zone_src[(size_t) y];
+        const float hx = gx < 0 ? -1.0f : L->part_heat[(size_t) gx], hy = gy < 0 ? -1.0f : L->part_heat[(size_t) gy];
+        return hx < hy;
+    });
+    const auto pt2 = std::chrono::steady_clock::now();
     const int64_t rec = a.codec.record_bytes();
     for (size_t at = 0; at < incoming.size(); at += (size_t) kvtc::Codec::kBatch) {
         const size_t m = std::min<size_t>((size_t) kvtc::Codec::kBatch, incoming.size() - at);
@@ -881,6 +905,13 @@ bool zone_probe(const QsaState& st, const float* q, int64_t R, const basalt::ker
             return false;
         }
         L->loaded += (int64_t) incoming.size();
+    }
+    if (prof) {
+        const auto ms = [](auto a0, auto a1) { return std::chrono::duration<double, std::milli>(a1 - a0).count(); };
+        const auto pt3 = std::chrono::steady_clock::now();
+        basalt::log::info("basalt kv-archive", "zone probe (layer %d): %lld part blocks scored in %.1f ms, picked in %.1f ms, "
+                          "%zu blocks in from the parts in %.1f ms", L->index, (long long) nS, ms(pt0, pt1), ms(pt1, pt2),
+                          incoming.size(), ms(pt2, pt3));
     }
     return true;
 }

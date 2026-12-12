@@ -32,12 +32,13 @@ void release(QsaState& st);
 /// A layer's heat per block (keyed by its bias buffer); null before its first probe.
 const std::vector<float>* heat(const float* key);
 
-/// The prompt path, before a chunk's selection: the magnifier's choice for the chunk [p0, p0 + T) of a prompt that
-/// started at pos0, loaded through kv_archive::magnify. q_idx [T, idxq] are the chunk's indexer queries, steps_dev /
+/// The prompt path, before a chunk's selection: the magnifier's choice for the chunk [p0, p0 + T) of a prompt read
+/// [pos0, end), loaded through kv_archive::magnify (the memory zone is chosen at a conversation's first read, every 16K
+/// tokens read and at the end of a read that long, for reads of 64 tokens or more). q_idx [T, idxq] are the chunk's indexer queries, steps_dev /
 /// steps_host its step records [T, kStepCount]; `scratch` holds scratch_rows score rows of max_blocks (the caller's
 /// selection scores, free at this point); `cap` the selection's width capacity. Returns whether the chunk is masked (the
 /// caller then adds the bias to every score row before its top-k); false with `err` set on a failure.
-bool probe(const QsaState& st, int qsa_index, int64_t pos0, int64_t p0, int64_t T, const float* q_idx, int64_t idxq,
+bool probe(const QsaState& st, int qsa_index, int64_t pos0, int64_t end, int64_t p0, int64_t T, const float* q_idx, int64_t idxq,
            const int32_t* steps_dev, const int32_t* steps_host, float* scratch, int64_t scratch_rows,
            int64_t max_blocks, int64_t cap, const basalt::kernels::QsaShapes& s, void* stream, std::string& err);
 

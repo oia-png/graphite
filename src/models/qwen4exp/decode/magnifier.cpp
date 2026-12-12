@@ -22,7 +22,16 @@ namespace {
 // wrap-up the server inserts) add theirs
 struct Heat {
     std::vector<float> heat;
+    int64_t zone_at = -1;   // the position the memory zone was last chosen at (-1: not yet)
+    int64_t epoch = -1;     // the conversation it was chosen in (kv_archive::conversation_epoch)
 };
+// The memory zone (earlier conversations' blocks) is chosen at a conversation's first read, then every kZoneEvery
+// tokens read and at the last chunk of a read that long (its question), for reads of kZoneMinRead tokens or more: not at
+// every chunk of every layer, nor at every turn. A choice scores every block of the earlier conversations and reads the
+// ones it brings in from disk (about 2 s over the layers with 110K blocks): at every chunk it made a long prompt's read
+// several times slower (50K tokens: 20 of 35 s), at every turn it added that to each turn of a conversation.
+constexpr int64_t kZoneEvery = 16384;
+constexpr int64_t kZoneMinRead = 64;
 
 std::unordered_map<const float*, Heat>& heats() {
     static std::unordered_map<const float*, Heat> m;
@@ -100,14 +109,13 @@ void release(QsaState& st) {
     st.archive_bias_blocks = 0;
 }
 
-bool probe(const QsaState& st, int qsa_index, int64_t pos0, int64_t p0, int64_t T, const float* q_idx, int64_t idxq,
+bool probe(const QsaState& st, int qsa_index, int64_t pos0, int64_t end, int64_t p0, int64_t T, const float* q_idx, int64_t idxq,
            const int32_t* steps_dev, const int32_t* steps_host, float* scratch, int64_t scratch_rows,
            int64_t max_blocks, int64_t cap, const basalt::kernels::QsaShapes& s, void* stream, std::string& err) {
     namespace k = basalt::kernels;
     if (st.archive_bias == nullptr || T <= 0 || !kv_archive::on()) return false;
     const cudaStream_t cs = (cudaStream_t) stream;
     const int64_t nb = std::min(max_blocks, st.archive_bias_blocks);
-    (void) pos0;
     const int64_t archive = kv_archive::archived(st);   // the conversation's blocks on disk, below the window
     const int64_t zone = kv_archive::zone_blocks();      // memory zone: blocks of earlier conversations
     Heat& H = heat_of(st.archive_bias);
@@ -134,13 +142,21 @@ bool probe(const QsaState& st, int qsa_index, int64_t pos0, int64_t p0, int64_t 
         return false;
     }
     if (zone > 0) {
-        if (const cudaError_t e = cudaStreamSynchronize(cs); e != cudaSuccess) {
-            err = std::string("magnifier: the prompt path failed before the zone: ") + cudaGetErrorString(e);
-            return false;
-        }
-        if (!kv_archive::zone_probe(st, P.q, R, s, err)) {
-            if (err.empty()) err = std::string("magnifier: the zone failed: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
+        const bool counts = end - pos0 >= kZoneMinRead;
+        const bool fresh = H.zone_at < 0 || H.epoch != kv_archive::conversation_epoch() || p0 + T < H.zone_at;   // a new conversation
+        const bool due = !fresh && p0 + T - H.zone_at >= kZoneEvery;
+        const bool long_end = p0 + T >= end && end - pos0 >= kZoneEvery;
+        if (counts && (fresh || due || long_end)) {
+            if (const cudaError_t e = cudaStreamSynchronize(cs); e != cudaSuccess) {
+                err = std::string("magnifier: the prompt path failed before the zone: ") + cudaGetErrorString(e);
+                return false;
+            }
+            if (!kv_archive::zone_probe(st, P.q, R, s, err)) {
+                if (err.empty()) err = std::string("magnifier: the zone failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            H.zone_at = p0 + T;
+            H.epoch = kv_archive::conversation_epoch();
         }
         if (archive <= zone) return true;   // nothing of this conversation is archived yet
     }

@@ -40,6 +40,13 @@ struct PrefillStats {
     int64_t experts_cpu = 0;        ///< experts computed on the CPU pool instead of streamed
     double cpu_share = 0;           ///< the share of the streamed experts the CPU took last
     double ms_ple = 0;
+    /// --exp prefill_profile=1: the read's layers by part (wall ms, the stream drained at each boundary, so the parts
+    /// do not overlap): the hyper-connection reads and writes, the linear (GDN) and sparse (QSA) attention, the MoE
+    /// (router, the host's grouping and the experts)
+    double prof_hc = 0, prof_gdn = 0, prof_qsa = 0, prof_moe = 0;
+    /// the sparse attention by part: projections, the K/V (staged in and appended), the indexer's appends, the
+    /// archive probe (magnifier), the scores and selection, the attention, the output projection
+    double prof_q[8] = {};
 };
 
 }  // namespace basalt::prefill

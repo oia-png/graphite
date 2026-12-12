@@ -191,7 +191,7 @@ int QfnEngine::serve() {
     // --kv-window with the codec: conversations become parts from here on, and the server's context leaves room for a
     // memory zone before each conversation (the sessions keep their cells)
     cells_cap_ = o.max_context;
-    if (const int64_t zone = basalt::core::kv_archive::zone_max(); zone > 0) {
+    if (const int64_t zone = basalt::core::kv_archive::zone_max(); zone > 0 && o.kv_archive_memory) {
         basalt::core::kv_archive::enable_parts();
         o.max_context -= zone;
         basalt::log::info("basalt serve", "K/V archive: conversations of up to %lld positions, a memory zone of up to "

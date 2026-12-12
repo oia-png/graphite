@@ -63,6 +63,8 @@ int64_t archived(const QsaState& st);
 int64_t zone_max();
 /// The current conversation's zone, in blocks.
 int64_t zone_blocks();
+/// How many conversations began (begin_conversation): a new one's first read chooses its memory zone.
+int64_t conversation_epoch();
 /// After the start's warm-up: conversations become parts from now on.
 void enable_parts();
 /// A new conversation in the slot: the one before (`cells` positions long, zone included) becomes a part when it is long

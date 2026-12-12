@@ -8,6 +8,7 @@
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
+#include <chrono>
 #include <string>
 
 namespace basalt::prefill {
@@ -50,6 +51,19 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;
+    // --exp prefill_profile=1: each part's wall time, the stream drained at its end
+    static const bool prof = basalt::core::exp_flag("prefill_profile", 0) != 0;
+    auto prof_last = std::chrono::steady_clock::now();
+    const auto tick = [&](double& acc) {
+        if (!prof) return;
+        cudaStreamSynchronize(m.cs);
+        const auto now = std::chrono::steady_clock::now();
+        acc += std::chrono::duration<double, std::milli>(now - prof_last).count();
+        prof_last = now;
+    };
+    double prof_skip = 0;
+    tick(prof_skip);
+    PrefillStats& ps = owner.stats_;
     for (int half = 0; half < 2; ++half) {
         // ---- the hyper-connection read of this half
         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -130,12 +144,16 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                               (size_t) nt, cudaMemcpyDeviceToDevice, m.cs);
         }
 
+        tick(ps.prof_hc);
         if (half == 0 && !core::is_qsa_layer(g, l)) {
             if (!gdn(v)) return false;
+            tick(ps.prof_gdn);
         } else if (half == 0) {
             if (!qsa(v)) return false;
+            tick(ps.prof_qsa);
         } else {
             if (!moe(l, v)) return false;
+            tick(ps.prof_moe);
         }
         // ---- the hyper-connection write of this half; fused with the next half's read when nothing else touches R
         // in between (not the stage's last half, not before the PLE block of layer 1, not under a control vector)
@@ -169,6 +187,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             gr_write(m.Rb, m.bo, m.inj, T, m.cs);
         }
         m.comb = HcCombine{};
+        tick(ps.prof_hc);
         if (half == 1 && basalt::kernels::cvec().covers(l)) {   // --control-vector-scaled, over the FP32 rows
             r_widen(m.Rb, T * D, m.cs);
             basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);

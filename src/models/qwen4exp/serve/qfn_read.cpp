@@ -388,6 +388,16 @@ bool QfnRead::read_part(int64_t a0, int64_t b0, std::string& e) {
                           (long long) (s1.experts_resident - s0.experts_resident), (long long) (s1.experts_streamed - s0.experts_streamed),
                           (long long) (s1.experts_dma - s0.experts_dma), (long long) (s1.experts_cpu - s0.experts_cpu), s1.cpu_share,
                           s1.ms_experts_host - s0.ms_experts_host);
+    if (ok && s1.chunks > s0.chunks && basalt::core::exp_flag("prefill_profile", 0) != 0)
+        basalt::log::info("basalt prefill", "by part: hyper-connections %.0f ms, linear attention %.0f ms, sparse attention %.0f ms, "
+                                            "MoE %.0f ms", s1.prof_hc - s0.prof_hc, s1.prof_gdn - s0.prof_gdn, s1.prof_qsa - s0.prof_qsa,
+                          s1.prof_moe - s0.prof_moe);
+    if (ok && s1.chunks > s0.chunks && basalt::core::exp_flag("prefill_profile", 0) != 0)
+        basalt::log::info("basalt prefill", "sparse attention by part: projections %.0f ms, K/V %.0f ms, indexer appends %.0f ms, "
+                                            "archive probe %.0f ms, scores and selection %.0f ms, attention %.0f ms, output %.0f ms",
+                          s1.prof_q[0] - s0.prof_q[0], s1.prof_q[1] - s0.prof_q[1], s1.prof_q[2] - s0.prof_q[2],
+                          s1.prof_q[3] - s0.prof_q[3], s1.prof_q[4] - s0.prof_q[4], s1.prof_q[5] - s0.prof_q[5],
+                          s1.prof_q[6] - s0.prof_q[6]);
     return ok;
 }
 

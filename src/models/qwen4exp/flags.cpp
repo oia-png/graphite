@@ -38,6 +38,10 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--kv-window") o.kv_window = std::max(0LL, std::atoll(args.next("--kv-window")));
     else if (a == "--kv-archive-dir") o.kv_archive_dir = args.next("--kv-archive-dir");
     else if (a == "--kv-archive-codec") o.kv_archive_codec = args.next("--kv-archive-codec");
+    else if (a == "--kv-archive-memory") {
+        const std::string v = args.next("--kv-archive-memory");
+        o.kv_archive_memory = !(v == "off" || v == "0" || v == "false");
+    }
     else if (a == "--no-capture") o.no_capture = true;
     else if (a == "--no-pool") o.no_pool = true;
     else if (a == "--diag-main-card-bits") basalt::core::diagnostics().main_card_bits = true;

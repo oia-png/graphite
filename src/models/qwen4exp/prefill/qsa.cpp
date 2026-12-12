@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <chrono>
 #include <exception>
 #include <string>
 
@@ -41,6 +42,16 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                           *wiqn = need(v, "indexer.q_norm.weight", err),
                           *wikn = need(v, "indexer.k_norm.weight", err);
     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+    // --exp prefill_profile=1: the parts' wall times, the stream drained at each boundary
+    static const bool prof = basalt::core::exp_flag("prefill_profile", 0) != 0;
+    auto prof_last = std::chrono::steady_clock::now();
+    const auto tick = [&](int part) {
+        if (!prof) return;
+        cudaStreamSynchronize(m.cs);
+        const auto now = std::chrono::steady_clock::now();
+        owner.stats_.prof_q[part] += std::chrono::duration<double, std::milli>(now - prof_last).count();
+        prof_last = now;
+    };
     // the indexer's products read the int8 copies the first product's plane holds, or are BF16 matrices of their own
     const bool idx_i8 = wiq->i8 != nullptr && wik->i8 != nullptr;
     auto indexer_bf16 = [&]() {
@@ -72,6 +83,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     }
+    tick(0);
     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
     const bool staged = st.kv_mode == 1;
@@ -109,6 +121,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                       host_w, staged ? &m.stage : nullptr);
     }
+    tick(1);
     // q from q_full's q halves, normed and rotated
     if (m.qsa_bf16)
         norm_rope(m.Qfb, NH * 512, 512, m.qb, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS, p0,
@@ -138,6 +151,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
               std::to_string(st.max_cells) + "): " + e.what();
         return false;
     }
+    tick(2);
     // A call whose last query has two_pass::kMinBlocks blocks or more takes the two-pass scores (qsa_two_pass.hpp):
     // qsa_block_topk returns the cells it returns from the 3xTF32 row.  Its scratch is m.attn, which the attention below
     // writes and nothing reads before; the key norms are this layer's and chunk's (the appends above are complete).
@@ -169,13 +183,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // the K/V archive (magnifier.hpp): blocks older than the window are archived, the probe picks which come back
     std::string magnify_err;
     const bool magnified = st.archive_bias != nullptr &&
-                      core::magnifier::probe(st, (int) qsa_index, run.pos0, p0, T, m.q_idx, IDXQ, m.steps_dev,
+                      core::magnifier::probe(st, (int) qsa_index, run.pos0, run.pos0 + run.n, p0, T, m.q_idx, IDXQ, m.steps_dev,
                                             m.steps_host.data(), m.sel_scores, m.sel_batch, m.max_blocks, m.cap, s,
                                             m.cs, magnify_err);
     if (!magnify_err.empty()) {
         err = magnify_err;
         return false;
     }
+    tick(3);
     for (int64_t t0 = 0; t0 < T; t0 += sel_win) {
         const int64_t nb = std::min(sel_win, T - t0);
         const int32_t* steps0 = m.steps_dev + t0 * basalt::kernels::kStepCount;
@@ -258,6 +273,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             }
         }
     }
+    tick(4);
     basalt::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                  : core::qsa_attn_pools(st);
     pools.kv_fp4 = st.kv_fp4;
@@ -297,6 +313,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
         gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
     }
+    tick(5);
     if (rows_i8) {
         const Gemm::I8Out o{wo->i8, wo->i8_scales, wo->ne1, m.bo, 0};
         m.gemm.i8_multi(nullptr, 1, T, ZV, &o, 1, i8::Epilogue::StoreBF16);
@@ -309,6 +326,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         err = "prefill: " + v.name("attn_output.weight") + " has neither an int8 copy (the pack's dense_i8 section) nor native GGUF blocks";
         return false;
     }
+    tick(6);
     ++qsa_index;
     return true;
 }

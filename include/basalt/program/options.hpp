@@ -66,6 +66,11 @@ struct CommonOptions {
     std::string kv_archive_dir;
     /// --kv-archive-codec FILE: the archive's pages coded with KVTC (a calibration file; empty: q4_0 pages as they are)
     std::string kv_archive_codec;
+    /// --kv-archive-memory on|off: with the codec, ended conversations stay on disk as parts and each new one starts with a
+    /// memory zone of their blocks its prompts want (on); off keeps the archive for the conversation's own far cells only.
+    /// The zone's choice costs prompt reads time, and blocks of an earlier conversation can stand in for the current one's
+    /// (a model asked about this document's facts answered with an earlier, similar document's)
+    bool kv_archive_memory = true;
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
     std::string ple_io = "direct";
