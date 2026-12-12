@@ -406,6 +406,7 @@ void mm(bool ta, bool tb, int M, int N, int K, const float* A, const float* B, f
 struct Args {
     std::string dump, index, gguf, out;
     std::string eval;   // a drafter to check on the held-out answers, untrained
+    std::string drafts_out;   // --drafts-out FILE: each held-out position's drafts (to mix with other drafters offline)
     std::string kind;   // prose, code or think: only the positions of that kind of text (spec/text_state.hpp); empty: all
     int vocab = 8192, rank = 512, steps = 8, epochs = 8, batch = 512;
     float lr = 2e-3f, dropout = 0.3f, wd = 0.1f;
@@ -452,6 +453,7 @@ int main(int argc, char** argv) {
         else if (k == "--out") a.out = val();
         else if (k == "--kind") a.kind = val();
         else if (k == "--eval") a.eval = val();
+        else if (k == "--drafts-out") a.drafts_out = val();
         else if (k == "--vocab") a.vocab = std::stoi(val());
         else if (k == "--rank") a.rank = std::stoi(val());
         else if (k == "--steps") a.steps = std::stoi(val());
@@ -967,6 +969,19 @@ int main(int argc, char** argv) {
         }
         std::unordered_map<int64_t, int64_t> at_of;   // (item, q) -> test position
         for (int64_t i = 0; i < NT; ++i) at_of[(int64_t) pos[(size_t) i].item * 1000000 + pos[(size_t) i].q] = i;
+        if (!a.drafts_out.empty()) {   // a line a position: its answer, q, then each step's token (-1: none) and chance
+            std::FILE* df = std::fopen(a.drafts_out.c_str(), "w");
+            if (!df) die("cannot write " + a.drafts_out);
+            for (int64_t i = 0; i < NT; ++i) {
+                std::fprintf(df, "%d %d", pos[(size_t) i].item, pos[(size_t) i].q);
+                for (int k = 0; k < K; ++k) {
+                    const int d = dtok[(size_t) i * K + k];
+                    std::fprintf(df, " %d:%.4f", d >= 0 && d < V ? vocab[(size_t) d] : -1, dprob[(size_t) i * K + k]);
+                }
+                std::fputc('\n', df);
+            }
+            std::fclose(df);
+        }
         for (float tau : {0.0f, 0.2f, 0.3f, 0.4f, 0.5f}) {
             int64_t steps_n = 0, kept = 0, drafted = 0;
             for (int ii : test_items) {
