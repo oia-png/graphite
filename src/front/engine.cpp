@@ -4,6 +4,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +25,38 @@ std::vector<std::string> split_ws(const std::string& s) {
 }
 
 bool starts(const std::string& s, const char* p) { return s.rfind(p, 0) == 0; }
+
+// a P line's fields from `at` on: <id> <lp> [<id>:<lp> ...] (BP lines have the slot first)
+GenEvent logprob_event(const std::vector<std::string>& f, size_t at) {
+    GenEvent lp;
+    lp.has_logprob = f.size() >= at + 2;
+    lp.a = f.size() >= at + 1 ? std::atoll(f[at].c_str()) : -1;   // the pick it is for
+    if (lp.has_logprob) lp.logprob = std::atof(f[at + 1].c_str());
+    for (size_t i = at + 2; i < f.size(); ++i) {
+        const size_t c = f[i].find(':');
+        if (c != std::string::npos) lp.top.emplace_back((int32_t) std::atol(f[i].substr(0, c).c_str()), std::atof(f[i].substr(c + 1).c_str()));
+    }
+    return lp;
+}
+
+// a DONE line's figures
+GenDone parse_done(const std::string& line) {
+    const auto f = split_ws(line);
+    GenDone done;
+    done.fields = f;
+    const auto num = [&](size_t i) { return i < f.size() ? std::atoll(f[i].c_str()) : 0LL; };
+    const auto dbl = [&](size_t i) { return i < f.size() ? std::atof(f[i].c_str()) : 0.0; };
+    done.generated = num(1);
+    done.prompt = num(2);
+    done.prompt_ms = dbl(3);
+    done.decode_ms = dbl(4);
+    done.finish = f.size() > 5 ? f[5] : "";
+    done.drafts_accepted = num(6);
+    done.drafts_offered = num(7);
+    done.reused = num(8);
+    done.windows = num(16);
+    return done;
+}
 
 // the engine's last error lines in its log (an engine that died before READY says why there)
 std::string last_error(const std::string& log_path) {
@@ -103,9 +136,17 @@ bool Engine::start(const std::string& exe, const std::vector<std::string>& args,
             const auto f = split_ws(line);
             context_ = f.size() > 1 ? std::atoll(f[1].c_str()) : 0;
             for (size_t i = 2; i < f.size(); ++i) can_stop_ = can_stop_ || f[i] == "stop";
+            std::lock_guard<std::mutex> lk(mu_);
+            slot_lines_.assign((size_t) std::max(0, std::atoi(info_.get_string("batch_slots").c_str())), {});
+            slot_ends_ = 0;
             return context_ > 0;
         }
     }
+}
+
+int Engine::slots() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return (int) slot_lines_.size();
 }
 
 bool Engine::alive() const {
@@ -147,8 +188,18 @@ void Engine::pump() {
         buf.erase(0, start);
         if (!got.empty()) {
             std::lock_guard<std::mutex> lk(mu_);
-            for (auto& l : got)
-                if (!starts(l, "CONV ") && !starts(l, "REUSED ")) lines_.push_back(std::move(l));   // figures, not replies
+            for (auto& l : got) {
+                if (starts(l, "CONV ") || starts(l, "REUSED ")) continue;   // figures, not replies
+                if (starts(l, "BT ") || starts(l, "BP ") || starts(l, "BDONE ")) {   // a batch slot's own lines
+                    const int b = std::atoi(l.c_str() + (l[1] == 'D' ? 6 : 3));
+                    if (b >= 0 && b < (int) slot_lines_.size()) {
+                        if (l[1] == 'D') ++slot_ends_;
+                        slot_lines_[(size_t) b].push_back(std::move(l));
+                    }
+                    continue;
+                }
+                lines_.push_back(std::move(l));
+            }
             cv_.notify_all();
         }
     }
@@ -157,12 +208,13 @@ void Engine::pump() {
     cv_.notify_all();
 }
 
-bool Engine::next_line(std::string& line, int timeout_ms, bool& eof) {
+bool Engine::next_line(std::string& line, int timeout_ms, bool& eof, int slot) {
     std::unique_lock<std::mutex> lk(mu_);
-    cv_.wait_for(lk, std::chrono::milliseconds(std::max(0, timeout_ms)), [&] { return !lines_.empty() || eof_; });
-    if (!lines_.empty()) {
-        line = std::move(lines_.front());
-        lines_.pop_front();
+    const auto q = [&]() -> std::deque<std::string>& { return slot >= 0 && slot < (int) slot_lines_.size() ? slot_lines_[(size_t) slot] : lines_; };
+    cv_.wait_for(lk, std::chrono::milliseconds(std::max(0, timeout_ms)), [&] { return !q().empty() || eof_; });
+    if (!q().empty()) {
+        line = std::move(q().front());
+        q().pop_front();
         eof = false;
         return true;
     }
@@ -177,48 +229,192 @@ bool Engine::send_line(const std::string& s) {
     return platform::pipe_write_all(pc->in_fd, s.data(), s.size());
 }
 
+bool Engine::send_request(const GenRequest& r, int slot) {
+    std::string keys;
+    for (const auto& [k, v] : r.keys) keys += " " + k + "=" + v;
+    const std::string at = slot >= 0 ? std::to_string(slot) + " " : "";
+    if (r.use_text) {
+        std::string plain;
+        for (const auto& [a, b] : r.plain) plain += (plain.empty() ? " plain=" : ",") + std::to_string(a) + ":" + std::to_string(b);
+        const std::string head = (slot >= 0 ? "BGENT " : "GENT ") + at + std::to_string(r.max_new) + keys + (r.clip ? " clip=1" : "") + " " +
+                                 std::to_string(r.text.size()) + plain + "\n";
+        return send_line(head + r.text);
+    }
+    std::string ids;
+    for (size_t i = 0; i < r.ids.size(); ++i) ids += (i ? "," : "") + std::to_string(r.ids[i]);
+    const std::string cmd = r.embeddings.empty() ? (slot >= 0 ? "BGEN " : "GEN ") : (slot >= 0 ? "BGENI " : "GENI ");
+    const std::string emb = r.embeddings.empty() ? "" : " " + r.embeddings;
+    return send_line(cmd + at + std::to_string(r.max_new) + keys + emb + " " + ids + "\n");
+}
+
 bool Engine::generate(const GenRequest& r, const std::function<bool(const GenEvent&)>& on_event, GenDone& done, std::string& err,
-                      bool& err_request, double beat_s, double silence_s) {
+                      bool& err_request, double beat_s, double silence_s, int slot) {
     err_request = false;
     if (!alive()) {
         err = "the engine is unavailable";
         return false;
     }
-    {   // lines left from an earlier request (a drained one) are not this one's
-        std::lock_guard<std::mutex> lk(mu_);
-        lines_.clear();
+    if (slot >= slots()) {
+        err = "no such batch slot";
+        return false;
     }
-    std::string keys;
-    for (const auto& [k, v] : r.keys) keys += " " + k + "=" + v;
-    std::string head;
-    if (r.use_text) {
-        std::string plain;
-        for (const auto& [a, b] : r.plain) plain += (plain.empty() ? " plain=" : ",") + std::to_string(a) + ":" + std::to_string(b);
-        head = "GENT " + std::to_string(r.max_new) + keys + (r.clip ? " clip=1" : "") + " " + std::to_string(r.text.size()) + plain + "\n";
-        if (!send_line(head + r.text)) {
+    // the control stream is one request's at a time: a solo run's whole, a slot's admission (the slots then run beside)
+    std::unique_lock<std::mutex> ctl(ctl_mu_);
+    for (bool admitted = false; !admitted;) {
+        {   // lines left from an earlier request (a drained one) are not this one's
+            std::lock_guard<std::mutex> lk(mu_);
+            lines_.clear();
+            if (slot >= 0) slot_lines_[(size_t) slot].clear();
+        }
+        if (!send_request(r, slot)) {
             err = "the engine is gone";
             return false;
         }
-    } else {
-        std::string ids;
-        for (size_t i = 0; i < r.ids.size(); ++i) ids += (i ? "," : "") + std::to_string(r.ids[i]);
-        const std::string cmd = r.embeddings.empty() ? "GEN " : "GENI ";
-        const std::string emb = r.embeddings.empty() ? "" : " " + r.embeddings;
-        if (!send_line(cmd + std::to_string(r.max_new) + keys + emb + " " + ids + "\n")) {
-            err = "the engine is gone";
-            return false;
+        auto heard = Clock::now(), beat = heard;
+        bool stopped = false, have_done = false, waits = false;
+        GenEvent lp;   // a P line waits for its T line
+        bool have_lp = false;
+        const auto stop = [&]() {
+            if (!stopped) send_line("STOP\n");
+            stopped = true;
+        };
+        // a heartbeat every beat_s whatever the engine says (the caller checks its client there, as the Python front's
+        // watcher does), not only after a quiet spell: during a long prompt read the engine talks twice a second
+        const auto heartbeat = [&]() {
+            if (stopped || std::chrono::duration<double>(Clock::now() - beat).count() < beat_s) return;
+            beat = Clock::now();
+            GenEvent e;
+            e.kind = GenEvent::Kind::Heartbeat;
+            if (!on_event(e)) stop();
+        };
+        while (true) {
+            std::string line;
+            bool eof = false;
+            if (!next_line(line, 250, eof)) {
+                if (eof) {
+                    err = "the engine died during the request";
+                    return false;
+                }
+                const double quiet = std::chrono::duration<double>(Clock::now() - heard).count();
+                if (silence_s > 0 && quiet > silence_s) {
+                    // ended, as serve/engine/process.py does: its late lines must not become the next request's reply
+                    err = "the engine said nothing for " + std::to_string((int) quiet) + " s during the request; it was stopped";
+                    kill();
+                    return false;
+                }
+                heartbeat();
+                continue;
+            }
+            heard = Clock::now();
+            heartbeat();
+            if (starts(line, "DONE")) {
+                done = parse_done(line);
+                have_done = true;
+                if (slot < 0) return true;
+                continue;   // the admission's figures: its BADM follows
+            }
+            if (slot >= 0 && starts(line, "BWAIT ")) {   // no room in the KV pool until a slot ends: then ask again
+                waits = true;
+                break;
+            }
+            if (slot >= 0 && starts(line, "BADM ")) {
+                const auto f = split_ws(line);
+                const int c = f.size() > 2 ? std::atoi(f[2].c_str()) : 0;
+                if (!have_done) {
+                    err = "the engine admitted the request without its figures";
+                    return false;
+                }
+                if (c == 0) return true;   // it ended in its admission
+                admitted = true;
+                break;
+            }
+            if (starts(line, "ERR")) {
+                err = line.size() > 4 ? line.substr(4) : "the engine failed";
+                err_request = request_error(err);
+                return false;
+            }
+            if (stopped) continue;   // after STOP only DONE matters
+            GenEvent e;
+            if (starts(line, "P ")) {
+                lp = logprob_event(split_ws(line), 1);
+                have_lp = true;
+                continue;
+            }
+            if (starts(line, "T ")) {
+                const int64_t id = std::atoll(line.c_str() + 2);
+                e = have_lp && lp.a == id ? lp : GenEvent{};   // a P line for another id is not this pick's (logprobs.py token)
+                have_lp = false;
+                e.kind = GenEvent::Kind::Token;
+                e.a = id;
+            } else if (starts(line, "PT ")) {
+                const auto f = split_ws(line);
+                e.kind = GenEvent::Kind::Counted;
+                e.a = f.size() > 1 ? std::atoll(f[1].c_str()) : 0;
+                e.b = f.size() > 2 ? std::atoll(f[2].c_str()) : 0;
+            } else if (starts(line, "PP ") || starts(line, "PL ")) {
+                const auto f = split_ws(line);
+                e.kind = GenEvent::Kind::Progress;
+                e.a = f.size() > 1 ? std::atoll(f[1].c_str()) : 0;
+                e.b = f.size() > 2 ? std::atoll(f[2].c_str()) : 0;
+                e.rate = f.size() > 4 ? std::atof(f[4].c_str()) : 0.0;
+            } else if (starts(line, "RESUME ")) {
+                e.kind = GenEvent::Kind::Resume;
+                e.a = std::atoll(line.c_str() + 7);
+            } else {
+                continue;   // INFO, VRAM, console figures: not this request's
+            }
+            if (!on_event(e)) stop();
+        }
+        if (waits) {   // the control stream is free for others while this one waits for a slot's end
+            uint64_t seen;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                seen = slot_ends_;
+            }
+            ctl.unlock();
+            std::unique_lock<std::mutex> lk(mu_);
+            while (slot_ends_ == seen && !eof_) {
+                cv_.wait_for(lk, std::chrono::milliseconds(250));
+                lk.unlock();
+                GenEvent e;
+                e.kind = GenEvent::Kind::Heartbeat;
+                const bool go_on = on_event(e);
+                lk.lock();
+                if (!go_on) {
+                    err = "the request was cancelled while it waited for room";
+                    return false;
+                }
+            }
+            if (eof_) {
+                err = "the engine died during the request";
+                return false;
+            }
+            lk.unlock();
+            ctl.lock();
         }
     }
+    ctl.unlock();
+    // in the slot: the admission's figures (its prompt, its first token's time) and the slot's own
+    GenDone slot_done;
+    if (!slot_run(slot, on_event, slot_done, err, beat_s, silence_s)) return false;
+    done.generated = slot_done.generated;
+    done.finish = slot_done.finish;
+    done.decode_ms += slot_done.decode_ms;
+    done.drafts_accepted += slot_done.drafts_accepted;
+    done.drafts_offered += slot_done.drafts_offered;
+    done.windows += slot_done.windows;
+    return true;
+}
+
+bool Engine::slot_run(int slot, const std::function<bool(const GenEvent&)>& on_event, GenDone& done, std::string& err, double beat_s,
+                      double silence_s) {
     auto heard = Clock::now(), beat = heard;
     bool stopped = false;
-    GenEvent lp;   // a P line waits for its T line
-    bool have_lp = false;
+    std::deque<GenEvent> lps;   // BP lines wait for their BT line, in order
     const auto stop = [&]() {
-        if (!stopped) send_line("STOP\n");
+        if (!stopped) send_line("BSTOP " + std::to_string(slot) + "\n");
         stopped = true;
     };
-    // a heartbeat every beat_s whatever the engine says (the caller checks its client there, as the Python front's
-    // watcher does), not only after a quiet spell: during a long prompt read the engine talks twice a second
     const auto heartbeat = [&]() {
         if (stopped || std::chrono::duration<double>(Clock::now() - beat).count() < beat_s) return;
         beat = Clock::now();
@@ -229,15 +425,14 @@ bool Engine::generate(const GenRequest& r, const std::function<bool(const GenEve
     while (true) {
         std::string line;
         bool eof = false;
-        if (!next_line(line, 250, eof)) {
+        if (!next_line(line, 250, eof, slot)) {
             if (eof) {
                 err = "the engine died during the request";
                 return false;
             }
             const double quiet = std::chrono::duration<double>(Clock::now() - heard).count();
             if (silence_s > 0 && quiet > silence_s) {
-                // ended, as serve/engine/process.py does: its late lines must not become the next request's reply
-                err = "the engine said nothing for " + std::to_string((int) quiet) + " s during the request; it was stopped";
+                err = "the engine said nothing to slot " + std::to_string(slot) + " for " + std::to_string((int) quiet) + " s; it was stopped";
                 kill();
                 return false;
             }
@@ -246,67 +441,37 @@ bool Engine::generate(const GenRequest& r, const std::function<bool(const GenEve
         }
         heard = Clock::now();
         heartbeat();
-        if (starts(line, "DONE")) {
-            const auto f = split_ws(line);
+        const auto f = split_ws(line);
+        if (f[0] == "BDONE") {   // BDONE <slot> <n> <finish> <ms> [<accepted> <offered> <windows> ...]
+            const auto num = [&](size_t i) { return i < f.size() ? std::atoll(f[i].c_str()) : 0LL; };
             done = GenDone{};
             done.fields = f;
-            const auto num = [&](size_t i) { return i < f.size() ? std::atoll(f[i].c_str()) : 0LL; };
-            const auto dbl = [&](size_t i) { return i < f.size() ? std::atof(f[i].c_str()) : 0.0; };
-            done.generated = num(1);
-            done.prompt = num(2);
-            done.prompt_ms = dbl(3);
-            done.decode_ms = dbl(4);
-            done.finish = f.size() > 5 ? f[5] : "";
-            done.drafts_accepted = num(6);
-            done.drafts_offered = num(7);
-            done.reused = num(8);
-            done.windows = num(16);
+            done.generated = num(2);
+            done.finish = f.size() > 3 ? f[3] : "";
+            done.decode_ms = f.size() > 4 ? std::atof(f[4].c_str()) : 0.0;
+            done.drafts_accepted = num(5);
+            done.drafts_offered = num(6);
+            done.windows = num(7);
             return true;
         }
-        if (starts(line, "ERR")) {
-            err = line.size() > 4 ? line.substr(4) : "the engine failed";
-            err_request = request_error(err);
-            return false;
-        }
-        if (stopped) continue;   // after STOP only DONE matters
-        GenEvent e;
-        if (starts(line, "P ")) {
-            const auto f = split_ws(line);
-            lp = GenEvent{};
-            lp.has_logprob = f.size() >= 3;
-            lp.a = f.size() >= 2 ? std::atoll(f[1].c_str()) : -1;   // the pick it is for
-            if (lp.has_logprob) lp.logprob = std::atof(f[2].c_str());
-            for (size_t i = 3; i < f.size(); ++i) {
-                const size_t c = f[i].find(':');
-                if (c != std::string::npos) lp.top.emplace_back((int32_t) std::atol(f[i].substr(0, c).c_str()), std::atof(f[i].substr(c + 1).c_str()));
-            }
-            have_lp = true;
+        if (stopped) continue;   // after BSTOP only BDONE matters
+        if (f[0] == "BP") {
+            lps.push_back(logprob_event(f, 2));
             continue;
         }
-        if (starts(line, "T ")) {
-            const int64_t id = std::atoll(line.c_str() + 2);
-            e = have_lp && lp.a == id ? lp : GenEvent{};   // a P line for another id is not this pick's (logprobs.py token)
-            have_lp = false;
-            e.kind = GenEvent::Kind::Token;
-            e.a = id;
-        } else if (starts(line, "PT ")) {
-            const auto f = split_ws(line);
-            e.kind = GenEvent::Kind::Counted;
-            e.a = f.size() > 1 ? std::atoll(f[1].c_str()) : 0;
-            e.b = f.size() > 2 ? std::atoll(f[2].c_str()) : 0;
-        } else if (starts(line, "PP ") || starts(line, "PL ")) {
-            const auto f = split_ws(line);
-            e.kind = GenEvent::Kind::Progress;
-            e.a = f.size() > 1 ? std::atoll(f[1].c_str()) : 0;
-            e.b = f.size() > 2 ? std::atoll(f[2].c_str()) : 0;
-            e.rate = f.size() > 4 ? std::atof(f[4].c_str()) : 0.0;
-        } else if (starts(line, "RESUME ")) {
-            e.kind = GenEvent::Kind::Resume;
-            e.a = std::atoll(line.c_str() + 7);
-        } else {
-            continue;   // INFO, VRAM, console figures: not this request's
+        if (f[0] == "BT") {
+            for (size_t i = 2; i < f.size() && !stopped; ++i) {
+                const int64_t id = std::atoll(f[i].c_str());
+                GenEvent e;
+                if (!lps.empty()) {
+                    if (lps.front().a == id) e = lps.front();
+                    lps.pop_front();
+                }
+                e.kind = GenEvent::Kind::Token;
+                e.a = id;
+                if (!on_event(e)) stop();
+            }
         }
-        if (!on_event(e)) stop();
     }
 }
 
@@ -318,6 +483,7 @@ bool Engine::encode_images(const std::vector<std::pair<std::string, std::string>
         err = "the engine is not running";
         return false;
     }
+    std::lock_guard<std::mutex> ctl(ctl_mu_);   // its replies come on the control stream
     {
         std::lock_guard<std::mutex> lk(mu_);
         lines_.clear();

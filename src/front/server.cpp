@@ -1463,6 +1463,7 @@ bool Front::load_engine(std::string& err) {
     const double t0 = now_f();
     if (!engine_.start(cfg_.engine_exe, args, cfg_.engine_log, err)) return false;
     ctx_ = engine_.context();
+    size_lanes();
     if (!eos_merged_) {   // the first load, before any request reads them
         for (const int32_t id : engine_.eos_ids())
             if (std::find(eos_ids_.begin(), eos_ids_.end(), id) == eos_ids_.end()) eos_ids_.push_back(id);
@@ -1474,7 +1475,7 @@ bool Front::load_engine(std::string& err) {
     return true;
 }
 
-bool Front::ensure_engine(std::string& err, bool holding_gen) {
+bool Front::ensure_engine(std::string& err) {
     {
         std::unique_lock<std::mutex> lk(life_mu_);
         life_cv_.wait(lk, [&] { return load_ != Load::Loading; });
@@ -1488,9 +1489,8 @@ bool Front::ensure_engine(std::string& err, bool holding_gen) {
         std::lock_guard<std::mutex> lk(live_mu_);
         last_request_at_ = now_f();   // a load is a request's start: the idle unload waits for it
     }
-    // a (re)load holds the solo engine, as serve/service.py loads under its fifo (lock order: gen_mu_, then life_mu_)
-    std::unique_lock<std::mutex> g(gen_mu_, std::defer_lock);
-    if (!holding_gen) g.lock();
+    // a (re)load holds the engine whole, as serve/service.py loads under its fifo (lock order: gen_mu_, then life_mu_)
+    std::unique_lock<std::shared_mutex> g(gen_mu_);
     std::unique_lock<std::mutex> lk(life_mu_);
     life_cv_.wait(lk, [&] { return load_ != Load::Loading; });
     if (load_ == Load::Loaded && engine_.alive()) return true;   // another request loaded it meanwhile
@@ -1511,11 +1511,12 @@ bool Front::ensure_engine(std::string& err, bool holding_gen) {
 }
 
 std::string Front::unload_engine() {
-    std::unique_lock<std::mutex> g(gen_mu_, std::try_to_lock);
+    std::unique_lock<std::shared_mutex> g(gen_mu_, std::try_to_lock);
     if (!g.owns_lock()) return "busy";
     {
         std::lock_guard<std::mutex> lk(live_mu_);
-        if (live_.busy) return "busy";
+        for (const Live& l : live_)
+            if (l.busy) return "busy";
     }
     {
         std::lock_guard<std::mutex> lk(reqs_mu_);
@@ -1535,49 +1536,111 @@ std::string Front::unload_engine() {
     return "unloaded";
 }
 
-bool Front::run_gen(const GenRequest& g, const std::function<bool(const GenEvent&)>& on_event, GenDone& done, std::string& err,
+bool Front::run_gen(int lane, const GenRequest& g, const std::function<bool(const GenEvent&)>& on_event, GenDone& done, std::string& err,
                     bool& err_request) {
+    const int slot = engine_.slots() > 0 ? lane : -1;
     return engine_.generate(g, [&](const GenEvent& e) {
         {
             std::lock_guard<std::mutex> lk(live_mu_);
+            Live& live = live_[(size_t) lane];
             switch (e.kind) {
             case GenEvent::Kind::Counted:
-                if (live_.prompt == 0) live_.prompt = e.a;
+                if (live.prompt == 0) live.prompt = e.a;
                 break;
             case GenEvent::Kind::Progress:
-                live_.prefill_done = e.a;
+                live.prefill_done = e.a;
                 break;
             case GenEvent::Kind::Resume:
-                if (live_.reused < 0) live_.reused = e.a;
+                if (live.reused < 0) live.reused = e.a;
                 break;
             case GenEvent::Kind::Token:
-                if (live_.first_token < 0) live_.first_token = now_f();
-                ++live_.generated;
+                if (live.first_token < 0) live.first_token = now_f();
+                ++live.generated;
                 break;
             default:
                 break;
             }
         }
         return on_event(e);
-    }, done, err, err_request);
+    }, done, err, err_request, 1.0, 300.0, slot);
 }
 
-void Front::begin_live(const char* api, int64_t max_tokens) {
+void Front::begin_live(int lane, const char* api, int64_t max_tokens) {
     std::lock_guard<std::mutex> lk(live_mu_);
-    live_ = Live{};
-    live_.busy = true;
-    live_.api = api;
-    live_.started = now_f();
-    live_.max_tokens = max_tokens;
+    Live& live = live_[(size_t) lane];
+    live = Live{};
+    live.busy = true;
+    live.api = api;
+    live.started = now_f();
+    live.max_tokens = max_tokens;
 }
 
-void Front::end_live(const Json& timings) {
+void Front::end_live(int lane, const Json& timings) {
     std::lock_guard<std::mutex> lk(live_mu_);
-    ctx_held_ = live_.prompt + live_.generated;
+    Live& live = live_[(size_t) lane];
+    ctx_held_[(size_t) lane] = live.prompt + live.generated;
     if (!timings.is_null()) last_timings_ = timings;
-    live_.busy = false;
+    live.busy = false;
     ++requests_done_;
     last_request_at_ = now_f();
+}
+
+// a request's lane and its shared hold of the engine, given back at its end
+struct Front::LaneHold {
+    Front& f;
+    std::shared_lock<std::shared_mutex> g;
+    int id;
+    LaneHold(Front& front, const std::string& text) : f(front), g(front.gen_mu_), id(front.take_lane(text)) {}
+    ~LaneHold() { f.give_lane(id); }
+    LaneHold(const LaneHold&) = delete;
+    LaneHold& operator=(const LaneHold&) = delete;
+};
+
+int Front::take_lane(const std::string& text) {
+    std::unique_lock<std::mutex> lk(lane_mu_);
+    const uint64_t ticket = lane_tickets_++;
+    lane_cv_.wait(lk, [&] {
+        if (ticket != lane_turn_) return false;
+        for (const Lane& l : lanes_)
+            if (!l.busy) return true;
+        return false;
+    });
+    int best = -1;
+    size_t best_head = 0;
+    for (int i = 0; i < (int) lanes_.size(); ++i) {
+        const Lane& l = lanes_[(size_t) i];
+        if (l.busy) continue;
+        size_t head = 0;
+        const size_t n = std::min(l.text.size(), text.size());
+        while (head < n && l.text[head] == text[head]) ++head;
+        if (best < 0 || head > best_head || (head == best_head && l.used < lanes_[(size_t) best].used)) {
+            best = i;
+            best_head = head;
+        }
+    }
+    Lane& l = lanes_[(size_t) best];
+    l.busy = true;
+    l.text = text;
+    l.used = now_f();
+    ++lane_turn_;
+    lane_cv_.notify_all();
+    return best;
+}
+
+void Front::give_lane(int lane) {
+    std::lock_guard<std::mutex> lk(lane_mu_);
+    if (lane >= 0 && lane < (int) lanes_.size()) lanes_[(size_t) lane].busy = false;
+    lane_cv_.notify_all();
+}
+
+void Front::size_lanes() {
+    const size_t n = (size_t) std::max(1, engine_.slots());
+    std::lock_guard<std::mutex> lk(lane_mu_);
+    std::lock_guard<std::mutex> lk2(live_mu_);
+    if (lanes_.size() == n) return;
+    lanes_.assign(n, Lane{});
+    live_.assign(n, Live{});
+    ctx_held_.assign(n, 0);
 }
 
 Json Front::model_row() {
@@ -1613,52 +1676,55 @@ Json Front::model_row() {
     return m;
 }
 
-// /slots: the solo engine's one slot, as serve/service.py slot_table writes a row
+// /slots: a row per lane (the engine's batch slots, or the solo engine's one), as serve/service.py slot_table writes it
 Json Front::slot_rows() {
     std::lock_guard<std::mutex> lk(live_mu_);
     const double now = now_f();
-    Json row = Json::object();
-    row["id"] = 0;
-    row["n_ctx"] = ctx_.load();
-    row["is_processing"] = live_.busy;
-    row["state"] = "idle";
-    row["api"] = Json();
-    row["model"] = Json();
-    row["tok_s"] = 0.0;
-    row["generated"] = 0;
-    row["max_tokens"] = Json();
-    row["prompt_tokens"] = 0;
-    row["prefill_done"] = 0;
-    row["reused"] = Json();
-    row["ttft_s"] = Json();
-    row["draft_len"] = Json();
-    row["ctx_used"] = ctx_held_;
-    row["drafts_offered"] = Json();
-    row["drafts_accepted"] = Json();
-    row["started"] = Json();
-    row["path"] = Json();
-    row["prompt_ms"] = Json();
-    row["accept_pos"] = Json();
-    row["accept_hist"] = Json();
-    row["hit"] = Json();
-    if (live_.busy) {
-        const bool decoding = live_.first_token >= 0;
-        row["state"] = decoding ? "decoding" : "prefill";
-        row["api"] = live_.api;
-        row["model"] = cfg_.alias;
-        const double dt = now - live_.first_token;
-        row["tok_s"] = decoding && dt > 0 ? std::round(live_.generated / dt * 10) / 10 : 0.0;
-        row["generated"] = live_.generated;
-        row["max_tokens"] = live_.max_tokens > 0 ? Json(live_.max_tokens) : Json();
-        row["prompt_tokens"] = live_.prompt;
-        row["prefill_done"] = decoding ? live_.prompt : std::min(live_.prefill_done, live_.prompt);
-        row["ctx_used"] = live_.prompt + live_.generated;
-        row["reused"] = live_.reused >= 0 ? Json(live_.reused) : Json();
-        row["ttft_s"] = decoding ? Json(std::round((live_.first_token - live_.started) * 100) / 100) : Json();
-        row["started"] = live_.started;
-    }
     Json rows = Json::array();
-    rows.push_back(row);
+    for (size_t lane = 0; lane < live_.size(); ++lane) {
+        const Live& live = live_[lane];
+        Json row = Json::object();
+        row["id"] = (int64_t) lane;
+        row["n_ctx"] = ctx_.load();
+        row["is_processing"] = live.busy;
+        row["state"] = "idle";
+        row["api"] = Json();
+        row["model"] = Json();
+        row["tok_s"] = 0.0;
+        row["generated"] = 0;
+        row["max_tokens"] = Json();
+        row["prompt_tokens"] = 0;
+        row["prefill_done"] = 0;
+        row["reused"] = Json();
+        row["ttft_s"] = Json();
+        row["draft_len"] = Json();
+        row["ctx_used"] = ctx_held_[lane];
+        row["drafts_offered"] = Json();
+        row["drafts_accepted"] = Json();
+        row["started"] = Json();
+        row["path"] = Json();
+        row["prompt_ms"] = Json();
+        row["accept_pos"] = Json();
+        row["accept_hist"] = Json();
+        row["hit"] = Json();
+        if (live.busy) {
+            const bool decoding = live.first_token >= 0;
+            row["state"] = decoding ? "decoding" : "prefill";
+            row["api"] = live.api;
+            row["model"] = cfg_.alias;
+            const double dt = now - live.first_token;
+            row["tok_s"] = decoding && dt > 0 ? std::round(live.generated / dt * 10) / 10 : 0.0;
+            row["generated"] = live.generated;
+            row["max_tokens"] = live.max_tokens > 0 ? Json(live.max_tokens) : Json();
+            row["prompt_tokens"] = live.prompt;
+            row["prefill_done"] = decoding ? live.prompt : std::min(live.prefill_done, live.prompt);
+            row["ctx_used"] = live.prompt + live.generated;
+            row["reused"] = live.reused >= 0 ? Json(live.reused) : Json();
+            row["ttft_s"] = decoding ? Json(std::round((live.first_token - live.started) * 100) / 100) : Json();
+            row["started"] = live.started;
+        }
+        rows.push_back(row);
+    }
     return rows;
 }
 
@@ -1697,8 +1763,11 @@ Json Front::status_json() {
     s["context"]["max_positions"] = ctx;
     s["context"]["elastic_kv_ceiling"] = info.get("elastic_kv_ceiling") ? *info.get("elastic_kv_ceiling") : Json();
     s["concurrency"] = Json::object();
-    s["concurrency"]["serving"] = 1;
-    s["concurrency"]["requested"] = 1;
+    {
+        std::lock_guard<std::mutex> lk(lane_mu_);
+        s["concurrency"]["serving"] = (int64_t) std::max<size_t>(1, lanes_.size());
+    }
+    s["concurrency"]["requested"] = (int64_t) std::max(1, cfg_.max_running);
     Json dialects = Json::array();
     dialects.push_back("/v1/chat/completions");
     dialects.push_back("/v1/completions");
@@ -1710,8 +1779,10 @@ Json Front::status_json() {
     {
         std::lock_guard<std::mutex> lk(live_mu_);
         s["activity"] = Json::object();
-        s["activity"]["requests"] = requests_done_ + (live_.busy ? 1 : 0);
-        s["activity"]["in_flight"] = live_.busy ? 1 : 0;
+        int64_t busy = 0;
+        for (const Live& l : live_) busy += l.busy ? 1 : 0;
+        s["activity"]["requests"] = requests_done_ + busy;
+        s["activity"]["in_flight"] = busy;
         s["activity"]["last_request_at"] = last_request_at_ > 0 ? Json((int64_t) last_request_at_) : Json();
         s["last_timings"] = last_timings_;
     }
@@ -1734,7 +1805,10 @@ Json Front::props_json() {
     p["default_generation_settings"] = Json::object();
     p["default_generation_settings"]["n_ctx"] = ctx_.load();
     p["default_generation_settings"]["params"] = params;
-    p["total_slots"] = 1;
+    {
+        std::lock_guard<std::mutex> lk(lane_mu_);
+        p["total_slots"] = (int64_t) std::max<size_t>(1, lanes_.size());
+    }
     p["model_alias"] = cfg_.alias;
     p["chat_template"] = template_src_;
     p["modalities"] = Json::object();
@@ -1907,11 +1981,11 @@ void Front::completions(const http::Request& req, http::Response& res, const Jso
         c["choices"].push_back(ch);
         return c;
     };
-    std::lock_guard<std::mutex> lk(gen_mu_);
-    if (std::string lerr; !engine_.alive() && !ensure_engine(lerr, true)) return error_reply(res, 503, lerr, "server_error");
-    begin_live("completions", want);
+    LaneHold lane(*this, g.text);
+    if (!engine_.alive()) return error_reply(res, 503, "the engine stopped; the next request loads it again", "server_error");
+    begin_live(lane.id, "completions", want);
     Json live_t;
-    const auto live_end = [&] { end_live(live_t); };
+    const auto live_end = [&] { end_live(lane.id, live_t); };
     ScopeExit<decltype(live_end)> live_guard{live_end};
     if (stream && !res.sse_begin()) return;
     GenDone done;
@@ -1919,7 +1993,7 @@ void Front::completions(const http::Request& req, http::Response& res, const Jso
     bool err_request = false;
     KeepAlive ka;
     bool eos = false;
-    const bool ok = run_gen(g, [&](const GenEvent& e) {
+    const bool ok = run_gen(lane.id, g, [&](const GenEvent& e) {
         if (e.kind == GenEvent::Kind::Counted) prompt_tokens = e.a;
         if (e.kind == GenEvent::Kind::Heartbeat) {
             if (res.client_gone() || (stream && ka.due() && !res.sse_comment("keep-alive"))) {
@@ -2127,12 +2201,13 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
         while (finished_.size() > 1024) finished_.erase(finished_.begin());
     };
     ScopeExit<decltype(unregister)> live_registered{unregister};
-    std::lock_guard<std::mutex> lk(gen_mu_);
-    if (std::string lerr; !engine_.alive() && !ensure_engine(lerr, true)) return fail(503, lerr);
+    if (std::string lerr; !ensure_engine(lerr)) return fail(503, lerr);
+    LaneHold lane(*this, job.prompt);
+    if (!engine_.alive()) return fail(503, "the engine stopped; the next request loads it again");
     set_state("prompt");
-    begin_live(job.api, job.want);
+    begin_live(lane.id, job.api, job.want);
     Json live_t;
-    const auto live_end = [&] { end_live(live_t); };
+    const auto live_end = [&] { end_live(lane.id, live_t); };
     ScopeExit<decltype(live_end)> live_guard{live_end};
     if (!job.images.empty()) {   // the prompt as ids: each image's pad as many pads as it has tokens (serve/service.py _expand_images)
         std::vector<int32_t> ids, pad, start, literal;
@@ -2269,7 +2344,7 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
         pass.max_new = cap;
         const int64_t n_pass0 = generated;
         bool wrap = false, looped = false, ended_thinking = false, resumed = false, broke = false, opens = false, asked = false;
-        ok = run_gen(pass, [&](const GenEvent& e) {
+        ok = run_gen(lane.id, pass, [&](const GenEvent& e) {
             if (e.kind == GenEvent::Kind::Counted) {
                 if (prompt_tokens == 0) prompt_tokens = e.a;
                 if (!ensure_begun(prompt_tokens)) return false;

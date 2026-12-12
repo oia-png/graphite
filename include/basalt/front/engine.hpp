@@ -1,7 +1,9 @@
 // include/basalt/front/engine.hpp - the native front's engine client (docs/design/native-front.md): one engine child
 // (`basalt --serve <args>`) driven over its stdin/stdout line protocol (src/program/serve/protocol.cpp, commands.cpp;
 // the protocol's summary is at the head of serve/engine/process.py): start and READY, the INFO facts, a solo request
-// (GENT with the text, or GEN with token ids) and its events, STOP, QUIT.
+// (GENT with the text, or GEN with token ids) and its events, STOP, QUIT; with batch slots (INFO batch_slots=N) a request
+// runs in a slot: BGENT/BGEN admits it (its prompt read as a GEN 1, then BADM, or BWAIT when the KV pool has no room
+// until a slot ends), BT/BP/BDONE carry the slot's tokens, BSTOP ends it.
 #pragma once
 
 #include "basalt/front/json.hpp"
@@ -64,6 +66,8 @@ public:
                int ready_s = 900);
     bool alive() const;
     int64_t context() const { return context_; }
+    /// The engine's batch slots (INFO batch_slots), 0 for the solo engine.
+    int slots() const;
     bool can_stop() const { return can_stop_; }
     /// The INFO facts (k=v of every INFO line before READY), as strings.
     Json info() const;   // a copy: a load writes it while the status routes read it
@@ -72,8 +76,10 @@ public:
     /// Runs one solo request: `on_event` gets each event (a heartbeat every `beat_s` seconds of quiet); returning
     /// false stops the request (STOP, then the lines up to DONE are drained). False with `err` on ERR, a dead engine
     /// or silence; `err_request` tells a client's fault (the prompt does not fit) from an engine failure.
+    /// `slot` >= 0 runs it in that batch slot (the caller owns the slot until this returns); the events and the figures
+    /// are a solo run's. Requests in different slots run at once.
     bool generate(const GenRequest& r, const std::function<bool(const GenEvent&)>& on_event, GenDone& done, std::string& err,
-                  bool& err_request, double beat_s = 1.0, double silence_s = 300.0);
+                  bool& err_request, double beat_s = 1.0, double silence_s = 300.0, int slot = -1);
     /// ENC: the engine's own image encoder reads each (image file, output file); one token count per image. False with
     /// `err` (`refused`: the engine could not read an image, the client's fault).
     bool encode_images(const std::vector<std::pair<std::string, std::string>>& jobs, std::vector<int64_t>& tokens, std::string& err,
@@ -85,15 +91,24 @@ public:
 
 private:
     bool send_line(const std::string& s);
-    // the next stdout line, waiting at most timeout_ms; false at the timeout; `eof` when the engine is gone
-    bool next_line(std::string& line, int timeout_ms, bool& eof);
+    // the next stdout line (of the control stream, or of batch slot `slot`), waiting at most timeout_ms; false at the
+    // timeout; `eof` when the engine is gone
+    bool next_line(std::string& line, int timeout_ms, bool& eof, int slot = -1);
     void pump();
+    // the request line: GENT/GEN, or BGENT/BGEN in a slot
+    bool send_request(const GenRequest& r, int slot);
+    // a slot's run after its admission: BT/BP to events, BDONE to its figures
+    bool slot_run(int slot, const std::function<bool(const GenEvent&)>& on_event, GenDone& done, std::string& err, double beat_s,
+                  double silence_s);
 
     void* proc_ = nullptr;   // platform::PipedChild
     std::thread pump_;
     mutable std::mutex mu_;
     std::condition_variable cv_;
-    std::deque<std::string> lines_;
+    std::deque<std::string> lines_;                 // the control stream (solo replies, admissions, ENC, ...)
+    std::vector<std::deque<std::string>> slot_lines_;   // each batch slot's BT/BP/BDONE lines
+    uint64_t slot_ends_ = 0;                        // BDONE lines so far (a request told BWAIT waits for the next)
+    std::mutex ctl_mu_;                             // one reader of the control stream at a time
     bool eof_ = false;
     int64_t context_ = 0;
     bool can_stop_ = false;

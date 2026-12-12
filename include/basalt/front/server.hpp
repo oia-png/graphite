@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <thread>
 #include <string>
 #include <vector>
@@ -32,6 +33,7 @@ struct FrontConfig {
     std::string engine_log;           ///< the engine's stderr
     std::string host = "127.0.0.1";
     int port = 8080;
+    int max_running = 1;              ///< the config's max-running (the engine's batch slots it asks for)
     std::string api_key;              ///< empty: none
     Json sampling_defaults = Json::object();   ///< the config's sampling (temperature, top_p, ...) under each request's
     std::string reasoning_effort;     ///< the config's default effort, for a request that names none
@@ -85,19 +87,35 @@ private:
     // between requests by POST /unload (QUIT: the engine writes what it holds first), loaded again by the next request
     enum class Load { Unloaded, Loading, Loaded, Failed };
     bool load_engine(std::string& err);     // starts the engine (life_mu_ not held, no other start or end running)
-    // waits for a load under way; loads an unloaded or dead engine, holding gen_mu_ (taken here unless `holding_gen`): a
-    // request still draining the old engine's lines must not see it restarted under it
-    bool ensure_engine(std::string& err, bool holding_gen = false);
+    // waits for a load under way; loads an unloaded or dead engine, holding gen_mu_ whole: a request still draining the
+    // old engine's lines must not see it restarted under it (requests call it before they take a lane)
+    bool ensure_engine(std::string& err);
     std::string unload_engine();            // "unloaded", "not loaded" or "busy"
     Json model_row();
     Json slot_rows();
     Json status_json();
     Json props_json();
-    // one solo run, its events counted into the live request's figures
-    bool run_gen(const GenRequest& g, const std::function<bool(const GenEvent&)>& on_event, GenDone& done, std::string& err,
+    // one run in lane `lane` (its batch slot, or the solo engine), its events counted into the lane's live figures
+    bool run_gen(int lane, const GenRequest& g, const std::function<bool(const GenEvent&)>& on_event, GenDone& done, std::string& err,
                  bool& err_request);
-    void begin_live(const char* api, int64_t max_tokens);
-    void end_live(const Json& timings);
+    void begin_live(int lane, const char* api, int64_t max_tokens);
+    void end_live(int lane, const Json& timings);
+    // lanes: the engine's batch slots, one request each (one lane for the solo engine). A request takes the free lane
+    // whose last prompt shares the longest head with its own (its conversation's K/V likely sits in that slot), the
+    // requests in their arrival order; gen_mu_ is held shared meanwhile (a load, an unload or the end takes it whole).
+    struct Lane {
+        bool busy = false;
+        std::string text;   // the last prompt it ran
+        double used = 0;
+    };
+    struct LaneHold;
+    int take_lane(const std::string& text);
+    void give_lane(int lane);
+    void size_lanes();   // after a load: a lane per batch slot of the engine
+    std::mutex lane_mu_;
+    std::condition_variable lane_cv_;
+    std::vector<Lane> lanes_;
+    uint64_t lane_tickets_ = 0, lane_turn_ = 0;
     std::mutex life_mu_;
     std::condition_variable life_cv_;
     Load load_ = Load::Unloaded;
@@ -125,7 +143,7 @@ private:
     std::map<std::string, std::shared_ptr<LiveReq>> reqs_;
     std::vector<std::pair<std::string, std::string>> finished_;   // (id or client id, request id), oldest first
     std::set<std::string> host_names_;   // the names this server answers to without an API key (DNS-rebinding check)
-    // the request the solo engine runs, and the last one (serve/service.py status, slot_last, last_timings)
+    // each lane's request (serve/service.py status, slot_last, last_timings), and the last timings
     struct Live {
         bool busy = false;
         std::string api;
@@ -133,8 +151,8 @@ private:
         int64_t prompt = 0, prefill_done = 0, generated = 0, max_tokens = -1, reused = -1;
     };
     std::mutex live_mu_;
-    Live live_;
-    int64_t ctx_held_ = 0;
+    std::vector<Live> live_ = std::vector<Live>(1);
+    std::vector<int64_t> ctx_held_ = std::vector<int64_t>(1, 0);
     Json last_timings_;
     int64_t requests_done_ = 0;
     double last_request_at_ = 0;
@@ -146,7 +164,7 @@ private:
     std::vector<int32_t> eos_ids_;
     bool llama_ = false, thinks_ = false;   // the family: Llama 3 turns and calls; Qwen3 opens a <think> block
     bool qwen4_ = false;                    // Qwen4: its own encoder (front/qwen4.hpp) and the Qwen parser
-    std::mutex gen_mu_;   // the solo engine runs one request at a time
+    std::shared_mutex gen_mu_;   // requests hold it shared (each in its lane); loads, unloads and the end whole
     Vision vision_;       // the images a request carries, through the engine's encoder
     http::Server server_;
 };

@@ -123,7 +123,10 @@ bool load_config(const std::string& path, FrontConfig& cfg, std::string& err) {
         if (n == "model" || n == "alias") continue;
         if (is_model_option(n)) {
             if (n == "gpu") cfg.engine_args.insert(cfg.engine_args.end(), {"--gpu", value_text(v)});
-            else if (n == "max-running" && v.is_number() && v.as_int() > 0) cfg.engine_args.insert(cfg.engine_args.end(), {"--max-running", std::to_string(v.as_int())});
+            else if (n == "max-running" && v.is_number() && v.as_int() > 0) {
+                cfg.engine_args.insert(cfg.engine_args.end(), {"--max-running", std::to_string(v.as_int())});
+                cfg.max_running = (int) v.as_int();
+            }
             else if (n == "kv-pool" && v.is_bool() && !v.as_bool()) cfg.engine_args.insert(cfg.engine_args.end(), {"--kv-pool", "off"});
             else if (n == "temperature" || n == "top-p" || n == "top-k" || n == "min-p" || n == "presence-penalty" || n == "frequency-penalty" ||
                      n == "repetition-penalty" || n == "penalty-last-n" || n == "seed")
