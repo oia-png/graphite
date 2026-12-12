@@ -121,7 +121,9 @@ bool Prefill::Run::Chunk::start_stream() {
                         cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
                         ++iss_dma;
                     } else {
+                        const auto tf = Clock::now();
                         const uint8_t* hb = m.stager->wait(en.job);
+                        iss_file_ms += ms_since(tf);
                         cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
                         m.stager->issued_one(en.job, m.copy);
                     }

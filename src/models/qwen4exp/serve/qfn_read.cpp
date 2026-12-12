@@ -164,6 +164,45 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
         want_full = fixed_chunk;
         head_tok = chunk > 0 ? head : 0;
     }
+    // --exp prefill_layered=1: a part longer than one chunk reads in groups of chunks layer by layer (the prompt path's
+    // execute_layered), each group passing the streamed experts once: the chunk and the group of the fewest passes within
+    // the slots the read may lend (its planned chunk's).  The group goes back to 1 for the sizing done elsewhere.
+    basalt::prefill::Prefill::set_group(1);
+    struct GroupReset { ~GroupReset() { basalt::prefill::Prefill::set_group(1); } } group_reset;
+    static const bool layered_on = basalt::core::exp_flag("prefill_layered", 0) != 0;
+    if (layered_on && !beside_ && rt_.stages.empty() && rt_.pf_parts.size() == 1 && rt_.pf_parts[0].first >= 0 &&
+        fixed_chunk <= 0 && tokens > want_full) {
+        PfPart& p0 = rt_.pf_parts[0];
+        const int64_t room = (int64_t) p0.cache->slots() - p0.first;
+        int64_t best_passes = (tokens + want_full - 1) / want_full, best_chunk = want_full;
+        int best_group = 1;
+        // (--exp prefill_layered_chunk=N: only that chunk, for measuring the chunk against the group)
+        static const int64_t only = (int64_t) basalt::core::exp_flag("prefill_layered_chunk", 0);
+        for (int64_t c = only > 0 ? std::min(only, want_full) : want_full; c >= 2048; c = only > 0 ? 0 : c / 2 / 256 * 256) {
+            const int64_t chunks = (tokens + c - 1) / c;
+            for (int gs = (int) std::min<int64_t>(chunks, 64); gs >= 2; --gs) {   // the largest group that fits
+                basalt::prefill::Prefill::set_group(gs);
+                if (rt_.part_slots(p0, c) > room) continue;
+                const int64_t passes = (chunks + gs - 1) / gs;
+                if (passes < best_passes) {
+                    best_passes = passes;
+                    best_chunk = c;
+                    best_group = gs;
+                }
+                break;
+            }
+        }
+        basalt::prefill::Prefill::set_group(best_group);
+        if (best_group > 1) {
+            basalt::log::info("basalt batch", "a read of %lld tokens goes layer by layer: groups of %d chunks of %lld tokens, "
+                                              "%lld passes of the streamed experts (chunk by chunk: %lld)",
+                              (long long) tokens, best_group, (long long) best_chunk, (long long) best_passes,
+                              (long long) ((tokens + want_full - 1) / want_full));
+            want_full = best_chunk;
+            head_tok = 0;
+        }
+    }
+    const int group_now = basalt::prefill::Prefill::group();
     rt_.sp.set_head_chunk(head_tok);
     const int64_t want = want_full;
     if (want <= 0) {
@@ -222,7 +261,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
                     if (!refill_one(p, e)) return false;
                     rt_.res_upload();
                 }
-                if (!p.own_now || want != p.sp->chunk() || p.sp->ring_depth() != ring_now) {
+                if (!p.own_now || want != p.sp->chunk() || p.sp->ring_depth() != ring_now || p.sp->layout_group() != group_now) {
                     if (!p.sp->relayout(want, p.own, need, e)) {
                         // the layout did not bind on the region: the read lends cache slots below
                         basalt::log::warn("basalt batch", "a read cannot lay its buffers "
@@ -250,7 +289,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
         }
         std::vector<serve_loans::LentEntry> again;   // taken again: their slots hold no expert
         if (!p.lent.empty()) {
-            if (want <= p.lent_chunk && p.sp->ring_depth() == ring_now && !ov_copied &&
+            if (want <= p.lent_chunk && p.sp->ring_depth() == ring_now && !ov_copied && p.sp->layout_group() == group_now &&
                 (fixed_chunk <= 0 || want == p.sp->chunk()))
                 continue;   // its loan covers this (a fixed chunk must be the layout's)
             // the slots the new loan takes again are not refilled first (their experts would be
@@ -274,7 +313,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
             if (!rt_.move_routed_below(first, "prompt loan", e, &again)) return false;
             any = true;
         }
-        if (want != p.sp->chunk() || first != p.first_now || p.sp->ring_depth() != ring_now) {
+        if (want != p.sp->chunk() || first != p.first_now || p.sp->ring_depth() != ring_now || p.sp->layout_group() != group_now) {
             if (!p.sp->relayout(want, p.cache->device_slot(first), rt_.part_bytes(p, first), e)) return false;
             free_own(p);   // the layout has left its own memory
             p.first_now = first;

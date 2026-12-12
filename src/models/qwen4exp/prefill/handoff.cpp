@@ -3,6 +3,8 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include <string>
 #include <future>
@@ -14,6 +16,11 @@ int Prefill::Run::Chunk::finish() {
     if (!ple_land()) return -1;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
     if (issuer.joinable()) {
         issuer.join();
+        if (basalt::core::exp_flag("prefill_chunk_log", 0) != 0)   // --exp prefill_chunk_log=1: each chunk's stream
+            basalt::log::info("basalt prefill", "chunk at %lld (%lld tokens), %.0f ms: issuer %.0f ms, of it %.0f ms waiting for the file, "
+                                                "%lld experts streamed (%lld from the pinned arena)",
+                              (long long) p0, (long long) T, ms_since(t_chunk), iss_ms, iss_file_ms, (long long) iss_streamed,
+                              (long long) iss_dma);
         owner.stats_.ms_experts_host += iss_ms;
         owner.stats_.experts_streamed += iss_streamed;
         owner.stats_.experts_dma += iss_dma;

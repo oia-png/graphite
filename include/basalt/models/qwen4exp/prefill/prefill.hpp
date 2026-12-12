@@ -110,6 +110,13 @@ public:
     static void set_ring_depth(int slots);
     /// The ring depth of the current layout.
     int ring_depth() const;
+    /// The chunks a group reads layer by layer in the layouts made from now on (`relayout`, `bytes_needed`): the
+    /// streamed experts of a layer pass once for all of them, each chunk keeping its rows and step records in a space of
+    /// its own.  1 (the default): chunk by chunk.  Used with --exp prefill_layered=1.
+    static void set_group(int chunks);
+    static int group();
+    /// The group of the current layout.
+    int layout_group() const;
     static double pinned_share();
 
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).

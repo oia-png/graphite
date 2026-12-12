@@ -140,8 +140,9 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         // ---- the hyper-connection write of this half; fused with the next half's read when nothing else touches R
         // in between (not the stage's last half, not before the PLE block of layer 1, not under a control vector)
         const int64_t nl = half == 0 ? l : l + 1;
+        // (a layered group: the next layer of this chunk comes after the other chunks' layer, which use the scratch)
         const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
-                          !(half == 1 && basalt::kernels::cvec().covers(l));
+                          !(half == 1 && basalt::kernels::cvec().covers(l)) && !(half == 1 && run.layered);
         if (fuse) {
             const core::LayerView vn(*m.wt, nl);
             const char* pn = half == 0 ? "hc_ffn_" : "hc_attn_";

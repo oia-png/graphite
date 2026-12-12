@@ -30,6 +30,12 @@ struct Prefill::Impl {
     const core::ExpertCache* cache = nullptr;
     const int32_t* host_res = nullptr;
     int64_t T = 0, T_max = 0;
+    // a layered group's chunks (set_group): each one's rows between its layers (BF16, as Rb holds them) and its QSA step
+    // records; R stays the working buffer every chunk's layer runs in
+    int group = 1;
+    std::vector<uint16_t*> gres;
+    std::vector<int32_t*> gsteps;
+    int32_t* steps_own = nullptr;            // the layout's own step records (steps_dev outside a layered run)
     bool borrowed = false;
     uint32_t* hist = nullptr;                // routed-entry counts per (layer, expert); see route_hist_reset
     int64_t hist_n = 0, hist_tokens = 0;

@@ -47,7 +47,7 @@ inline int ahead_slots(size_t T) { return (int) std::min<size_t>(kAheadSlots, T 
 // From the chunk size stream_all_min() on, every non-resident expert of every layer streams in a fixed order through a
 // ring_slots()-slot ring (nearly every expert is routed at such a chunk), so the copy engine keeps working through the
 // attention halves instead of waiting for each layer's routing.
-constexpr int RING_MAX = 384;           // the arrays; the ring itself is ring_slots()
+constexpr int RING_MAX = 512;           // the arrays; the ring itself is ring_slots()
 // The chunk size from which every expert streams: below it only the routed experts are staged.  Staging every
 // non-resident expert costs the same whatever the chunk, so it pays only once most of them are routed anyway.
 extern int64_t g_stream_all_min;
@@ -60,10 +60,15 @@ constexpr int kPrefillRing = 256;
 // streams through a deeper ring (its slots come out of the same loan).
 constexpr int kPrefillRingDeep = 384;
 constexpr int64_t kDeepRingTokens = 16384;
+// A layered group's ring (Prefill::set_group): two layers of a 256-expert model, so the next layer's experts stream while
+// the group's chunks compute this one (its slots stay taken until the group's last chunk has read them).
+constexpr int kLayeredRing = 512;
 extern int g_ring_depth;
+extern int g_group;
 bool fused_ring();
 // (a prompt peer's streamed share and the fused kernels' batches follow the ring's size: those keep 256)
 inline int ring_slots(size_t T) {
+    if (g_group > 1) return kLayeredRing;
     if ((int64_t) T < stream_all_min()) return std::min(g_ring_depth, STAGE + 2 * ahead_slots(T));
     const bool deep = (int64_t) T >= kDeepRingTokens && !fused_ring();
     return std::min(g_ring_depth, deep ? kPrefillRingDeep : kPrefillRing);

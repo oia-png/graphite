@@ -26,7 +26,9 @@ bool Prefill::Run::Chunk::inputs() {
     // a chunk whose PLE gather is done (read ahead during the previous chunk) lands its rows here too, ahead of the expert
     // stream's copies: queued after them on the one H2D engine, the rows' upload would wait for all the experts they
     // started (the first chunk's gather is still running: its rows land before layer 1)
-    if (ple_on && ple_pending && ple_next.valid() && ple_next.wait_for(std::chrono::seconds(0)) == std::future_status::ready &&
+    // (a layered group prepares all its chunks first: each lands its own rows at its layer 1, in order)
+    if (ple_on && ple_pending && !run.layered && ple_next.valid() &&
+        ple_next.wait_for(std::chrono::seconds(0)) == std::future_status::ready &&
         !ple_land(true))
         return false;
     // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the

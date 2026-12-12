@@ -32,6 +32,10 @@ struct Prefill::Run {
     Run(Prefill& owner, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err)
         : owner(owner), tokens(tokens), n(n), pos0(pos0), err(err) {}
     bool execute();
+    // --exp prefill_layered=1, a layout of a group (set_group): the chunks of a group read layer by layer, the experts
+    // of each layer streamed once for all of them
+    bool can_layer() const;
+    bool execute_layered();
     bool finish();
     const uint8_t* remote_blob(int64_t l, int32_t e);
     int64_t chunk_len(int64_t at) { return std::min(at == 0 && head > 0 ? head : m.T, n - at); }
@@ -69,6 +73,7 @@ struct Prefill::Run {
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
+    bool layered = false;                   // this run reads its groups layer by layer (execute_layered)
 };
 
 struct Prefill::Run::Chunk {
@@ -93,13 +98,16 @@ struct Prefill::Run::Chunk {
     const uint8_t* remote_blob(int64_t l, int32_t e) { return run.remote_blob(l, e); }
     void copy_ahead(int64_t L);
     // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
+    // (a layered group's later chunks: the group's first chunk issues the stream they read)
     void wait_issued(size_t k) {
-        while (a_issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();
+        const std::atomic<size_t>& issued = lead != nullptr ? lead->a_issued : a_issued;
+        while (issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();
     }
     void give_back(size_t upto) {
+        if (hold) return;   // a layered group's chunk before the last: the next chunk reads these slots too
         // flush the compute stream so release events reach the copy engine before the issuer reuses those slots
         (void) cudaStreamQuery(m.cs);
-        a_consumed.store(upto, std::memory_order_release);
+        (lead != nullptr ? lead->a_consumed : a_consumed).store(upto, std::memory_order_release);
     }
     Run& run;
     decltype(Run::m)& m = run.m;
@@ -137,7 +145,7 @@ struct Prefill::Run::Chunk {
     // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
     // `used` event recorded), so the copy stream never waits on an event that is not queued yet
     const basalt::kernels::cpu::ExpertLayout& lay0 = basalt::kernels::cpu::expert_layout();
-    const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
+    const bool stream_all = m.ring > STAGE && (T >= stream_all_min() || run.layered) && m.src != nullptr;
     // the peer takes the rows of a routed-only chunk up to its buffers' size
     PeerPrefill* const ppc = m.pp && m.peer_share && T <= m.pp->T_max ? m.pp.get() : nullptr;
     std::vector<StreamEntry> seq;
@@ -152,7 +160,7 @@ struct Prefill::Run::Chunk {
     // the compute stream has recorded that it is done with it: the same results.
     std::atomic<size_t> a_issued{0}, a_consumed{0};
     std::atomic<bool> a_stop{false};
-    double iss_ms = 0;
+    double iss_ms = 0, iss_file_ms = 0;   // the issuer's time, and of it the waits for blobs read from the file
     int64_t iss_streamed = 0, iss_dma = 0;
     struct RouteSnapshot {
         uint32_t* counts = nullptr;   // pinned host copy, one immutable row per layer
@@ -178,6 +186,14 @@ struct Prefill::Run::Chunk {
                             ? (m.ring - STAGE) / 2 : 0;
     int64_t guess_for = -1;   // the layer whose routing this layer's half guessed
     bool normed = false;   // the previous half's write already normed R for this half (grs, xn16)
+    // a layered group's chunk (execute_layered): the group's first chunk (its stream serves this one), whether the ring
+    // slots stay taken after this chunk's layer, and the chunk's own rows and step records
+    Chunk* lead = nullptr;
+    bool hold = false;
+    uint16_t* own_R = nullptr;   // its BF16 rows between its layers
+    int32_t* own_steps = nullptr;
+    std::vector<int32_t> own_steps_host;
+    const Clock::time_point t_chunk = Clock::now();
 };
 
 }  // namespace basalt::prefill

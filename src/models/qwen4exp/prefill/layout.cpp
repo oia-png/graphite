@@ -36,6 +36,7 @@ using namespace detail;
 namespace detail {
 int64_t g_stream_all_min = Prefill::kStreamAllMinDefault;
 int g_ring_depth = kPrefillRingDeep;
+int g_group = 1;
 double g_pinned_share = 1.0;
 // Whether the fused experts' buffers apply: a streamed chunk of a pack the fused kernels cover.
 bool fused_ring() {
@@ -431,6 +432,15 @@ bool Prefill::carve(size_t T, void* alloc) {
     }
     m.ple_emb = o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) basalt::kernels::ple_hc_dim(), ok);
+    // a layered group's chunks: each one's BF16 rows between its layers and its step records
+    m.group = std::max(1, g_group);
+    m.steps_own = m.steps_dev;
+    m.gres.assign(m.group > 1 ? (size_t) m.group : 0, nullptr);
+    m.gsteps.assign(m.group > 1 ? (size_t) m.group : 0, nullptr);
+    for (int i = 0; m.group > 1 && i < m.group; ++i) {
+        m.gres[(size_t) i] = o.take<uint16_t>(T * D, ok);
+        m.gsteps[(size_t) i] = o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
+    }
     take_stage(o, ss, s, m.stage, ok);
     m.T = (int64_t) T;
     return ok;
@@ -476,6 +486,9 @@ void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::set_cpu_share(double share) { impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0)); }
 void Prefill::set_ring_depth(int slots) { g_ring_depth = std::max(STAGE + 1, std::min(slots, kPrefillRingDeep)); }
+void Prefill::set_group(int chunks) { g_group = std::max(1, chunks); }
+int Prefill::group() { return g_group; }
+int Prefill::layout_group() const { return impl_->group; }
 int Prefill::ring_depth() const { return impl_->ring; }
 double Prefill::pinned_share() { return g_pinned_share; }
 
@@ -518,6 +531,10 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
     f(T * N);
     f((size_t) basalt::kernels::ple_hc_dim());
+    for (int i = 0; g_group > 1 && i < g_group; ++i) {   // a layered group's chunks (carve)
+        o.take<uint16_t>(T * D, ok);
+        o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
+    }
     basalt::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
     return o.used + kSizingSlack;
