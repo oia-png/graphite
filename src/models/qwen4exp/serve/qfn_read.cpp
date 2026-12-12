@@ -336,8 +336,19 @@ bool QfnRead::read_part(int64_t a0, int64_t b0, std::string& e) {
     // no window runs meanwhile, so the CPU pool is free: it takes its share of the streamed experts
     const bool lend_pool = !rt_.multi_gpu && !rt_.o.no_pool;
     if (lend_pool) { rt_.sp.set_cpu_pool(&rt_.pool); rt_.sp.set_cpu_share(rt_.o.prefill_cpu_share); }
+    const basalt::prefill::PrefillStats s0 = rt_.sp.stats();
     const bool ok = rt_.sp.run(ids + a0, b0 - a0, a0, e);
     if (lend_pool) rt_.sp.set_cpu_pool(nullptr);
+    // where the read went: the expert-layer groups from the VRAM tier, the experts streamed (and of them straight from
+    // the pinned arena) and computed on the CPU, the host time staging the streamed ones
+    const basalt::prefill::PrefillStats& s1 = rt_.sp.stats();
+    if (ok && s1.chunks > s0.chunks)
+        basalt::log::info("basalt prefill", "%lld tokens in %lld chunk(s), %.0f ms: %lld expert groups resident, %lld experts streamed "
+                                            "(%lld from the pinned arena), %lld on the CPU (share %.2f); host staging %.0f ms",
+                          (long long) (s1.tokens - s0.tokens), (long long) (s1.chunks - s0.chunks), s1.ms_total - s0.ms_total,
+                          (long long) (s1.experts_resident - s0.experts_resident), (long long) (s1.experts_streamed - s0.experts_streamed),
+                          (long long) (s1.experts_dma - s0.experts_dma), (long long) (s1.experts_cpu - s0.experts_cpu), s1.cpu_share,
+                          s1.ms_experts_host - s0.ms_experts_host);
     return ok;
 }
 
