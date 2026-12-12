@@ -9,11 +9,22 @@
 //             [--attn 128] [--emb 256] [--kind prose|code|think] [--vocab 8192] [--rank 512] [--steps 8] [--epochs 8]
 //             [--batch 512] [--lr 2e-3] [--dropout 0.3] [--wd 0.1]
 //
+//   ptr_train --gen gen.bin --gguf MODEL.gguf --test-dump D --test-index I [--top 10] [...]
+//
+// --gen: what an engine run with BASALT_DUMP_GEN wrote (src/dense/session.cpp): the rows of the tokens the model itself
+// wrote and their likeliest tokens. --top N teaches each step the model's N likeliest tokens (their probabilities, made
+// to sum to 1: distillation); --top 1 its likeliest token; --top 0 the token it wrote (a sampled run's pick).
+// --mem states: the memory is the model's own rows of the context (each position's row with its token's embedding as
+// the key, with the next token's as the value), not the tokens alone: every draft step sees all the model's states
+// before it. Needs --test-gen (a GEN1 file of the test answers, e.g. greedy answers recorded by the engine); with --dump
+// every row of the training answers is loaded (--min-kind 0.9 keeps the answers mostly of --kind, to bound them).
 // --attn 0 is the plain GRU drafter on the same data in the same batches (the baseline). --test-dump / --test-index:
 // the drafting loop is checked on those answers (all of them; e.g. answers the engine wrote) instead of the index's
 // held-out ones. The embeddings of the memory are the model's, through a fixed random projection to --emb values and
-// unit RMS (the runtime makes the same table from the same seed). No file is written yet: this is the experiment.
+// unit RMS (the runtime makes the same table from the same seed). --out FILE writes the drafter as gru_train does (a
+// .bgru the engine's draft-gru reads); only without attention (--attn 0) for now: the runtime has no attention yet.
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/spec/gru_drafter.hpp"
 #include "basalt/spec/text_state.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
 
@@ -284,6 +295,24 @@ __global__ void k_mem_feats(const float* __restrict__ Ered, const int* __restric
         else Xv[m * E + j - 2 * E] = Ered[(int64_t) next[m] * E + j - 2 * E];
     }
 }
+// the memory's features from the model's rows: Xk [M][H+E] = [the cell's row, Ered[cur]], Xv [M][H+E] = [its row, Ered[next]]
+__global__ void k_mem_states(const __nv_bfloat16* __restrict__ X, const int* __restrict__ xr, const float* __restrict__ Ered,
+                             const int* __restrict__ cur, const int* __restrict__ next, int M, int H, int E, float* __restrict__ Xk,
+                             float* __restrict__ Xv) {
+    const int F = H + E;
+    LOOP(i, (int64_t) M * F) {
+        const int64_t m = i / F;
+        const int j = (int) (i % F);
+        if (j < H) {
+            const float v = xr[m] < 0 ? 0.0f : __bfloat162float(X[(int64_t) xr[m] * H + j]);
+            Xk[i] = v;
+            Xv[i] = v;
+        } else {
+            Xk[i] = Ered[(int64_t) cur[m] * E + j - H];
+            Xv[i] = Ered[(int64_t) next[m] * E + j - H];
+        }
+    }
+}
 // block-wide sum and max over 256 threads
 __device__ float block_sum(float v, float* sm) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -420,24 +449,32 @@ __device__ float copy_mass(const float* aw, const int* copy, int a, int z, int t
     return block_sum(s, sm);
 }
 
-// Training: the loss -log P(target) of each row with P = g Pv(target) + (1 - g) copy(target) (a target the head lacks
-// and no cell offers is learnt as the head's UNK, so the drafter abstains); L becomes the head's logit gradient, dA the
-// copy part of the attention weights' gradient, du the gate's; all times `scale`. acc[0] += loss, acc[1 + 2k] += the
-// row's pick was right, acc[2 + 2k] += counted. Without attention (aw null) it is the plain cross entropy.
+// Training: the loss -sum_s q_s log P(target_s) over each row's TT targets (one of weight 1, or the model's likeliest
+// tokens with their probabilities) with P = g Pv(target) + (1 - g) copy(target) (a target the head lacks and no cell
+// offers is learnt as the head's UNK, so the drafter abstains); L becomes the head's logit gradient, dA the copy part of
+// the attention weights' gradient, du the gate's; all times `scale`. acc[0] += loss, acc[1 + 2k] += the row's pick is
+// its first target, acc[2 + 2k] += counted. Without attention (aw null) it is the plain cross entropy.
+constexpr int kMaxTT = 16;
 __global__ void k_ptr_loss(float* __restrict__ L, const float* __restrict__ bias, const float* __restrict__ AW, float* __restrict__ dA,
                            const int* __restrict__ copy, const int* __restrict__ lo, const int* __restrict__ hi, const float* __restrict__ U,
-                           float* __restrict__ dU, const int* __restrict__ tv, const int* __restrict__ treal, const int* __restrict__ vocab,
-                           const int* __restrict__ vid_of, int V1, int M, int B, float scale, float* __restrict__ acc) {
+                           float* __restrict__ dU, const int* __restrict__ tvs, const int* __restrict__ treals, const float* __restrict__ tqs,
+                           int TT, const int* __restrict__ vocab, const int* __restrict__ vid_of, int V1, int M, int B, float scale,
+                           float* __restrict__ acc) {
     __shared__ float sm[32];
     __shared__ int si[32];
+    __shared__ float s_w[kMaxTT], s_wc[kMaxTT];
+    __shared__ int s_ti[kMaxTT], s_tr[kMaxTT];
     const int r = blockIdx.x;
     float* row = L + (int64_t) r * V1;
     const bool att = AW != nullptr;
     const float* aw = att ? AW + (int64_t) r * M : nullptr;
     float* da = att ? dA + (int64_t) r * M : nullptr;
     const int a = att ? lo[r % B] : 0, z = att ? hi[r % B] : -1;
-    const int t = tv[r], tr = treal[r], V = V1 - 1;
-    if (t < 0) {
+    const int* tv = tvs + (int64_t) r * TT;
+    const int* trv = treals + (int64_t) r * TT;
+    const float* tq = tqs + (int64_t) r * TT;
+    const int V = V1 - 1;
+    if (tv[0] < 0) {
         for (int c = threadIdx.x; c < V1; c += blockDim.x) row[c] = 0.0f;
         if (att)
             for (int m = threadIdx.x; m < M; m += blockDim.x) da[m] = 0.0f;
@@ -446,12 +483,34 @@ __global__ void k_ptr_loss(float* __restrict__ L, const float* __restrict__ bias
     }
     const Mix x = mix_stats(row, bias, aw, copy, V1, a, z, att ? U[r] : 30.0f, sm, si);
     const float g = att ? x.g : 1.0f;
-    const float ct = att ? copy_mass(aw, copy, a, z, tr, sm) : 0.0f;
-    const bool copyable = ct > 0.0f;
-    const int ti = (t < V || !copyable) ? t : -1;   // the head's part: the target's entry, UNK when nothing offers it, none when only a copy does
-    const float pv = ti >= 0 ? expf(row[ti] + bias[ti] - x.lse) : 0.0f;
-    const float cp = (t < V || copyable) ? ct : 0.0f;
-    const float P = fmaxf(g * pv + (1.0f - g) * cp, 1e-30f);
+    float loss = 0.0f, Wh = 0.0f, du = 0.0f;
+    for (int sl = 0; sl < TT; ++sl) {   // (the same branch in every thread: the slots are the row's)
+        const int t = tv[sl], tr = trv[sl];
+        const float q = tq[sl];
+        float w = 0.0f, wc = 0.0f;
+        int ti = -1;
+        if (t >= 0 && q > 0.0f) {
+            const float ct = att ? copy_mass(aw, copy, a, z, tr, sm) : 0.0f;
+            const bool copyable = ct > 0.0f;
+            ti = (t < V || !copyable) ? t : -1;   // the head's part: the target's entry, UNK when nothing offers it, none when only a copy does
+            const float pv = ti >= 0 ? expf(row[ti] + bias[ti] - x.lse) : 0.0f;
+            const float cp = (t < V || copyable) ? ct : 0.0f;
+            const float P = fmaxf(g * pv + (1.0f - g) * cp, 1e-30f);
+            loss -= q * logf(P);
+            w = ti >= 0 ? q * g * pv / P : 0.0f;
+            Wh += w;
+            if (att) {
+                wc = (t < V || copyable) ? q * (1.0f - g) / P : 0.0f;
+                du -= q * (pv - cp) / P * g * (1.0f - g);
+            }
+        }
+        if (threadIdx.x == 0) {
+            s_w[sl] = w;
+            s_wc[sl] = wc;
+            s_ti[sl] = ti;
+            s_tr[sl] = t >= 0 && q > 0.0f ? tr : -1;
+        }
+    }
     // the pick: the head's best (its token) or the strongest cell's token, by mass
     int pick = -1;
     if (att) {
@@ -470,20 +529,24 @@ __global__ void k_ptr_loss(float* __restrict__ L, const float* __restrict__ bias
         pick = x.am < V ? vocab[x.am] : -1;
     }
     __syncthreads();
-    const float w = ti >= 0 ? g * pv / P : 0.0f;
-    for (int c = threadIdx.x; c < V1; c += blockDim.x) {
-        const float pc = expf(row[c] + bias[c] - x.lse);
-        row[c] = -w * ((c == ti ? 1.0f : 0.0f) - pc) * scale;
-    }
+    for (int c = threadIdx.x; c < V1; c += blockDim.x) row[c] = Wh * expf(row[c] + bias[c] - x.lse) * scale;
+    __syncthreads();
+    if (threadIdx.x == 0)
+        for (int sl = 0; sl < TT; ++sl)
+            if (s_ti[sl] >= 0) row[s_ti[sl]] -= s_w[sl] * scale;
     if (att) {
-        const float wc = (t < V || copyable) ? (1.0f - g) / P : 0.0f;
-        for (int m = threadIdx.x; m < M; m += blockDim.x) da[m] = (m >= a && m <= z && copy[m] == tr) ? -wc * scale : 0.0f;
-        if (threadIdx.x == 0) dU[r] = -(pv - cp) / P * g * (1.0f - g) * scale;
+        for (int m = threadIdx.x; m < M; m += blockDim.x) {
+            float v = 0.0f;
+            if (m >= a && m <= z)
+                for (int sl = 0; sl < TT; ++sl) v -= copy[m] == s_tr[sl] ? s_wc[sl] : 0.0f;
+            da[m] = v * scale;
+        }
+        if (threadIdx.x == 0) dU[r] = du * scale;
     }
     if (threadIdx.x == 0) {
         const int k = r / B;
-        atomicAdd(&acc[0], -logf(P));
-        atomicAdd(&acc[1 + 2 * k], pick == tr ? 1.0f : 0.0f);
+        atomicAdd(&acc[0], loss);
+        atomicAdd(&acc[1 + 2 * k], pick == trv[0] ? 1.0f : 0.0f);
         atomicAdd(&acc[2 + 2 * k], 1.0f);
     }
 }
@@ -535,9 +598,9 @@ void mm(bool ta, bool tb, int M, int N, int K, const float* A, const float* B, f
 }
 
 struct Args {
-    std::string dump, index, gguf, test_dump, test_index, kind;
-    int vocab = 8192, rank = 512, steps = 8, epochs = 8, batch = 512, attn = 128, emb = 256;
-    float lr = 2e-3f, dropout = 0.3f, wd = 0.1f;
+    std::string dump, index, gguf, test_dump, test_index, kind, gen, out, test_gen, mem = "tokens";
+    int vocab = 8192, rank = 512, steps = 8, epochs = 8, batch = 512, attn = 128, emb = 256, top = 10;
+    float lr = 2e-3f, dropout = 0.3f, wd = 0.1f, min_kind = 0.0f;
 };
 
 struct Item {
@@ -546,6 +609,8 @@ struct Item {
     std::vector<uint8_t> ok;
     uint64_t from = 0, to = 0;
     std::unordered_map<int64_t, uint64_t> rows;
+    std::vector<int32_t> top_id;   // --gen: each row's likeliest tokens (TT a row, -1: none) and their weights
+    std::vector<float> top_q;
 };
 
 template <class T>
@@ -606,6 +671,72 @@ int map_rows(std::FILE* dump, const std::string& name, std::vector<Item>& items,
     return H;
 }
 
+// GEN1 records (src/dense/session.cpp, BASALT_DUMP_GEN): each session's rows in runs of following positions, an item
+// each (start 0; ids: the rows' input tokens, then the last row's pick; rows by index). TT: the targets a row keeps
+// (min(top, the file's), 1 for --top 0); their weights are the probabilities made to sum to 1. Returns the width.
+int read_gen(const std::string& path, int top, std::vector<Item>& items, int& TT) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) die("cannot open " + path);
+    struct Run { size_t item; int64_t end; };
+    std::unordered_map<uint32_t, Run> open;
+    uint64_t off = 0;
+    int H = 0, KF = 0;
+    int64_t recs = 0, rows = 0;
+    for (;;) {
+        uint32_t head[2];
+        int64_t pos;
+        int32_t d[3];
+        if (std::fread(head, 4, 2, f) != 2) break;
+        if (head[0] != 0x314E4547u || std::fread(&pos, 8, 1, f) != 1 || std::fread(d, 4, 3, f) != 3) die(path + ": not a GEN1 record");
+        const int n = d[0];
+        if (H == 0) {
+            H = d[1];
+            KF = d[2];
+            TT = std::clamp(top, 1, std::min(KF, kMaxTT));
+        }
+        if (d[1] != H || d[2] != KF || n < 1) die(path + ": records of two shapes");
+        std::vector<int32_t> in((size_t) n), nx((size_t) n), ids((size_t) n * KF);
+        std::vector<float> lp((size_t) n * KF);
+        if (std::fread(in.data(), 4, (size_t) n, f) != (size_t) n || std::fread(nx.data(), 4, (size_t) n, f) != (size_t) n) die(path + ": truncated");
+        const uint64_t rows_at = off + 28 + 8ull * (uint64_t) n;
+        if (seek(f, rows_at + 2ull * (uint64_t) n * (uint64_t) H) || std::fread(ids.data(), 4, ids.size(), f) != ids.size() ||
+            std::fread(lp.data(), 4, lp.size(), f) != lp.size())
+            die(path + ": truncated");
+        off = rows_at + 2ull * (uint64_t) n * H + 8ull * (uint64_t) n * KF;
+        auto it_run = open.find(head[1]);
+        if (it_run == open.end() || it_run->second.end != pos) {
+            items.emplace_back();
+            it_run = open.insert_or_assign(head[1], Run{items.size() - 1, pos}).first;
+        }
+        Item& it = items[it_run->second.item];
+        it.set = 1;
+        if (!it.ids.empty()) it.ids.pop_back();   // the last pick: this record's first input
+        for (int t = 0; t < n; ++t) {
+            it.rows[(int64_t) it.ids.size()] = rows_at + 2ull * (uint64_t) t * H;
+            it.ids.push_back(in[(size_t) t]);
+            double zs = 0.0;
+            for (int s2 = 0; s2 < TT; ++s2)
+                if (ids[(size_t) t * KF + s2] >= 0 && std::isfinite(lp[(size_t) t * KF + s2])) zs += std::exp((double) lp[(size_t) t * KF + s2]);
+            for (int s2 = 0; s2 < TT; ++s2) {
+                const int32_t id = ids[(size_t) t * KF + s2];
+                const float l = lp[(size_t) t * KF + s2];
+                const bool real = id >= 0 && std::isfinite(l) && zs > 0.0;
+                it.top_id.push_back(real ? id : -1);
+                it.top_q.push_back(real ? (float) (std::exp((double) l) / zs) : 0.0f);
+            }
+        }
+        it.ids.push_back(nx[(size_t) n - 1]);
+        it_run->second.end = pos + n;
+        ++recs;
+        rows += n;
+    }
+    std::fclose(f);
+    items.erase(std::remove_if(items.begin(), items.end(), [](const Item& it) { return it.ids.size() < 4; }), items.end());
+    std::printf("%s: %lld records, %lld rows of width %d in %zu runs; %d likeliest tokens a row (the file has %d)\n", path.c_str(),
+                (long long) recs, (long long) rows, H, items.size(), TT, KF);
+    return H;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -623,6 +754,12 @@ int main(int argc, char** argv) {
         else if (k == "--test-dump") a.test_dump = val();
         else if (k == "--test-index") a.test_index = val();
         else if (k == "--kind") a.kind = val();
+        else if (k == "--gen") a.gen = val();
+        else if (k == "--out") a.out = val();
+        else if (k == "--test-gen") a.test_gen = val();
+        else if (k == "--mem") a.mem = val();
+        else if (k == "--min-kind") a.min_kind = std::stof(val());
+        else if (k == "--top") a.top = std::stoi(val());
         else if (k == "--vocab") a.vocab = std::stoi(val());
         else if (k == "--rank") a.rank = std::stoi(val());
         else if (k == "--steps") a.steps = std::stoi(val());
@@ -635,18 +772,37 @@ int main(int argc, char** argv) {
         else if (k == "--wd") a.wd = std::stof(val());
         else die("unknown argument " + k);
     }
-    if (a.dump.empty() || a.index.empty() || a.gguf.empty()) die("give --dump, --index and --gguf");
+    const bool gen = !a.gen.empty();
+    if (a.gguf.empty() || (!gen && (a.dump.empty() || a.index.empty()))) die("give --gguf and --dump with --index, or --gen");
+    if (gen && a.test_index.empty() && a.test_gen.empty()) die("--gen needs a test: --test-gen, or --test-dump with --test-index");
+    if (a.mem != "tokens" && a.mem != "states") die("--mem is tokens or states");
+    if (!a.out.empty() && a.attn != 0) die("--out writes a drafter without attention (--attn 0)");
     if (a.test_dump.empty() != a.test_index.empty()) die("give --test-dump and --test-index together");
     const auto t0 = std::chrono::steady_clock::now();
     const auto secs = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
     const int A = a.attn, E = a.emb;
     CB(cublasCreate(&g_blas));
     const bool att = A > 0;
+    const bool states = a.mem == "states";
+    if (states && (a.test_gen.empty() || !att)) die("--mem states needs --test-gen and --attn > 0");
 
     // ---- the answers, their kind and their rows; the test answers (another dump, or the index's held-out ones)
-    std::vector<Item> items = read_index(a.index);
-    const bool own_test = a.test_index.empty();
-    std::vector<Item> titems = own_test ? std::vector<Item>{} : read_index(a.test_index);
+    std::vector<Item> items;
+    int TT = 1, Hgen = 0;
+    if (gen) Hgen = read_gen(a.gen, std::max(1, a.top), items, TT);
+    else items = read_index(a.index);
+    const bool picks = !gen || a.top <= 0;   // the targets: the written tokens
+    if (picks) TT = 1;
+    const bool test_gen = !a.test_gen.empty();
+    const bool own_test = a.test_index.empty() && !test_gen;
+    std::vector<Item> titems;
+    int Htest = 0;
+    if (test_gen) {
+        int tt = 1;
+        Htest = read_gen(a.test_gen, 1, titems, tt);
+    } else if (!own_test) {
+        titems = read_index(a.test_index);
+    }
     basalt::GgufFile g(a.gguf);
     const std::vector<std::string> vocab_s = g.string_array("tokenizer.ggml.tokens");
     if (vocab_s.empty()) die(a.gguf + ": no tokenizer.ggml.tokens");
@@ -682,12 +838,14 @@ int main(int argc, char** argv) {
         for (const Item& it : *set)
             for (const int32_t t : it.ids)
                 if (t < 0 || t >= NV) die("a token id outside the model's vocabulary");
+    if (gen) a.dump = a.gen;
     std::FILE* dump = std::fopen(a.dump.c_str(), "rb");
     if (!dump) die("cannot open " + a.dump);
-    const int H = map_rows(dump, a.dump, items, 0);
+    const int H = gen ? Hgen : map_rows(dump, a.dump, items, 0);
+    if (test_gen) a.test_dump = a.test_gen;
     std::FILE* tdump = own_test ? dump : std::fopen(a.test_dump.c_str(), "rb");
     if (!tdump) die("cannot open " + a.test_dump);
-    if (!own_test && map_rows(tdump, a.test_dump, titems, H) != H) die("the test rows are of another width");
+    if (test_gen ? Htest != H : (!own_test && map_rows(tdump, a.test_dump, titems, H) != H)) die("the test rows are of another width");
     const int R = a.rank, K = a.steps;
 
     // ---- the draft vocabulary: the most frequent training answer tokens
@@ -716,8 +874,19 @@ int main(int argc, char** argv) {
     // ---- examples, grouped by answer (the attention's memory is the answer's context): training answers' (95%),
     // validation (5%); test positions from the test answers
     std::vector<int> train_items, val_items;
-    for (int i = 0; i < (int) items.size(); ++i)
-        if (items[(size_t) i].set == 1) train_items.push_back(i);
+    for (int i = 0; i < (int) items.size(); ++i) {
+        const Item& it = items[(size_t) i];
+        if (it.set != 1) continue;
+        if (a.min_kind > 0.0f) {   // the answer mostly of the kind
+            int64_t in = 0, all = 0;
+            for (size_t j = (size_t) it.start; j < it.ids.size(); ++j) {
+                in += it.ok[j];
+                ++all;
+            }
+            if (all == 0 || (float) in < a.min_kind * (float) all) continue;
+        }
+        train_items.push_back(i);
+    }
     std::mt19937 rng(0);
     std::shuffle(train_items.begin(), train_items.end(), rng);
     const size_t nval = train_items.size() / 20;
@@ -731,6 +900,7 @@ int main(int argc, char** argv) {
         std::vector<int> item, j;    // its answer and position
         std::vector<std::vector<int>> by_item;   // per answer of the set (in `items` order of the list given): its examples
         std::vector<int> items_of;               // the answers, in order
+        std::vector<int> xi;                     // --gen: the example's row in the rows of all answers
     };
     const auto examples = [&](const std::vector<Item>& its, const std::vector<int>& which) {
         Set s;
@@ -781,8 +951,38 @@ int main(int argc, char** argv) {
         }
         return d;
     };
-    __nv_bfloat16* Xtr = load_rows(dump, a.dump, tr.off);
-    __nv_bfloat16* Xva = load_rows(dump, a.dump, va.off);
+    // --gen: every row of the answers on the card once (the examples' rows and the memory's), by index
+    const auto all_rows = [&](std::FILE* f, const std::string& name, const std::vector<Item>& its, std::vector<std::vector<int>>& xrow,
+                              const std::vector<char>* want) {
+        std::vector<uint64_t> offs;
+        xrow.assign(its.size(), {});
+        for (size_t ii = 0; ii < its.size(); ++ii) {
+            xrow[ii].assign(its[ii].ids.size(), -1);
+            if (want && !(*want)[ii]) continue;
+            for (size_t j = 0; j < its[ii].ids.size(); ++j) {
+                const auto rr = its[ii].rows.find((int64_t) j);
+                if (rr == its[ii].rows.end()) continue;
+                xrow[ii][j] = (int) offs.size();
+                offs.push_back(rr->second);
+            }
+        }
+        return load_rows(f, name, offs);
+    };
+    std::vector<std::vector<int>> xrow, txrow;
+    __nv_bfloat16 *Xtr = nullptr, *Xva = nullptr;
+    if (gen || states) {   // (a prompt dump's: the rows of the training answers only)
+        std::vector<char> want(items.size(), 0);
+        for (const std::vector<int>* l : {&train_items, &val_items})
+            for (int ii : *l) want[(size_t) ii] = 1;
+        Xtr = Xva = all_rows(dump, a.dump, items, xrow, gen ? nullptr : &want);
+        for (Set* st : {&tr, &va}) {
+            st->xi.resize(st->off.size());
+            for (size_t e = 0; e < st->off.size(); ++e) st->xi[e] = xrow[(size_t) st->item[e]][(size_t) st->j[e]];
+        }
+    } else {
+        Xtr = load_rows(dump, a.dump, tr.off);
+        Xva = load_rows(dump, a.dump, va.off);
+    }
     std::printf("width %d, rank %d, steps %d, attention %d over %d-wide embeddings; vocabulary %d (%.1f%% of the answer tokens); "
                 "train %lld positions, val %lld; loaded in %.0f s\n",
                 H, R, K, A, E, V, 100.0 * covered / std::max<int64_t>(1, total), (long long) N, (long long) NVAL, secs());
@@ -858,6 +1058,7 @@ int main(int argc, char** argv) {
         return P.size() - 1;
     };
     const int WO = 2 * R + A;
+    const int KW = states ? H + E : 2 * E, VW = states ? H + E : E;   // the memory's key and value features
     const float bH = 1.0f / std::sqrt((float) H), bO = 1.0f / std::sqrt((float) WO), bR = 1.0f / std::sqrt((float) R);
     const size_t iWin = param("w_in", 2LL * R * H, bH), ibin = param("b_in", 2LL * R, bH);
     const size_t iWpe = param("w_pe", (int64_t) R * H, bH), ibpe = param("b_pe", R, bH);
@@ -868,8 +1069,8 @@ int main(int argc, char** argv) {
     size_t iWq = 0, iWk = 0, iWv = 0, iWp = 0, ibp = 0;
     if (att) {
         iWq = param("w_q", (int64_t) A * R, bR);
-        iWk = param("w_k", (int64_t) A * 2 * E, 1.0f / std::sqrt(2.0f * E));
-        iWv = param("w_v", (int64_t) A * E, 1.0f / std::sqrt((float) E));
+        iWk = param("w_k", (int64_t) A * KW, 1.0f / std::sqrt((float) KW));
+        iWv = param("w_v", (int64_t) A * VW, 1.0f / std::sqrt((float) VW));
         iWp = param("w_gate", R + A, 1.0f / std::sqrt((float) (R + A)));
         ibp = param("b_gate", 1, 0.0f);
         const float b0 = 2.0f;   // the gate starts on the head (g ~ 0.88): the copy is learnt where it pays
@@ -916,18 +1117,19 @@ int main(int argc, char** argv) {
     float* acc = dalloc<float>(1 + 2 * (size_t) K + 1);
     int* d_idx = dalloc<int>((size_t) B);
     int* d_tok = dalloc<int>((size_t) BK);
-    int* d_tgt = dalloc<int>((size_t) BK);
-    int* d_treal = dalloc<int>((size_t) BK);
+    int* d_tgt = dalloc<int>((size_t) BK * TT);
+    int* d_treal = dalloc<int>((size_t) BK * TT);
+    float* d_tq = dalloc<float>((size_t) BK * TT);
     // attention
     float *Q = nullptr, *Km = nullptr, *Vm = nullptr, *Xk = nullptr, *Xv = nullptr, *S = nullptr, *dA = nullptr, *Cc = nullptr,
           *dC = nullptr, *dQ = nullptr, *dKm = nullptr, *dVm = nullptr, *Ug = nullptr, *dUg = nullptr;
-    int *d_cur = nullptr, *d_prv = nullptr, *d_nxt = nullptr, *d_lo = nullptr, *d_hi = nullptr;
+    int *d_cur = nullptr, *d_prv = nullptr, *d_nxt = nullptr, *d_lo = nullptr, *d_hi = nullptr, *d_xr = nullptr;
     if (att) {
         Q = dalloc<float>((size_t) BK * A);
         Km = dalloc<float>((size_t) MMAX * A);
         Vm = dalloc<float>((size_t) MMAX * A);
-        Xk = dalloc<float>((size_t) MMAX * 2 * E);
-        Xv = dalloc<float>((size_t) MMAX * E);
+        Xk = dalloc<float>((size_t) MMAX * KW);
+        Xv = dalloc<float>((size_t) MMAX * VW);
         S = dalloc<float>((size_t) BK * MMAX);
         dA = dalloc<float>((size_t) BK * MMAX);
         Cc = dalloc<float>((size_t) BK * A);
@@ -942,6 +1144,7 @@ int main(int argc, char** argv) {
         d_nxt = dalloc<int>((size_t) MMAX);
         d_lo = dalloc<int>((size_t) B);
         d_hi = dalloc<int>((size_t) B);
+        if (states) d_xr = dalloc<int>((size_t) MMAX);
     }
     {
         std::vector<float> h((size_t) std::max(BK, MMAX), 1.0f);
@@ -951,11 +1154,13 @@ int main(int argc, char** argv) {
 
     // The memory of the answers `its` of the batch rows (in order of first use): cells 0 .. len-2 of each (a cell's token,
     // the one before, the one after); a row's cells are its answer's up to its position. Returns the cells.
-    std::vector<int> h_cur, h_prv, h_nxt, h_lo((size_t) B), h_hi((size_t) B);
-    const auto memory = [&](const std::vector<Item>& its, const std::vector<int>& row_item, const std::vector<int>& row_j) {
+    std::vector<int> h_cur, h_prv, h_nxt, h_xr, h_lo((size_t) B), h_hi((size_t) B);
+    const auto memory = [&](const std::vector<Item>& its, const std::vector<int>& row_item, const std::vector<int>& row_j,
+                            const __nv_bfloat16* X, const std::vector<std::vector<int>>& xr) {
         h_cur.clear();
         h_prv.clear();
         h_nxt.clear();
+        h_xr.clear();
         std::unordered_map<int, int> lo_of;
         for (size_t b = 0; b < row_item.size(); ++b) {
             const int ii = row_item[b];
@@ -967,6 +1172,7 @@ int main(int argc, char** argv) {
                     h_cur.push_back(it.ids[i]);
                     h_prv.push_back(i > 0 ? it.ids[i - 1] : -1);
                     h_nxt.push_back(it.ids[i + 1]);
+                    if (states) h_xr.push_back(xr[(size_t) ii][i]);
                 }
             }
             h_lo[b] = f->second;
@@ -979,9 +1185,14 @@ int main(int argc, char** argv) {
         CK(cudaMemcpy(d_nxt, h_nxt.data(), (size_t) M * 4, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(d_lo, h_lo.data(), (size_t) B * 4, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(d_hi, h_hi.data(), (size_t) B * 4, cudaMemcpyHostToDevice));
-        k_mem_feats<<<grid_for((int64_t) M * 3 * E), 256>>>(Ered, d_cur, d_prv, d_nxt, M, E, Xk, Xv);
-        mm(false, true, M, A, 2 * E, Xk, W(iWk), Km);
-        mm(false, true, M, A, E, Xv, W(iWv), Vm);
+        if (states) {
+            CK(cudaMemcpy(d_xr, h_xr.data(), (size_t) M * 4, cudaMemcpyHostToDevice));
+            k_mem_states<<<grid_for((int64_t) M * KW), 256>>>(X, d_xr, Ered, d_cur, d_nxt, M, H, E, Xk, Xv);
+        } else {
+            k_mem_feats<<<grid_for((int64_t) M * 3 * E), 256>>>(Ered, d_cur, d_prv, d_nxt, M, E, Xk, Xv);
+        }
+        mm(false, true, M, A, KW, Xk, W(iWk), Km);
+        mm(false, true, M, A, VW, Xv, W(iWv), Vm);
         return M;
     };
     // attention of the K*B step rows over the memory: Q, S (softmax weights), C
@@ -994,7 +1205,31 @@ int main(int argc, char** argv) {
     };
 
     // one batch: rows idx of X (examples of the set), inputs and targets; train: dropout and the backward pass
-    std::vector<int> h_tok((size_t) BK), h_tgt((size_t) BK), h_treal((size_t) BK);
+    std::vector<int> h_tok((size_t) BK), h_tgt((size_t) BK * TT), h_treal((size_t) BK * TT);
+    std::vector<float> h_tq((size_t) BK * TT);
+    // step k's targets of the example at position j: the written token (or the model's likeliest tokens at the row before it)
+    const auto slots = [&](const Item& it, int j, int k, int* tv, int* tr, float* q) {
+        for (int sl = 0; sl < TT; ++sl) {
+            tv[sl] = tr[sl] = -1;
+            q[sl] = 0.0f;
+        }
+        const int at = j + 2 + k;
+        if (at >= (int) it.ids.size()) return;
+        if (picks || it.top_id.empty()) {
+            tr[0] = it.ids[(size_t) at];
+            tv[0] = vid(tr[0]);
+            q[0] = 1.0f;
+            return;
+        }
+        const size_t r0 = (size_t) (at - 1) * TT;
+        for (int sl = 0; sl < TT; ++sl) {
+            const int32_t id = it.top_id[r0 + sl];
+            if (id < 0) continue;
+            tr[sl] = id;
+            tv[sl] = vid(id);
+            q[sl] = it.top_q[r0 + sl];
+        }
+    };
     const auto batch = [&](const __nv_bfloat16* X, const Set& s, const std::vector<int>& idx, bool train, uint32_t seed) {
         const int b_n = (int) idx.size();
         const float p = train ? a.dropout : 0.0f;
@@ -1009,18 +1244,29 @@ int main(int argc, char** argv) {
                 const int e = b < b_n ? idx[(size_t) b] : idx[0];
                 const int prev = k == 0 ? s.prev[(size_t) e] : s.tgt[(size_t) e * K + k - 1];
                 h_tok[(size_t) k * B + b] = prev < 0 ? V : prev;
-                h_tgt[(size_t) k * B + b] = b < b_n ? s.tgt[(size_t) e * K + k] : -1;
-                h_treal[(size_t) k * B + b] = b < b_n ? s.treal[(size_t) e * K + k] : -1;
+                const size_t o = ((size_t) k * B + b) * TT;
+                if (b < b_n) {
+                    slots(items[(size_t) s.item[(size_t) e]], s.j[(size_t) e], k, h_tgt.data() + o, h_treal.data() + o, h_tq.data() + o);
+                } else {
+                    for (int sl = 0; sl < TT; ++sl) {
+                        h_tgt[o + sl] = h_treal[o + sl] = -1;
+                        h_tq[o + sl] = 0.0f;
+                    }
+                }
             }
-        std::vector<int> hi(idx);
-        hi.resize((size_t) B, idx[0]);
+        std::vector<int> hi((size_t) B);
+        for (int b = 0; b < B; ++b) {
+            const int e = b < b_n ? idx[(size_t) b] : idx[0];
+            hi[(size_t) b] = s.xi.empty() ? e : s.xi[(size_t) e];
+        }
         CK(cudaMemcpy(d_idx, hi.data(), (size_t) B * 4, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(d_tok, h_tok.data(), (size_t) BK * 4, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_tgt, h_tgt.data(), (size_t) BK * 4, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_treal, h_treal.data(), (size_t) BK * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_tgt, h_tgt.data(), h_tgt.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_treal, h_treal.data(), h_treal.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_tq, h_tq.data(), h_tq.size() * 4, cudaMemcpyHostToDevice));
         int counted = 0;
-        for (int t : h_tgt) counted += t >= 0;
-        const int M = att ? memory(items, row_item, row_j) : 0;
+        for (size_t i = 0; i < h_tgt.size(); i += (size_t) TT) counted += h_tgt[i] >= 0;
+        const int M = att ? memory(items, row_item, row_j, X, xrow) : 0;
         // forward
         k_rows_in<<<grid_for((int64_t) B * H), 256>>>(X, d_idx, B, H, p, seed, Xd);
         mm(false, true, B, 2 * R, H, Xd, W(iWin), Y);
@@ -1044,8 +1290,8 @@ int main(int argc, char** argv) {
         k_bias_drop<<<grid_for((int64_t) BK * H), 256>>>(O, W(ibout), BK, H, 0.0f, 0, 0);
         mm(false, true, BK, V1, H, O, head, Lg);
         CK(cudaMemset(acc, 0, (1 + 2 * (size_t) K) * 4));
-        k_ptr_loss<<<BK, 256>>>(Lg, W(ibias), att ? S : nullptr, dA, d_nxt, d_lo, d_hi, Ug, dUg, d_tgt, d_treal, d_vocab, d_vid, V1, M, B,
-                                1.0f / std::max(1, counted), acc);
+        k_ptr_loss<<<BK, 256>>>(Lg, W(ibias), att ? S : nullptr, dA, d_nxt, d_lo, d_hi, Ug, dUg, d_tgt, d_treal, d_tq, TT, d_vocab, d_vid,
+                                V1, M, B, 1.0f / std::max(1, counted), acc);
         if (!train) return counted;
         // backward
         mm(false, false, 1, V1, BK, ones, Lg, G(ibias), 1.0f);
@@ -1070,8 +1316,8 @@ int main(int argc, char** argv) {
             mm(true, false, M, A, BK, dA, Q, dKm);
             mm(true, false, A, R, BK, dQ, Gall, G(iWq), 1.0f);
             mm(false, false, BK, R, A, dQ, W(iWq), dG, 1.0f);
-            mm(true, false, A, 2 * E, M, dKm, Xk, G(iWk), 1.0f);
-            mm(true, false, A, E, M, dVm, Xv, G(iWv), 1.0f);
+            mm(true, false, A, KW, M, dKm, Xk, G(iWk), 1.0f);
+            mm(true, false, A, VW, M, dVm, Xv, G(iWv), 1.0f);
         }
         CK(cudaMemset(dg, 0, (size_t) B * R * 4));
         for (int k = K - 1; k >= 0; --k) {
@@ -1190,7 +1436,8 @@ int main(int argc, char** argv) {
         struct Pos { int item, q; };
         std::vector<Pos> pos;
         std::vector<uint64_t> offs;
-        std::vector<int> prev;
+        std::vector<int> prev, pos_x;   // the position's row (in the test rows)
+        __nv_bfloat16* Xt = test_gen ? all_rows(tdump, a.test_dump, tits, txrow, nullptr) : nullptr;
         for (int ii : test_items) {
             const Item& it = tits[(size_t) ii];
             for (int q = it.start + 1; q + 1 < (int) it.ids.size(); ++q) {
@@ -1199,11 +1446,12 @@ int main(int argc, char** argv) {
                 if (r == it.rows.end()) continue;
                 pos.push_back({ii, q});
                 offs.push_back(r->second);
+                pos_x.push_back(test_gen ? txrow[(size_t) ii][(size_t) q - 1] : (int) offs.size() - 1);
                 prev.push_back(vid(it.ids[(size_t) q]));
             }
         }
         const int64_t NT = (int64_t) pos.size();
-        __nv_bfloat16* Xt = load_rows(tdump, own_test ? a.dump : a.test_dump, offs);
+        if (!test_gen) Xt = load_rows(tdump, own_test ? a.dump : a.test_dump, offs);
         std::vector<int> dtok((size_t) NT * K, -1);
         std::vector<float> dprob((size_t) NT * K, 0.0f);
         int* d_cur_tok = dalloc<int>((size_t) B);
@@ -1231,14 +1479,15 @@ int main(int argc, char** argv) {
             }
             std::vector<int> idx((size_t) B), cur((size_t) B);
             for (int b = 0; b < B; ++b) {
-                idx[(size_t) b] = (int) (at + std::min(b, bn - 1));
-                cur[(size_t) b] = prev[(size_t) idx[(size_t) b]];
+                const int pi = (int) (at + std::min(b, bn - 1));
+                idx[(size_t) b] = pos_x[(size_t) pi];
+                cur[(size_t) b] = prev[(size_t) pi];
             }
             while ((int) row_item.size() < B) {
                 row_item.push_back(row_item.back());
                 row_j.push_back(row_j.back());
             }
-            const int M = att ? memory(tits, row_item, row_j) : 0;
+            const int M = att ? memory(tits, row_item, row_j, Xt, txrow) : 0;
             CK(cudaMemcpy(d_idx, idx.data(), (size_t) B * 4, cudaMemcpyHostToDevice));
             CK(cudaMemcpy(d_cur_tok, cur.data(), (size_t) B * 4, cudaMemcpyHostToDevice));
             k_rows_in<<<grid_for((int64_t) B * H), 256>>>(Xt, d_idx, B, H, 0.0f, 0, Xd);
@@ -1309,6 +1558,45 @@ int main(int argc, char** argv) {
             std::printf("%s, tau %.1f: kept per step %.3f, drafted per step %.2f (%lld steps)\n", own_test ? "held out" : "test", tau,
                         (double) kept / std::max<int64_t>(1, steps_n), (double) drafted / std::max<int64_t>(1, steps_n), (long long) steps_n);
         }
+    }
+    if (!a.out.empty()) {   // the file, as gru_train.cu writes it
+        std::FILE* f = std::fopen(a.out.c_str(), "wb");
+        if (!f) die("cannot write " + a.out);
+        basalt::spec::GruHeader hd{};
+        std::memcpy(hd.magic, basalt::spec::kGruMagic, 4);
+        hd.version = basalt::spec::kGruVersion;
+        hd.n_embd = (uint32_t) H;
+        hd.rank = (uint32_t) R;
+        hd.vocab = (uint32_t) V;
+        hd.steps = (uint32_t) K;
+        std::fwrite(&hd, sizeof hd, 1, f);
+        std::fwrite(vocab.data(), 4, vocab.size(), f);
+        const auto put = [&](const float* d, size_t n) {
+            std::vector<float> h(n);
+            CK(cudaMemcpy(h.data(), d, n * 4, cudaMemcpyDeviceToHost));
+            std::fwrite(h.data(), 4, n, f);
+        };
+        const basalt::spec::GruSizes z(hd);
+        if (z.w_out != (size_t) H * WO) die("the drafter file's output layer is not this trainer's");
+        put(W(iWin), z.w_in);
+        put(W(ibin), z.b_in);
+        put(EP, z.emb);
+        put(W(iWih), z.w_ih);
+        put(W(ibih), z.b_ih);
+        put(W(iWhh), z.w_hh);
+        put(W(ibhh), z.b_hh);
+        put(W(iWout), z.w_out);
+        put(W(ibout), z.b_out);
+        {
+            std::vector<float> h(z.head_bf16);
+            CK(cudaMemcpy(h.data(), head, h.size() * 4, cudaMemcpyDeviceToHost));
+            std::vector<__nv_bfloat16> b16(h.size());
+            for (size_t i = 0; i < h.size(); ++i) b16[i] = __float2bfloat16(h[i]);
+            std::fwrite(b16.data(), 2, b16.size(), f);
+        }
+        put(W(ibias), z.bias);
+        std::fclose(f);
+        std::printf("wrote %s\n", a.out.c_str());
     }
     std::printf("done [%.0f s]\n", secs());
     return 0;
