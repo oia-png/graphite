@@ -356,10 +356,31 @@ private:
             err = "decoder: --kv " + req.kv + ": the fp16 cache only for now";
             return false;
         }
+        // a drafter layer of the model's shape (--draft-mtp): its tensors from a GGUF of their own, beside the model's
+        std::unique_ptr<GgufFile> mg;
+        std::map<std::string, TensorInfo> mtp_tensors;
+        if (!req.draft_mtp.empty() && !as_draft_) {
+            if (draft_ || !req.draft_gru.empty() || !req.draft_table.empty()) {
+                err = "decoder: --draft-mtp is the only drafter of a model (no --draft-model, --draft-gru or --draft-table with it)";
+                return false;
+            }
+            mg = std::make_unique<GgufFile>(req.draft_mtp);
+            const auto num = [&](const char* k) {
+                const MetaValue* v = mg->get(k);
+                return v ? (int64_t) v->num() : (int64_t) -1;
+            };
+            if (num("mtp.embedding_length") != g.n_embd || num("mtp.head_count") != g.n_head || num("mtp.head_count_kv") != g.n_kv ||
+                num("mtp.key_length") != g.head_dim || num("mtp.feed_forward_length") != g.n_ff) {
+                err = "decoder: --draft-mtp " + req.draft_mtp + " is not of this model's shape";
+                return false;
+            }
+            for (const TensorInfo& t : mg->tensors()) mtp_tensors[t.name] = t;
+        }
         // one allocation for every tensor the stack reads from the card
         uint64_t bytes = 0;
         for (const auto& [name, t] : tensors_)
             if (on_card(name)) bytes += (tensor_payload_bytes(t) + read_past(t) + 255) & ~(uint64_t) 255;
+        for (const auto& [name, t] : mtp_tensors) bytes += (tensor_payload_bytes(t) + read_past(t) + 255) & ~(uint64_t) 255;
         if (cudaMalloc((void**) &block_, bytes) != cudaSuccess) {
             (void) cudaGetLastError();
             err = "decoder: out of device memory for " + std::to_string((unsigned long long) (bytes >> 20)) + " MiB of weights";
@@ -445,6 +466,41 @@ private:
             }
             w.layers.push_back(L);
         }
+        if (mg) {   // the drafter layer: its tensors read from its own file
+            const int keep_file = file_;
+            const uint64_t keep_data = path_data_;
+            std::map<std::string, TensorInfo> keep = std::move(tensors_);
+            tensors_ = std::move(mtp_tensors);
+            file_ = reads_.file(req.draft_mtp);
+            path_data_ = mg->data_start();
+            dense::Mtp& d = w.mtp;
+            dense::Layer& L = d.layer;
+            L.kind = dense::Mixer::Attention;
+            d.norm_e = floats("mtp.pre_fc_norm_embedding.weight", H, err);
+            d.norm_h = floats("mtp.pre_fc_norm_hidden.weight", H, err);
+            d.norm = floats("mtp.norm.weight", H, err);
+            L.attn_norm = floats("mtp.attn_norm.weight", H, err);
+            L.ffn_norm = floats("mtp.post_attention_norm.weight", H, err);
+            L.q_norm = floats("mtp.attn_q_norm.weight", g.head_dim, err);
+            L.k_norm = floats("mtp.attn_k_norm.weight", g.head_dim, err);
+            const bool ok = d.norm_e && d.norm_h && d.norm && L.attn_norm && L.ffn_norm && L.q_norm && L.k_norm &&
+                            linear("mtp.fc", H, 2 * H, d.fc, err) && linear("mtp.attn_q", AQ, H, L.q, err) &&
+                            linear("mtp.attn_k", KV, H, L.k, err) && linear("mtp.attn_v", KV, H, L.v, err) &&
+                            linear("mtp.attn_output", H, AQ, L.o, err) && linear("mtp.ffn_gate", g.n_ff, H, L.gate, err) &&
+                            linear("mtp.ffn_up", g.n_ff, H, L.up, err) && linear("mtp.ffn_down", H, g.n_ff, L.down, err);
+            tensors_ = std::move(keep);
+            file_ = keep_file;
+            path_data_ = keep_data;
+            if (!ok) {
+                err = "decoder: --draft-mtp " + req.draft_mtp + ": " + err;
+                return false;
+            }
+            d.present = true;
+            o.drafter = dense::Drafter::Mtp;
+            o.draft = true;
+            basalt::log::info("basalt decoder", "MTP drafter layer %s: its chain from the model's own rows is the drafts",
+                              req.draft_mtp.c_str());
+        }
         head_dim_ = g.head_dim;
         size_t free_b = 0, total_b = 0;
         core::gpu_mem_info(&free_b, &total_b);
@@ -455,7 +511,8 @@ private:
         o.host_embedding_bytes = embd_bf16;
         o.gpu_weight_bytes = used_;
         const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident) +
-                                dense::session_bytes(g, dense::exact_positions(o), false, o.kv_format(), o.kv_resident, 0, 0) +
+                                dense::session_bytes(g, dense::exact_positions(o), o.drafter == dense::Drafter::Mtp, o.kv_format(),
+                                                     o.kv_resident, 0, 0) +
                                 dense::far_bytes(g, o);
         const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 0) << 20;
         if (need_b + reserve + (256ull << 20) > free_b) {
@@ -678,6 +735,7 @@ public:
         else if (a == "--draft-model") o.draft_model = args.next("--draft-model");
         else if (a == "--draft-table") o.draft_table = args.next("--draft-table");
         else if (a == "--draft-gru") o.draft_gru = args.next("--draft-gru");
+        else if (a == "--draft-mtp") o.draft_mtp = args.next("--draft-mtp");
         else if (a == "--kv-window") o.kv_window = std::max(0LL, std::atoll(args.next("--kv-window")));
         else if (a == "--kv-magnifier-cells") o.kv_magnifier = std::max(0LL, std::atoll(args.next("--kv-magnifier-cells")));
         else if (a == "--kv-archive-dir") o.kv_archive_dir = args.next("--kv-archive-dir");
@@ -703,7 +761,8 @@ public:
     // (--suffix-draft, on by default)
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
-        return o.suffix_draft > 0 || !o.draft_model.empty() || !o.draft_table.empty() || !o.draft_gru.empty() ? kLookupWindow : 0;
+        return o.suffix_draft > 0 || !o.draft_model.empty() || !o.draft_table.empty() || !o.draft_gru.empty() || !o.draft_mtp.empty()
+                   ? kLookupWindow : 0;
     }
 
 private:
