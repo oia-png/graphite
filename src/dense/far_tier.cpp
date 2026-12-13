@@ -403,11 +403,22 @@ bool FarTier::restore_pages(int from, int to, core::PooledKv& kv, core::SharedKv
     return true;
 }
 
+// the first page rewind(pos) has exact again: the window behind pos (and the newest pages under it without the probe)
+int FarTier::rewind_page(int64_t pos) const {
+    return (int) std::max<int64_t>(0, std::max<int64_t>(0, pos - window_) / kPage - (slots_ > 0 ? 0 : mag_pages_));
+}
+
+int64_t FarTier::rewind_cost(int64_t pos) const {
+    if (!on_) return 0;
+    const int want = rewind_page(pos);
+    return want < far_ && want < coded_ ? (int64_t) (far_ - want) * kPage : 0;
+}
+
 bool FarTier::rewind(int64_t pos, core::PooledKv& kv, core::SharedKvPool& pool, cudaStream_t s, std::string& err) {
     if (!on_) return true;
-    // the window behind pos exact again (and the newest pages under it without the probe): its pages come back from
-    // the archive and count as uncoded (coded again, the same cells, when they fall behind)
-    const int want = (int) std::max<int64_t>(0, std::max<int64_t>(0, pos - window_) / kPage - (slots_ > 0 ? 0 : mag_pages_));
+    // the window behind pos exact again: its pages come back from the archive and count as uncoded (coded again, the
+    // same cells, when they fall behind)
+    const int want = rewind_page(pos);
     if (want >= coded_) return true;   // nothing coded from there on
     drop_held(kv, pool);
     if (want < far_ && !restore_pages(want, far_, kv, pool, s, err)) return false;

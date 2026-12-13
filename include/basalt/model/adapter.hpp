@@ -346,6 +346,10 @@ public:
     /// (basalt/core/checkpoint_transfer.hpp).  `save`: a checkpoint is about to be taken at `pos`; the session brings its
     /// state to `pos` first, or refuses.
     virtual size_t running_bytes() const { return 0; }
+    /// True when the session goes on from position `pos` of the conversation it holds with no checkpoint, for less than
+    /// reading those positions again: its running state is the same at every position (no recurrent layer, no drafter
+    /// row or ring), so the cells below `pos` are all it needs, and they never changed.
+    virtual bool rewinds_to(int64_t pos) const { (void) pos; return false; }
     virtual Result running_state(int64_t pos, bool save, core::RunningState& s) { (void) pos; (void) save; (void) s; return {Status::NotImplemented, "this model keeps no checkpoint"}; }
     /// The regions of running_state() hold a checkpoint's bytes again, `head` (its size as running_state gave it) the host
     /// part saved with them: the session's own record of them follows.

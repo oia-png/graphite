@@ -65,6 +65,8 @@ public:
     /// The first position from which every cell is on the card (below it: Kitty pages and the magnified ones).
     int64_t floor() const { return (int64_t) far_ * kPage; }
     int64_t coded() const { return (int64_t) coded_ * kPage; }
+    /// The positions rewind(pos) brings back from the archive.
+    int64_t rewind_cost(int64_t pos) const;
 
     /// After a window or a chunk that left `end` positions (the stream has finished): codes the pages that fell behind
     /// the exact cells and gives their cells back to `kv`'s pool.
@@ -90,6 +92,7 @@ public:
     bool magnify(core::PooledKv& kv, core::SharedKvPool& pool, cudaStream_t s, std::string& err);
 
 private:
+    int rewind_page(int64_t pos) const;
     bool probes() const { return on_ && slots_ > 0 && far_ > 0; }
     // the hottest units by heat brought back exact, the others let go
     bool select(core::PooledKv& kv, core::SharedKvPool& pool, std::string& err);

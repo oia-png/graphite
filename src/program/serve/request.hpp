@@ -86,6 +86,7 @@ protected:
     int64_t own_partial_chunk{};
     int64_t resume{};
     bool from_live{};
+    bool cut_live{};   // from_live, but short of all the live conversation holds (Request::restore)
     int slot_source{};
     int64_t slot_tokens{};
     bool resumed_partial{};

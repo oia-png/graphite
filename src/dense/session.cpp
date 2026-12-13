@@ -1305,6 +1305,15 @@ public:
                (block_ ? st_.dk.size() * 2 * block_ring_bytes() : 0);
     }
 
+    bool rewinds_to(int64_t pos) const override {
+        for (const Model* c = &m_; c != nullptr; c = c->split_model)
+            if (c->n_gdn > 0) return false;
+        if (drafter_ || block_ || dsess_) return false;
+        // the far tier brings the window behind pos back from its archive: worth it while that is no more than twice
+        // what it saves reading (a restored position costs a few times less than a read one)
+        return !st_.far || st_.far->rewind_cost(pos) <= 2 * pos;
+    }
+
     Result running_state(int64_t pos, bool save, core::RunningState& s) override {
         if (save) {
             if (Result r = settle(pos); !r.ok()) return r;

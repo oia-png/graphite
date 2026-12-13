@@ -7,6 +7,9 @@
 
 namespace basalt::program::serve {
 
+// the shortest start of the live conversation a prompt goes on from when it parts from it (rewinds_to)
+constexpr int64_t kCutLiveMin = 16;
+
 // ---- where this request starts reading: the live session, or a checkpoint, whose tokens and pictures are
 // exactly the start of this prompt - at most n - 1 of them, the last token is always the first window
 bool Request::starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs) {
@@ -154,6 +157,23 @@ Flow Request::restore() {
                 resume = (int64_t) c.ids.size();
                 from_live = false;
             }
+    }
+    // A model whose running state is the same at every position (Llama, Qwen2/3 and the like: rewinds_anywhere) goes on
+    // from any start of the conversation it holds: a turn asked again in other words, or an edited last message, reads
+    // from where it parts from the one before (llama.cpp's prompt cache does the same). The cut-off tail is parked below
+    // as the conversation it was, when a conversation cache is on.
+    cut_live = false;
+    if (runtime_.o.prompt_cache > 0 && want_cvec == runtime_.cvec_cached && runtime_.live_ok && runtime_.live_imgs.empty() &&
+        runtime_.req_imgs.empty()) {
+        const size_t m = std::min(runtime_.live.size(), (size_t) n);
+        size_t k = 0;
+        while (k < m && runtime_.live[k] == ids32[k]) ++k;
+        const int64_t at = std::min<int64_t>((int64_t) k, n - 1);   // the last prompt token is read: its row samples
+        if (at > resume && at >= kCutLiveMin && runtime_.slot_session(in_slot ? slot_b : 0).rewinds_to(at)) {
+            resume = at;
+            from_live = true;
+            cut_live = at < (int64_t) runtime_.live.size();
+        }
     }
     // the slots: an idle slot that holds the start of this prompt (the conversation it served last) is a
     // source too - its sessions are copied back below, so only the new part is read
@@ -320,7 +340,7 @@ Flow Request::restore() {
     // or incoming restore overwrites the positional state it requires.
     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
     // slot_ck stays valid: the ckd_finish at the read's start drained every save, none starts before here, a failed one leaves every chain
-    if ((!from_live || incoming || slot_source >= 0) &&
+    if ((!from_live || cut_live || incoming || slot_source >= 0) &&
         !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
