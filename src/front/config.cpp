@@ -1,10 +1,15 @@
 // src/front/config.cpp - a config file (version 2, serve/config.py) as the native front's settings: the server's host
 // and port, the first model entry, its model options and its engine flags (include/basalt/front/server.hpp).
+#include "basalt/core/model_file.hpp"
 #include "basalt/front/server.hpp"
+#include "basalt/front/tokens.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -53,6 +58,75 @@ std::string companion(const std::string& gguf, std::string& err) {
     if (!make_companion(gguf, out, err)) return {};
     std::fprintf(stderr, "[server] %s: companion pack %s (the weights stay in the GGUF)\n", fs::path(gguf).filename().string().c_str(), out.c_str());
     return out;
+}
+
+// Whether a token's bytes hold a Cyrillic letter (U+0400..U+04FF) as UTF-8 reads them with errors ignored: such a
+// letter is a lead byte D0..D3 and a continuation byte, and a lead byte is never another character's continuation.
+bool has_cyrillic(const std::string& b) {
+    for (size_t i = 0; i + 1 < b.size(); ++i)
+        if ((uint8_t) b[i] >= 0xD0 && (uint8_t) b[i] <= 0xD3 && ((uint8_t) b[i + 1] & 0xC0) == 0x80) return true;
+    return false;
+}
+
+// `"draft-vocab": "cyrillic"` (qwen4exp): the pack's draft vocabulary (mtp/draft_vocab) with every Cyrillic token of
+// the vocabulary in its base tier, the tier the DFlash 2 head scores (Qwen4's own list holds 142 of its 18,580), so the
+// drafts in Russian are not cut short; the added tier keeps its order without the moved ids. Made once in the model's
+// cache folder, as the file --draft-vocab reads (int32 ids: the base tier ascending, then the added tier).
+std::string cyrillic_draft_vocab(const std::string& pack, std::string& err) {
+    const std::string dir = pack_cache_dir(pack);
+    const fs::path out = fs::path(dir.empty() ? "." : dir) / "draft-vocab-cyrillic.bin";
+    std::error_code ec;
+    if (fs::is_regular_file(out, ec)) return out.string();
+    core::ModelFile m;
+    std::vector<uint8_t> raw;
+    if (!m.open(pack, err) || !m.read("mtp/draft_vocab", raw, err)) {
+        err = "draft-vocab cyrillic: " + pack + ": " + (err.empty() ? "no draft vocabulary (mtp/draft_vocab)" : err);
+        return {};
+    }
+    std::vector<int32_t> ids(raw.size() / 4);
+    std::memcpy(ids.data(), raw.data(), ids.size() * 4);
+    size_t n_base = ids.size();   // the base tier ascends; the added tier starts where an id is below the one before it
+    for (size_t k = 1; k < ids.size(); ++k)
+        if (ids[k] < ids[k - 1]) {
+            n_base = k;
+            break;
+        }
+    Vocab v;
+    if (!v.load_pack(pack, err)) {
+        err = "draft-vocab cyrillic: " + err;
+        return {};
+    }
+    std::vector<int32_t> base(ids.begin(), ids.begin() + (ptrdiff_t) n_base);
+    const size_t had = base.size();
+    for (int32_t id = 0; (size_t) id < v.size(); ++id)
+        if (!v.special(id) && has_cyrillic(v.bytes(id))) base.push_back(id);
+    std::sort(base.begin(), base.end());
+    base.erase(std::unique(base.begin(), base.end()), base.end());
+    std::vector<int32_t> all = base;
+    for (size_t k = n_base; k < ids.size(); ++k)
+        if (!std::binary_search(base.begin(), base.end(), ids[k])) all.push_back(ids[k]);
+    if (all.size() > base.size() && all[base.size()] > base.back()) {   // the engine finds the tier's end by that drop
+        err = "draft-vocab cyrillic: the added tier would not start below the base tier's last id";
+        return {};
+    }
+    fs::create_directories(out.parent_path(), ec);
+    const fs::path tmp = out.string() + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(all.data()), (std::streamsize) (all.size() * 4));
+        if (!f) {
+            err = "draft-vocab cyrillic: cannot write " + tmp.string();
+            return {};
+        }
+    }
+    fs::rename(tmp, out, ec);
+    if (ec) {
+        err = "draft-vocab cyrillic: cannot write " + out.string();
+        return {};
+    }
+    std::fprintf(stderr, "[server] draft vocabulary with Cyrillic: %zu base ids (%zu added to the pack's %zu), %zu in all -> %s\n",
+                 base.size(), base.size() - had, had, all.size(), out.string().c_str());
+    return out.string();
 }
 
 // A version 2 config read (path names it in messages; relative model paths are from `here`).
@@ -130,6 +204,12 @@ bool config_from_json(const Json& c, const std::string& path, const fs::path& he
             else if (n == "idle-unload" && v.is_number()) cfg.idle_unload_s = v.as_number();
             else if (n == "grammar") cfg.grammar = !(v.is_bool() && !v.as_bool()) && !(v.is_string() && v.str() == "off");
             else std::fprintf(stderr, "[server] note: the model option %s is not read by the native front yet\n", n.c_str());
+            continue;
+        }
+        if (n == "draft-vocab" && v.is_string() && v.str() == "cyrillic") {
+            const std::string list = cyrillic_draft_vocab(cfg.pack, err);
+            if (list.empty()) return false;
+            cfg.engine_args.insert(cfg.engine_args.end(), {"--draft-vocab", list});
             continue;
         }
         if (!engine_words(n, v, cfg.engine_args, err)) return false;
