@@ -2329,6 +2329,9 @@ target_include_directories(spec_gru PUBLIC include)
 target_link_libraries(spec_gru PUBLIC warnings ${_gpu_runtime_target})
 add_executable(gru_train src/spec/gru_train.cu)
 target_link_libraries(gru_train PRIVATE kernels artifact warnings ${_gpu_runtime_target} ${_gpu_blas_target})
+# the Markov table's builder (the engine's --draft-table) from the model's own answers, a tool beside the engine
+add_executable(markov_build src/spec/markov_build.cpp)
+target_link_libraries(markov_build PRIVATE front warnings)
 if(BUILD_TESTING)
   add_executable(spec_tests
     tests/spec/spec_suite_main.cpp

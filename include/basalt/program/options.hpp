@@ -133,7 +133,7 @@ struct CommonOptions {
     /// family; empty: none).
     std::string draft_model;
     /// --draft-table FILE: a Markov table of the model's own text whose walks are the drafts (the decoder family;
-    /// tools/markov_table.py; empty: none).
+    /// markov_build, src/spec/markov_build.cpp; empty: none).
     std::string draft_table;
     /// --draft-gru FILE: a GRU drafter of the model (src/spec/gru_train.cu) whose chain from the model's own state is the
     /// drafts (the decoder family; empty: none). --draft-gru-floor P: its chain stops under this probability (0.2).

@@ -119,7 +119,7 @@ Llama-3.2-3B with prompt lookup: copy 717 tok/s, code 408, story 125 (107, 122, 
 
 A drafter that needs no training and no device memory, for a model without a drafter of its own
 (`spec::MarkovTable`, `--draft-table FILE`): the model writes text on many topics (task templates x topics, sampled),
-`tools/markov_table.py` counts it into a table of the most frequent next token after every context of 1..4 tokens, and a
+`markov_build` (src/spec/markov_build.cpp) counts it into a table of the most frequent next token after every context of 1..4 tokens, and a
 draft is a walk of the table from the conversation's last tokens (the longest context it holds decides each step; the
 walk ends after a step whose share is below 0.4, the share being the draft's chance for the draft policy). The server's
 prompt lookup still takes long matches.

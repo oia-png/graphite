@@ -6,7 +6,7 @@
 // longest context the table holds decides the next token, which joins the context for the next step. The drafts are
 // verified by the model like any other, so a wrong one costs a rejected row, never a wrong answer.
 //
-// File (tools/markov_table.py writes it): "BMKV", uint32 version 1, uint32 K, uint32 vocabulary rows; then for each
+// File (markov_build, src/spec/markov_build.cpp, writes it): "BMKV", uint32 version 1, uint32 K, uint32 vocabulary rows; then for each
 // order o = 1..K: uint64 n, n x o int32 contexts sorted in lexicographic order, n int32 next tokens, n float32 shares,
 // n uint32 counts. Little-endian.
 #pragma once
