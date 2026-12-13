@@ -448,9 +448,6 @@ target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/s
 target_link_libraries(model_deepseek41 PUBLIC model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq peer_share kernels core ${_gpu_runtime_target})
 endif()
 
-if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_LLAMA OR BASALT_MODEL_QWEN2 OR BASALT_MODEL_QWEN3)
-# The shared dense stack (gated or plain attention, GDN layers, dense FFN or routed experts): the Qwen3.5 family and the
-# Llama-like decoders run on it
 # the native front (docs/design/native-front.md): JSON, HTTP, chat templates, the engine client, the APIs
 add_library(front STATIC src/front/machine.cpp src/front/json.cpp src/front/jinja.cpp src/front/http.cpp src/front/engine.cpp src/front/tokens.cpp src/front/dialect.cpp src/front/qwen_parser.cpp src/front/qwen4.cpp src/front/server.cpp src/front/config.cpp src/front/vision.cpp src/front/companion.cpp)
 target_include_directories(front PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -459,6 +456,9 @@ if(WIN32)
   target_link_libraries(front PUBLIC ws2_32)
 endif()
 
+if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_LLAMA OR BASALT_MODEL_QWEN2 OR BASALT_MODEL_QWEN3)
+# The shared dense stack (gated or plain attention, GDN layers, dense FFN or routed experts): the Qwen3.5 family and the
+# Llama-like decoders run on it
 add_library(dense STATIC src/dense/model.cpp src/dense/forward.cpp src/dense/session.cpp src/dense/stage.cpp src/dense/far_tier.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(dense PUBLIC model kernels window_gemm mmq prefill_fp4 prefill_fp8 spec spec_gru kv_kitty core warnings ${_gpu_runtime_target})

@@ -56,6 +56,21 @@ int main() {
 #else
     expect("qwen35moe", false);
 #endif
+#ifdef BASALT_MODEL_LLAMA
+    expect("llama", true);
+#else
+    expect("llama", false);
+#endif
+#ifdef BASALT_MODEL_QWEN2
+    expect("qwen2", true);
+#else
+    expect("qwen2", false);
+#endif
+#ifdef BASALT_MODEL_QWEN3
+    expect("qwen3", true);
+#else
+    expect("qwen3", false);
+#endif
 #ifdef BASALT_MODEL_HY4FLASH
     expect("hy4flash", true);
     // and under the architecture its test pack (made from the AngelSlim GGUF) carries
