@@ -292,14 +292,14 @@ private:
                 if (part.empty()) continue;
                 const size_t eq = part.find('=');
                 std::string kind = eq == std::string::npos ? "prose" : part.substr(0, eq);
-                const std::string path = eq == std::string::npos ? part : part.substr(eq + 1);
+                const std::string file = eq == std::string::npos ? part : part.substr(eq + 1);
                 if (kind == "reasoning") kind = "think";
                 if (kind != "prose" && kind != "code" && kind != "think") {
                     err = "decoder: --draft-gru: unknown kind " + kind + " (prose, code, think)";
                     return false;
                 }
-                by_kind[kind] = path;
-                if (first.empty()) first = path;
+                by_kind[kind] = file;
+                if (first.empty()) first = file;
             }
             const auto load_one = [&](spec::GruDrafter& d, const std::string& path) {
                 if (!d.load(path, err)) {

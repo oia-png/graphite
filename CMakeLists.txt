@@ -122,6 +122,14 @@ function(basalt_embed_manifest target)
   endif()
 endfunction()
 
+# MSVC deprecates the C library's fopen, getenv, sscanf and strerror for its own _s forms, which the other platforms
+# lack; the tree uses the standard ones throughout. C4324 only says that an alignas pads a struct. Both are noise on a
+# Windows build (about 800 lines of it), so they are off there, for the host code nvcc compiles too.
+if(MSVC)
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/wd4324> $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/wd4324>)
+endif()
+
 # The vector-extension flags per file, in each compiler's spelling. MSVC has no per-feature ISA switches: /arch:
 # turns on the whole rung (and a TU built with it may use those instructions anywhere in itself, exactly as the
 # GNU flags do), so the run-time probe still decides which of these objects runs.

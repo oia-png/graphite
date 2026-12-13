@@ -168,11 +168,11 @@ Flow Request::restore() {
         const size_t m = std::min(runtime_.live.size(), (size_t) n);
         size_t k = 0;
         while (k < m && runtime_.live[k] == ids32[k]) ++k;
-        const int64_t at = std::min<int64_t>((int64_t) k, n - 1);   // the last prompt token is read: its row samples
-        if (at > resume && at >= kCutLiveMin && runtime_.slot_session(in_slot ? slot_b : 0).rewinds_to(at)) {
-            resume = at;
+        const int64_t parts_at = std::min<int64_t>((int64_t) k, n - 1);   // the last prompt token is read: its row samples
+        if (parts_at > resume && parts_at >= kCutLiveMin && runtime_.slot_session(in_slot ? slot_b : 0).rewinds_to(parts_at)) {
+            resume = parts_at;
             from_live = true;
-            cut_live = at < (int64_t) runtime_.live.size();
+            cut_live = parts_at < (int64_t) runtime_.live.size();
         }
     }
     // the slots: an idle slot that holds the start of this prompt (the conversation it served last) is a

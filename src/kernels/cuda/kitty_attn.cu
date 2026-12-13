@@ -118,7 +118,9 @@ __device__ __forceinline__ void load_block(uint8_t* dst, const uint8_t* src) {
         if (i < n16) {
             const int rk = i - klo0, rv = i - vc0;
             int j = i;
-            if ((unsigned) rk < (unsigned) nk) j = klo0 + (rk ^ ((rk >> 3) & 1));
+            bool key_line = false;   // the key codes are laid out swizzled at width 128 only
+            if constexpr (nk > 0) key_line = (unsigned) rk < (unsigned) nk;
+            if (key_line) j = klo0 + (rk ^ ((rk >> 3) & 1));
             else if ((unsigned) rv < (unsigned) nv) j = vc0 + (rv ^ ((rv >> 3) & 1));
             const unsigned d = (unsigned) __cvta_generic_to_shared(dst + 16 * j);
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(d), "l"(src + 16 * i) : "memory");
