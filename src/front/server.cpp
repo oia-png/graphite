@@ -1735,6 +1735,12 @@ void Front::end_live(int lane, const Json& timings) {
     last_request_at_ = now_f();
 }
 
+namespace {
+// a start a prompt shares with a lane's conversation that is worth that lane: about 1024 tokens of text, the Python
+// front's SHARED_HEAD_MIN (serve/engine/process.py)
+constexpr size_t kSharedHeadMin = 4096;
+}  // namespace
+
 // a request's lane and its shared hold of the engine, given back at its end
 struct Front::LaneHold {
     Front& f;
@@ -1755,7 +1761,12 @@ int Front::take_lane(const std::string& text) {
             if (!l.busy) return true;
         return false;
     });
-    int best = -1;
+    // The lane (batch slot) whose K/V the prompt goes on from, as the Python front picks a slot (serve/engine/process.py
+    // pick_slot): the conversation it continues (the lane's last prompt is a start of it, the longest such); else the one
+    // it shares a long start with (a system prompt with tools: the engine reads from where they part); else an empty
+    // lane; else the least recently used. A prompt that shares only a short head with an idle conversation (the chat
+    // template's first line) leaves it where it is: taking its lane would cost that conversation its K/V.
+    int best = -1, rank = -1;
     size_t best_head = 0;
     for (int i = 0; i < (int) lanes_.size(); ++i) {
         const Lane& l = lanes_[(size_t) i];
@@ -1763,8 +1774,12 @@ int Front::take_lane(const std::string& text) {
         size_t head = 0;
         const size_t n = std::min(l.text.size(), text.size());
         while (head < n && l.text[head] == text[head]) ++head;
-        if (best < 0 || head > best_head || (head == best_head && l.used < lanes_[(size_t) best].used)) {
+        const int r = !l.text.empty() && head == l.text.size() ? 3 : head >= kSharedHeadMin ? 2 : l.text.empty() ? 1 : 0;
+        const bool better = r > rank || (r == rank && (r >= 2 ? head > best_head || (head == best_head && l.used < lanes_[(size_t) best].used)
+                                                              : l.used < lanes_[(size_t) best].used));
+        if (best < 0 || better) {
             best = i;
+            rank = r;
             best_head = head;
         }
     }
