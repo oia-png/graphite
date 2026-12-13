@@ -73,13 +73,16 @@ items, keys, values, format`; globals `raise_exception, strftime_now, range, nam
 2. Tools and `tool_choice`, structured output (the grammar spec the engine already reads), logprobs, logit bias;
    `/v1/messages`, `/v1/responses`.
 3. Qwen4 (its encoder and parser), images, the batch slots (BGEN), the router and model swaps, `/metrics`, the stats
-   page's SSE feeds, config completeness; then `basalt serve` runs the native front and the Python front is removed.
+   page's SSE feeds, config completeness; then `basalt serve` runs the native front. (2026-12-13: it does, and the
+   Python front stays behind `--python` for the Basalt models whose dialects the native one does not speak.)
 4. The rest by need: other dialects (Gemma 4, GLM, Hy4, DeepSeek, ERNIE, Inkling), documents, KoboldCpp routes,
    Prometheus text, sleep/park.
 
-## Where it stands (2026-12-11)
+## Where it stands (2026-12-13)
 
-`basalt serve --native --config FILE` runs it (the first model of a version-2 config). In C++ now:
+`basalt serve --config FILE` or `basalt serve MODEL [--name value ...]` runs it (the first model of a version-2
+config, or the model and the options on the command line); `basalt serve --python ...` runs the Python front instead.
+In C++ now:
 
 | Part | State |
 | --- | --- |
@@ -95,8 +98,13 @@ sending the engine QUIT. Tests without a GPU: `front_mock_engine` (tests/front/m
 with a scripted reply, so the whole path (chat, Messages, Responses, tools, logprobs, budgets, answer now, stop strings,
 unload) runs on the CPU.
 
-Not yet: the batch slots (BGEN) and the router (one model, one request at a time), `/metrics` and the stats page with
-its feeds, documents (PDF text), http(s) image URLs and EXIF rotation, KoboldCpp routes, sleep/park, `grammar` /
+The batch slots: a lane per slot of the engine (`--max-running`, the decoder models' default 16), a request in the lane
+of the conversation it continues, else of one it shares a long start with, else an empty one, else the least recently
+used (serve/engine/process.py pick_slot's order); a lone request runs in its lane's slot (BGEN). A model whose state is
+its cells (the decoder models) goes on from any start it shares with what the slot holds (Request::restore,
+ModelSession::rewinds_to), so an edited last message or another question about the same document reads only the rest.
+
+Not yet: the router (one model per server), `/metrics` and the stats page with its feeds, documents (PDF text), http(s) image URLs and EXIF rotation, KoboldCpp routes, sleep/park, `grammar` /
 `grammar_schema` (GBNF) requests, other dialects. Known differences from the Python front: a turn-end marker the model
 writes inside a quote ends the reply (Python continues it), the thinking budget and answer now stop the engine at once
 (Python lets it stop within 32 tokens), a request registers for answer now when its run starts (Python: before the

@@ -100,10 +100,10 @@ per model instance (not a global), and a small interface each model family imple
 Done for the decoder family (llama, qwen2, qwen3 GGUFs) with the pooled fp16 cache at head widths 64 and 128
 (`src/dense/far_tier.*`, flags `--kv-window`, `--kv-magnifier-cells`, `--kv-archive-dir`).
 
-- The newest `--kv-window` cells stay exact in the pooled range. Every older page of 128 positions is coded as Kitty
-  blocks (keys per channel at 2 bits with the loudest quarter of the channels at 4, values per row at 2 bits: 22.5 KiB
+- The newest `--kv-window` cells stay exact in the pooled range. Every older page of 128 positions is coded on the
+  card (`kitty_encode_page`, byte for byte the CPU codec's blocks: `kitty_encode_parity`) as Kitty blocks (keys per channel at 2 bits with the loudest quarter of the channels at 4, values per row at 2 bits: 22.5 KiB
   a position against 144 for Qwen3-8B) into a pool beside the KV pool, and its exact cells go to an archive file
-  (`graphite-far-*.bin`, removed when the session ends). The front of the pooled range is then given back to the KV
+  (`graphite-far-*.bin`, removed when the session ends), written by a thread of its own from pinned buffers. The front of the pooled range is then given back to the KV
   pool (`PooledKv::release_front`, one VMM extent a step); the pages between the true front and the window stay exact.
 - Attention reads the pages straight from the coded blocks with tensor cores (`kitty_attn_partials`): the decode
   window kernel merges them as one more split, the prompt kernel starts its online softmax from them (parts of 512
@@ -117,7 +117,8 @@ Done for the decoder family (llama, qwen2, qwen3 GGUFs) with the pooled fp16 cac
   granules (1 page for Qwen3-8B and Llama-3.2-1B, 4 for Qwen2.5-1.5B); beyond 8 pages the magnifier keeps the newest
   coded pages exact instead. The probe scores the held pages too (its own list), so they do not flicker.
 - Rewinds: a write below the window brings its pages back from the archive (`FarTier::rewind`, the window exact again,
-  the magnifier chosen again from the heat); a new conversation drops every cell (`PooledKv::drop_cells`) and the next
+  the magnifier chosen again from the heat); a new prompt goes on from where it parts from the held conversation when
+  that brings back no more than twice the positions it saves (`FarTier::rewind_cost`, `ModelSession::rewinds_to`); a new conversation drops every cell (`PooledKv::drop_cells`) and the next
   chunk backs what it writes. A trim into a released front keeps no cell nor island (`PooledKv::trim`), and the pool is
   credited with the mapped bytes only.
 - A conversation whose front is coded is not captured by the conversation cache (it is read again when it comes back);
@@ -135,8 +136,26 @@ Measured on the RTX 5070 Laptop (8 GB). Needles: three codes at 10%, 45% and 80%
 | Llama-3.2-1B Q8_0 | 25k | 3/3, follow-ups as below | 1/3 (window 4096: 1/3) | 2/3; **window 4096 + magnifier 1024: 3/3, every answer as the full cache's** |
 
 Small models want a window of 4096. The kernels match the codec's own decoding (`kitty_attn_parity`, the probe to
-1e-5 of a CPU reference); the loss is the codec's, and the magnifier takes back what matters. Coding a page costs
-about 6.5 ms on the CPU (a 25k prompt on Llama-1B reads in 3.4 s against 2.1 s with the full cache).
+1e-5 of a CPU reference); the loss is the codec's, and the magnifier takes back what matters.
+
+Prompt read with the far tier (pages coded on the card since 2026-12-13; on the CPU before, about 6.5 ms a page),
+~25k tokens, window 4096 + magnifier 1024:
+
+| Model | Full cache | Far tier, CPU coding | Far tier, card coding |
+| --- | --- | --- | --- |
+| Llama-3.2-1B | 2.13 s | 3.33 s | 2.71 s |
+| Qwen2.5-0.5B | 1.55 s | 2.54 s | 2.10 s |
+| Qwen2.5-1.5B | 3.44 s | 4.95 s | 4.35 s |
+| Llama-3.2-3B | 6.39 s | 9.70 s | 8.20 s |
+| Qwen3-8B (window 2048 + magnifier 1024) | does not fit | 20.4 s | 16.7 s |
+
+Is the magnifier real? Passages of 50 random words at 5%, 40% and 75% of a long haystack, each asked back word for
+word (only attention can copy them; experiments: magnifier_check.mjs). With every far page magnified Llama-3.2-3B at
+~24k tokens copies as the whole cache does, and the pages the magnifier holds for a passage include the passage's page:
+the probe finds it and the restore is exact. With 8 or 32 pages magnified among ~150 coded ones it copied 1 and 0 of 6
+first passages (whole cache 3 of 6, Kitty pages alone 0): on a small model the 2.5-bit pages beside the exact ones
+still lead the attention astray. Qwen3-8B copies 5 of 6 passages at ~26k tokens with 92% of them in Kitty pages, with
+or without the magnifier.
 
 Open:
 
