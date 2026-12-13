@@ -741,6 +741,18 @@ public:
         else if (a == "--kv-archive-dir") o.kv_archive_dir = args.next("--kv-archive-dir");
         else if (a == "--draft-gru-floor") o.draft_gru_floor = (float) std::atof(args.next("--draft-gru-floor"));
         else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");   // a line per verify window
+        else if (a == "--exp") {   // experiment gates NAME=VALUE[,...] (basalt::core::exp_flag), as the qwen4exp family takes them
+            const std::string list = args.next("--exp");
+            for (size_t at = 0; at < list.size();) {
+                size_t end = list.find(',', at);
+                if (end == std::string::npos) end = list.size();
+                const std::string kv = list.substr(at, end - at);
+                at = end + 1;
+                const size_t eq = kv.find('=');
+                if (eq == std::string::npos || eq == 0) return false;
+                basalt::core::diagnostics().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
+            }
+        }
         else return false;
         return true;
     }

@@ -1,6 +1,7 @@
 // src/dense/far_tier.cpp - the far tier of a dense session's K/V (far_tier.hpp).
 #include "far_tier.hpp"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>
@@ -155,11 +156,14 @@ bool FarTier::init(int64_t window, int64_t mag, const std::string& dir, int n_at
 }
 
 bool FarTier::rebuild(std::string& err) {
+    // --exp far_hide_kitty=1 (experiment): the attention reads the exact cells alone (the window and the magnified pages);
+    // the Kitty pages serve the probe only
+    static const bool hide = basalt::core::exp_flag("far_hide_kitty", 0) != 0;
     int n = 0;
     for (int p = 0; p < max_pages_; ++p) {
         const bool kitty = p < far_ && !held_[(size_t) p];
         h_res_[(size_t) p] = kitty ? 0 : 1;
-        if (kitty) h_list_[(size_t) 1 + n++] = p;
+        if (kitty && !(hide && slots_ > 0)) h_list_[(size_t) 1 + n++] = p;
     }
     h_list_[0] = n;
     n_list_ = n;
