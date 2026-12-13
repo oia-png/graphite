@@ -17,12 +17,8 @@
 #include "basalt/vision/preprocess.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <mutex>
 
 namespace basalt::dense {
 namespace {
@@ -31,37 +27,6 @@ using model::Result;
 using model::Status;
 
 Result fail(const std::string& m) { return {Status::Error, m}; }
-
-// BASALT_DUMP_GEN=<file> (experiments: drafters taught by the model's own writing): every decode window's kept rows,
-// appended as {u32 'GEN1', u32 session, int64 first position, int32 rows n, int32 width H, int32 top K, int32 input
-// tokens[n], int32 next tokens[n]} then n x H BF16 (the rows after the output norm, as a drafter reads them), n x K int32
-// ids and n x K float log probabilities (the row's likeliest tokens, unbiased logits). BASALT_DUMP_GEN_TOP sets K
-// (default 10). Branching draft trees are not written.
-struct GenDump {
-    std::FILE* f = nullptr;
-    int top = 10;
-    std::mutex mu;
-    long long rows = 0, skipped = 0;
-};
-GenDump& gen_dump() {
-    static GenDump d;
-    static std::once_flag once;
-    std::call_once(once, [] {
-        const char* p = std::getenv("BASALT_DUMP_GEN");
-        if (p && *p) d.f = std::fopen(p, "ab");
-        const char* k = std::getenv("BASALT_DUMP_GEN_TOP");
-        if (k && *k) d.top = std::clamp(std::atoi(k), 1, kernels::kLogprobMaxTop);
-    });
-    return d;
-}
-std::atomic<uint32_t> g_session_ids{0};
-
-uint16_t to_bf16(float x) {
-    uint32_t u;
-    std::memcpy(&u, &x, 4);
-    if ((u & 0x7f800000u) == 0x7f800000u) return (uint16_t) (u >> 16);   // inf / nan as they are
-    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);           // round to nearest even
-}
 
 bool sync_chain(const SessionState& st) {
     if (cudaStreamSynchronize(st.stream) != cudaSuccess) return false;
@@ -88,14 +53,13 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     const bool head = m.lb == 0, mtp = head && m.o.drafter == Drafter::Mtp, block = head && m.o.drafter == Drafter::Block;
     // a GRU drafter reads the window's normed rows and keeps the one before the next anchor
     const bool gru = head && !mtp && !block && m.o.gru != nullptr && m.o.draft_model == nullptr;
-    const bool rows_out = gru || (head && !mtp && gen_dump().f != nullptr);   // the window's rows kept on the card
     size_t blockbytes = 0;
     if (block) {
         const BlockDrafter& bd = m.w.dflash;
         blockbytes = bd.layers.size() * 2 * (size_t) (bd.window + 256) * bd.n_kv * bd.head_dim * 2 +
                       (size_t) kWindow * (g.n_embd * 4 + 16) + 64 * 256;
     }
-    if (rows_out) blockbytes += ((size_t) (kWindow + 1) * g.n_embd * 4 + 255) / 256 * 256 + 512;
+    if (gru) blockbytes += ((size_t) (kWindow + 1) * g.n_embd * 4 + 255) / 256 * 256 + 512;
     // with the KV pool the arena holds no cells: each cache reserves the whole context's range and maps it as it is used
     const bool pooled = m.o.kv_pool;
     const bool alt = !pooled || m.sessions_made++ == 0;
@@ -204,7 +168,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         q8.cs = st.pooled.stride();   // (the fp16 caches' too)
         st.kq.push_back(q8);
     }
-    if (rows_out) {
+    if (gru) {
         st.hid = st.arena.take<float>((size_t) kWindow * g.n_embd);
         st.tail = st.arena.take<float>(g.n_embd);
         if (!st.tail) {
@@ -334,7 +298,7 @@ namespace {
 
 class Session final : public model::BatchSession {
 public:
-    explicit Session(Model& m) : m_(m), g_(m.g), sid_(g_session_ids++) {}
+    explicit Session(Model& m) : m_(m), g_(m.g) {}
     ~Session() override {
         if (shape_windows_) basalt::log::info("basalt dense tree", "windows %lld, nodes %lld, branches %lld", shape_windows_, shape_nodes_, shape_branches_);
         st_.peer.reset();
@@ -943,7 +907,6 @@ public:
             }
             pend_pos_ = r.pos;
             pend_T_ = L;
-            pend_tok_.clear();
             for (int k = 0; k < L; ++k) output_row_[k] = path[k];
             if (r.logits && (cudaMemcpyAsync(r.logits, st_.logits + (size_t) path[L - 1] * g_.n_vocab,
                                               (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess ||
@@ -956,7 +919,6 @@ public:
         }
         pend_pos_ = r.pos;
         pend_T_ = T;
-        if (gen_dump().f) pend_tok_.assign(r.tokens, r.tokens + T);
         if (r.row_tokens) std::copy(h_picks_, h_picks_ + T, r.row_tokens);
         if (r.next_token) *r.next_token = h_picks_[T - 1];
         return {};
@@ -1079,7 +1041,6 @@ protected:
         cudaMemcpyAsync(st_.logits, b.hl + row * g_.n_vocab, T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
         pend_pos_ = r.pos;
         pend_T_ = r.n_tokens;
-        if (gen_dump().f) pend_tok_.assign(r.tokens, r.tokens + r.n_tokens);
         if (r.logits) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (r.n_tokens - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, v.stream);
     }
 
@@ -1159,7 +1120,6 @@ protected:
                 kernels::compact_tree_kv(plan, r.pos, tp, v.stream);
             }
             pend_T_ = L;
-            pend_tok_.clear();
             for (int k = 0; k < L; ++k) output_row_[k] = path[k];
             if (r.tree_accepted) *r.tree_accepted = L - 1;
             std::copy(out_tok, out_tok + L, h_picks_);
@@ -1792,8 +1752,6 @@ private:
             std::string err;
             if (!block_ctx_window(m_, st_, (int) n, pend_pos_, err)) return fail(err);
         }
-        if (n > 0 && st_.hid != nullptr && gen_dump().f != nullptr)
-            if (Result d = dump_kept((int) n); !d.ok()) return d;
         if (gru_drafts() && n > 0) {   // the last kept row picked the token at pos: the GRU's next input
             cudaMemcpyAsync(st_.tail, st_.hid + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * sizeof(float),
                             cudaMemcpyDeviceToDevice, st_.stream);
@@ -1831,51 +1789,6 @@ private:
         // on the sampling stream itself: a plain cudaMemcpy does not order against it, so a draw could read the previous bias
         if (cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, st_.stream) != cudaSuccess) { err = "the logit bias upload failed"; return false; }
         return true;
-    }
-
-    // BASALT_DUMP_GEN: the last window's n kept rows (a linear window: row t's input is its token t and its pick the token
-    // after it, the last kept row's pick the token at the new position)
-    Result dump_kept(int n) {
-        GenDump& d = gen_dump();
-        bool linear = (int) pend_tok_.size() >= n;
-        for (int t = 0; linear && t < n; ++t) linear = output_row_[t] == t;
-        for (int t = 0; linear && t + 1 < n; ++t) linear = pend_tok_[(size_t) t + 1] == h_picks_[t];   // the kept drafts
-        if (!linear) {
-            std::lock_guard<std::mutex> lk(d.mu);
-            d.skipped += n;
-            return {};
-        }
-        const int H = g_.n_embd, K = d.top;
-        std::vector<int32_t> next(h_picks_, h_picks_ + n);
-        std::vector<float> lp((size_t) n * kernels::kLogprobStride), rows((size_t) n * H);
-        if (Result r = row_logprobs(0, n, next.data(), K, lp.data()); !r.ok()) return r;
-        if (cudaMemcpyAsync(rows.data(), st_.hid, rows.size() * sizeof(float), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess ||
-            cudaStreamSynchronize(st_.stream) != cudaSuccess)
-            return fail("BASALT_DUMP_GEN: the rows copy failed");
-        std::vector<uint16_t> bf(rows.size());
-        for (size_t i = 0; i < rows.size(); ++i) bf[i] = to_bf16(rows[i]);
-        std::vector<int32_t> ids((size_t) n * K);
-        std::vector<float> lps((size_t) n * K);
-        for (int t = 0; t < n; ++t)
-            for (int j = 0; j < K; ++j) {
-                const float* o = lp.data() + (size_t) t * kernels::kLogprobStride;
-                std::memcpy(&ids[(size_t) t * K + j], o + 2 + 2 * j, 4);
-                lps[(size_t) t * K + j] = o[3 + 2 * j];
-            }
-        const uint32_t head[2] = {0x314E4547u, sid_};   // "GEN1"
-        const int32_t dims[3] = {n, H, K};
-        std::lock_guard<std::mutex> lk(d.mu);
-        std::fwrite(head, 4, 2, d.f);
-        std::fwrite(&pend_pos_, sizeof pend_pos_, 1, d.f);
-        std::fwrite(dims, 4, 3, d.f);
-        std::fwrite(pend_tok_.data(), 4, (size_t) n, d.f);
-        std::fwrite(next.data(), 4, (size_t) n, d.f);
-        std::fwrite(bf.data(), 2, bf.size(), d.f);
-        std::fwrite(ids.data(), 4, ids.size(), d.f);
-        std::fwrite(lps.data(), 4, lps.size(), d.f);
-        std::fflush(d.f);
-        d.rows += n;
-        return {};
     }
 
     bool lp_buffers(std::string& err) {
@@ -1979,8 +1892,6 @@ private:
     bool wide_ = false;            // the last settled window kept most of a block (block - 2 rows or more)
     int64_t pend_pos_ = 0;
     int pend_T_ = 0;
-    uint32_t sid_ = 0;                 // this session's number in BASALT_DUMP_GEN records
-    std::vector<int32_t> pend_tok_;    // BASALT_DUMP_GEN: the last linear window's input tokens
     kernels::SamplerParams sampling_{};
     bool bias_on_ = false;
     int history_len_ = 0;

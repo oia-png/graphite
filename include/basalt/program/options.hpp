@@ -139,9 +139,6 @@ struct CommonOptions {
     /// drafts (the decoder family; empty: none). --draft-gru-floor P: its chain stops under this probability (0.2).
     std::string draft_gru;
     float draft_gru_floor = 0.2f;
-    /// --draft-mtp FILE: a drafter layer of the model's shape (src/spec/mtp_train.cu, a GGUF of mtp.* tensors) run as the
-    /// dense stack's MTP drafter (the decoder family; empty: none).
-    std::string draft_mtp;
     /// --reproducible: the decisions that otherwise follow measured times (the draft policy's window costs, the batch
     /// rounds' arms, the adaptive tier's steps, the prompt split's cut, the link speed the expert split plans with) use
     /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.

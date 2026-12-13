@@ -459,7 +459,6 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.draft_model = o.draft_model;
         lreq.draft_table = o.draft_table;
         lreq.draft_gru = o.draft_gru;
-        lreq.draft_mtp = o.draft_mtp;
         lreq.kv_window = o.kv_window;
         lreq.kv_magnifier = o.kv_magnifier;
         lreq.kv_archive_dir = o.kv_archive_dir;
