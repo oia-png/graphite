@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <string>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -22,10 +24,18 @@
 
 namespace basalt::program::cli {
 
-/// `basalt serve --config FILE` or `basalt serve MODEL.basalt [--python PY] [server args...]`: runs the Python server
-/// over this binary.  The server gets `--engine-bin` and what was typed; a MODEL.basalt argument stands for `--model MODEL.basalt`.
-/// Only returns on failure.
 namespace {
+
+// `--python [PY]`: the Python front, PY its interpreter when the next word is not a model file or an option
+bool python_value(int argc, char** argv, int i) {
+    if (i + 1 >= argc || argv[i + 1][0] == '-') return false;
+    const std::string next = argv[i + 1];
+    const auto ends = [&](const char* x) {
+        const size_t n = std::strlen(x);
+        return next.size() >= n && next.compare(next.size() - n, n, x) == 0;
+    };
+    return !ends(".basalt") && !ends(".gguf") && !ends(".json");
+}
 
 // Ctrl+C / SIGTERM: serve() returns and stop() sends the engine QUIT, so a disk tier writes what it holds (the Python
 // front does the same, serve/server.py)
@@ -41,19 +51,23 @@ void on_signal(int) {
 }
 #endif
 
-/// `basalt serve --native --config FILE [--host H] [--port P] [--api-key K]`: the server in this process, in C++
-/// (docs/design/native-front.md), over an engine child of this binary.
+/// `basalt serve --config FILE | MODEL [--name value ...] [--host H] [--port P] [--api-key K | --api-key-file F]`: the
+/// server in this process, in C++ (docs/design/native-front.md), over an engine child of this binary. A model file
+/// (.basalt or .gguf) and the options after it stand for a config of that one model.
 int serve_native(int argc, char** argv) {
     basalt::front::FrontConfig cfg;
-    std::string config, err;
+    std::string config, model, err;
+    std::vector<std::string> flags;   // the model's own options (engine flags and model options)
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         auto value = [&]() -> std::string {
             if (i + 1 >= argc) { basalt::log::error("basalt serve", "%s needs a value", a.c_str()); std::exit(2); }
             return argv[++i];
         };
-        if (a == "--native") continue;
+        if (a == "--native") continue;   // the default now; the word older scripts pass
         if (a == "--config") config = value();
+        else if (a == "--model") model = value();
+        else if (i == 2 && !a.empty() && a[0] != '-') model = a;
         else if (a == "--host") cfg.host = value();
         else if (a == "--port") cfg.port = std::atoi(value().c_str());
         else if (a == "--api-key") cfg.api_key = value();
@@ -65,16 +79,22 @@ int serve_native(int argc, char** argv) {
             if (f) std::fclose(f);
             cfg.api_key.assign(buf, n);
             while (!cfg.api_key.empty() && (cfg.api_key.back() == '\n' || cfg.api_key.back() == '\r' || cfg.api_key.back() == ' ')) cfg.api_key.pop_back();
-        } else if (a == "--python") value();   // the Python server's interpreter: not used here
-        else { basalt::log::error("basalt serve", "--native: unknown option %s", a.c_str()); return 2; }
+        } else flags.push_back(a);
     }
-    if (config.empty()) {
-        basalt::log::error("basalt", "usage: basalt serve --native --config FILE [--host H] [--port P] [--api-key K]");
+    if (config.empty() == model.empty() || (!config.empty() && !flags.empty())) {
+        basalt::log::error("basalt", "usage: basalt serve --config FILE | MODEL [--name value ...] [--host H] [--port P] "
+                                     "[--api-key K]  (with --config the model's options are in the file; --python [PY]: the "
+                                     "Python front, for the Basalt models the native one does not speak)");
         return 2;
     }
     const std::string host = cfg.host;
     const int port = cfg.port;
-    if (!basalt::front::load_config(config, cfg, err)) {
+    std::string model_path;
+    if (!model.empty() && !basalt::platform::absolute_path(model, model_path)) {
+        basalt::log::error("basalt serve", "cannot open %s", model.c_str());
+        return 1;
+    }
+    if (!(config.empty() ? basalt::front::model_config(model_path, flags, cfg, err) : basalt::front::load_config(config, cfg, err))) {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;
     }
@@ -113,9 +133,14 @@ int serve_native(int argc, char** argv) {
 
 }  // namespace
 
+/// `basalt serve ... --python [PY]`: the Python server (serve/) over this binary, for the models of Basalt whose dialects
+/// the native front does not speak.  The server gets `--engine-bin` and what was typed; a MODEL.basalt argument stands
+/// for `--model MODEL.basalt`.  Only returns on failure.
 int serve_subcommand(int argc, char** argv) {
+    bool python_front = false;
     for (int i = 2; i < argc; ++i)
-        if (std::strcmp(argv[i], "--native") == 0) return serve_native(argc, argv);
+        if (std::strcmp(argv[i], "--python") == 0) python_front = true;
+    if (!python_front) return serve_native(argc, argv);
     std::string python;
     std::vector<std::string> extra;
     bool have_model = false;
@@ -134,7 +159,7 @@ int serve_subcommand(int argc, char** argv) {
             if (i + 1 >= argc) { basalt::log::error("basalt serve", "%s needs a value", a.c_str()); std::exit(2); }
             return argv[++i];
         };
-        if (a == "--python") python = value();
+        if (a == "--python") { if (python_value(argc, argv, i)) python = value(); }
         else if (a == "--model") { extra.insert(extra.end(), {a, absolute(value())}); have_model = true; }
         else if (a == "--config") extra.insert(extra.end(), {a, absolute(value())});
         // only the first argument can be MODEL.basalt; a later bare word is the value of the option before it
@@ -142,7 +167,7 @@ int serve_subcommand(int argc, char** argv) {
         else extra.push_back(a);
     }
     if (extra.empty()) {
-        basalt::log::error("basalt", "usage: basalt serve --config FILE | MODEL.basalt [--python PY] [server args...]");
+        basalt::log::error("basalt", "usage: basalt serve --python [PY] --config FILE | MODEL.basalt [server args...]");
         return 2;
     }
     const std::string exe = basalt::platform::module_path();

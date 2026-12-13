@@ -6,12 +6,16 @@
 namespace basalt::program::cli {
 
 void usage() {
-    basalt::log::raw("basalt serve --config FILE [--python PY] [server args...]\n"
-                 "basalt serve MODEL.basalt [--python PY] [server args...]\n"
-                 "    runs the Python server (serve/) over this binary: the server reads its options and the engine flags\n"
-                 "    from the config file and the command line (the model is the config's or MODEL.basalt, which stands\n"
-                 "    for --model); --python defaults to .venv/bin/python in the source tree, else python3; the other\n"
-                 "    arguments go to the server.  It runs in the source tree; --model and --config paths are made absolute.\n"
+    basalt::log::raw("basalt serve --config FILE [--host H] [--port P] [--api-key K | --api-key-file F]\n"
+                 "basalt serve MODEL [--name value ...] [--host H] [--port P] [--api-key K | --api-key-file F]\n"
+                 "    the OpenAI / Anthropic compatible server, in this process (docs/design/native-front.md), over an\n"
+                 "    engine child of this binary. MODEL is a .basalt pack or a GGUF file (llama, qwen2, qwen3: a small\n"
+                 "    companion pack is made beside it once); the options after it are the config entry's, named the same\n"
+                 "    (--max-context 32768, --kv-window 4096, --temperature 0.6 ...).\n"
+                 "basalt serve --python [PY] --config FILE | MODEL.basalt [server args...]\n"
+                 "    the Python server (serve/) instead, for the Basalt models whose dialects the native server does not\n"
+                 "    speak (gemma4, deepseek41, glm5next, hy4flash, ernie55, inkling2, qwen35); PY defaults to\n"
+                 "    .venv/bin/python in the source tree, else python3. It runs in the source tree.\n"
                  "basalt --version\n"
                  "    prints the engine version\n"
                  "basalt generate --model FILE.basalt --tokens \"1,2,3\" [options]\n"

@@ -3,6 +3,7 @@
 #include "basalt/front/server.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -54,26 +55,12 @@ std::string companion(const std::string& gguf, std::string& err) {
     return out;
 }
 
-}  // namespace
-
-bool load_config(const std::string& path, FrontConfig& cfg, std::string& err) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) {
-        err = "cannot read " + path;
-        return false;
-    }
-    std::stringstream ss;
-    ss << f.rdbuf();
-    Json c;
-    if (!Json::parse(ss.str(), c, err) || !c.is_object()) {
-        err = path + ": " + (err.empty() ? "not a JSON object" : err);
-        return false;
-    }
+// A version 2 config read (path names it in messages; relative model paths are from `here`).
+bool config_from_json(const Json& c, const std::string& path, const fs::path& here, FrontConfig& cfg, std::string& err) {
     if (c.get_int("version", 1) < 2) {
         err = path + ": a version 1 config; convert it to version 2";
         return false;
     }
-    const fs::path here = fs::absolute(fs::path(path)).parent_path();
     if (const Json* server = c.get("server"); server && server->is_object())
         for (const auto& [k, v] : server->members()) {
             const std::string n = config_name(k);
@@ -167,6 +154,66 @@ bool load_config(const std::string& path, FrontConfig& cfg, std::string& err) {
         cfg.engine_args.insert(cfg.engine_args.end(), {"--gpu", "0"});
     cfg.engine_args.insert(cfg.engine_args.end(), {"--grammar", "on"});
     return true;
+}
+
+}  // namespace
+
+bool load_config(const std::string& path, FrontConfig& cfg, std::string& err) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        err = "cannot read " + path;
+        return false;
+    }
+    std::stringstream ss;
+    ss << f.rdbuf();
+    Json c;
+    if (!Json::parse(ss.str(), c, err) || !c.is_object()) {
+        err = path + ": " + (err.empty() ? "not a JSON object" : err);
+        return false;
+    }
+    return config_from_json(c, path, fs::absolute(fs::path(path)).parent_path(), cfg, err);
+}
+
+bool model_config(const std::string& model, const std::vector<std::string>& flags, FrontConfig& cfg, std::string& err) {
+    // the command line as the one model entry of a config: --name value is "name": value (a number when it reads as one),
+    // a --name with no value after it a switch, a name given again a list
+    Json entry = Json::object();
+    entry["model"] = model;
+    const auto number = [](const std::string& t, Json& out) {
+        if (t.empty()) return false;
+        char* end = nullptr;
+        const double d = std::strtod(t.c_str(), &end);
+        if (end == nullptr || *end != '\0') return false;
+        out = t.find_first_of(".eE") == std::string::npos ? Json((int64_t) std::llround(d)) : Json(d);
+        return true;
+    };
+    for (size_t i = 0; i < flags.size(); ++i) {
+        const std::string& f = flags[i];
+        if (f.size() < 3 || f.rfind("--", 0) != 0) {
+            err = "basalt serve: " + f + ": expected an option (--name [value])";
+            return false;
+        }
+        const std::string name = f.substr(2);
+        Json v = true;
+        if (i + 1 < flags.size() && flags[i + 1].rfind("--", 0) != 0) {
+            const std::string& t = flags[++i];
+            if (!number(t, v)) v = t;
+        }
+        if (const Json* had = entry.get(name)) {
+            Json list = had->is_array() ? *had : Json::array();
+            if (!had->is_array()) list.push_back(*had);
+            list.push_back(v);
+            entry[name] = list;
+        } else {
+            entry[name] = v;
+        }
+    }
+    Json c = Json::object();
+    c["version"] = 2;
+    Json models = Json::array();
+    models.push_back(entry);
+    c["models"] = models;
+    return config_from_json(c, "the command line", fs::current_path(), cfg, err);
 }
 
 }  // namespace basalt::front
