@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <numeric>
 #include <string>
@@ -24,6 +25,8 @@ struct Heat {
     std::vector<float> heat;
     int64_t zone_at = -1;   // the position the memory zone was last chosen at (-1: not yet)
     int64_t epoch = -1;     // the conversation it was chosen in (kv_archive::conversation_epoch)
+    int64_t own_at = -1;    // the position the conversation's own archived blocks were last chosen at
+    int64_t own_epoch = -1;
 };
 // The memory zone (earlier conversations' blocks) is chosen at a conversation's first read, then every kZoneEvery
 // tokens read and at the last chunk of a read that long (its question), for reads of kZoneMinRead tokens or more: not at
@@ -31,6 +34,11 @@ struct Heat {
 // ones it brings in from disk (about 2 s over the layers with 110K blocks): at every chunk it made a long prompt's read
 // several times slower (50K tokens: 20 of 35 s), at every turn it added that to each turn of a conversation.
 constexpr int64_t kZoneEvery = 16384;
+// The conversation's own archived blocks are chosen at a read's first and last chunk (the question) and every
+// kOwnEvery tokens between, not at every chunk: between two choices the blocks brought back stay, and the ones the window
+// just left are still on the card (the placement before each chunk hides only blocks whose pages it took). At every
+// chunk it was 22 of 109 s of a 300K-token read with chunks of 2048.
+constexpr int64_t kOwnEvery = 8192;
 constexpr int64_t kZoneMinRead = 64;
 
 std::unordered_map<const float*, Heat>& heats() {
@@ -160,7 +168,14 @@ bool probe(const QsaState& st, int qsa_index, int64_t pos0, int64_t end, int64_t
         }
         if (archive <= zone) return true;   // nothing of this conversation is archived yet
     }
+    {
+        const bool fresh = H.own_at < 0 || H.own_epoch != kv_archive::conversation_epoch() || p0 + T < H.own_at;
+        if (!fresh && p0 != pos0 && p0 + T < end && p0 + T - H.own_at < kOwnEvery) return true;
+        H.own_at = p0 + T;
+        H.own_epoch = kv_archive::conversation_epoch();
+    }
     // each probe row's own selection over every block, archived ones included (no bias)
+    const auto mt0 = std::chrono::steady_clock::now();
     const int64_t last_bid = steps_host[(size_t) ((T - 1) * k::kStepCount + k::kStepNBid)];
     const int64_t active = std::min(nb, last_bid + 1);
     k::qsa_block_scores(st.idx_pooled, st.idx_dead, P.q, P.steps, R, max_blocks, s, scratch, stream, active);
@@ -210,13 +225,16 @@ bool probe(const QsaState& st, int qsa_index, int64_t pos0, int64_t end, int64_t
     else std::sort(P.order.begin(), P.order.end(), hotter);
     int64_t kept_votes = 0;
     for (int64_t j = 0; j < keep; ++j) kept_votes += P.votes[(size_t) P.order[(size_t) j]];
+    const auto mt1 = std::chrono::steady_clock::now();
     if (!kv_archive::magnify(st, P.order.data(), keep, err)) return false;
+    const auto mt2 = std::chrono::steady_clock::now();
+    const auto ms = [](auto a0, auto a1) { return std::chrono::duration<double, std::milli>(a1 - a0).count(); };
     if (qsa_index == 0)   // one line per chunk: the first attention layer's numbers
         basalt::log::info("basalt", "magnifier: layer %d chunk @%lld+%lld: archive %lld blocks, %lld probe rows wanted "
-                      "%.1f%% of their picks from it, %lld blocks back hold %.1f%% of those",
+                      "%.1f%% of their picks from it, %lld blocks back hold %.1f%% of those (probe %.1f ms, bring back %.1f ms)",
                       qsa_index, (long long) p0, (long long) T, (long long) archive, (long long) probed,
                       picks > 0 ? 100.0 * (double) wanted / (double) picks : 0.0, (long long) keep,
-                      wanted > 0 ? 100.0 * (double) kept_votes / (double) wanted : 100.0);
+                      wanted > 0 ? 100.0 * (double) kept_votes / (double) wanted : 100.0, ms(mt0, mt1), ms(mt1, mt2));
     return true;
 }
 

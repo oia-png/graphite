@@ -48,6 +48,14 @@ bool Prefill::Run::execute() {
     }
     layered = can_layer();
     if (layered) return execute_layered() && finish();
+    if (m.group > 1 && n > m.T)   // a group was laid out but the read cannot use it: say why
+        basalt::log::info("basalt prefill", "%lld tokens read chunk by chunk although a group of %d was laid out: first stage %d, "
+                                            "head %lld, next %d, hand-in %d, keep last %d, layers [%lld, %lld) of %lld, own "
+                                            "sources %d, peer %d/%d/%d, ring %lld",
+                          (long long) n, m.group, first_stage ? 1 : 0, (long long) head, owner.next_ != nullptr ? 1 : 0,
+                          owner.hand_in_ != nullptr ? 1 : 0, owner.keep_last_ ? 1 : 0, (long long) LB, (long long) LE,
+                          (long long) g.n_layers, m.src != nullptr ? 1 : 0, m.pp != nullptr ? 1 : 0, m.ring_peer != nullptr ? 1 : 0,
+                          m.remote_dev, (long long) m.ring);
     for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
         Chunk chunk(*this, c0);

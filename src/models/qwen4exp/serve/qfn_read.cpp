@@ -194,6 +194,15 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
             }
         }
         basalt::prefill::Prefill::set_group(best_group);
+        if (best_group == 1) {   // why not: the slots a group of two of the smallest chunks would take, against the room
+            basalt::prefill::Prefill::set_group(2);
+            const int64_t need2 = rt_.part_slots(p0, 2048);
+            basalt::prefill::Prefill::set_group(1);
+            basalt::log::info("basalt batch", "a read of %lld tokens stays chunk by chunk: the loan may take %lld slots, two "
+                                              "chunks of 2048 tokens layer by layer take %lld (one chunk of %lld: %lld)",
+                              (long long) tokens, (long long) room, (long long) need2, (long long) want_full,
+                              (long long) rt_.part_slots(p0, want_full));
+        }
         if (best_group > 1) {
             basalt::log::info("basalt batch", "a read of %lld tokens goes layer by layer: groups of %d chunks of %lld tokens, "
                                               "%lld passes of the streamed experts (chunk by chunk: %lld)",
@@ -202,6 +211,11 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
             want_full = best_chunk;
             head_tok = 0;
         }
+    } else if (layered_on && tokens > want_full) {
+        basalt::log::info("basalt batch", "a read of %lld tokens stays chunk by chunk: beside %d, stages %zu, parts %zu (first %lld), "
+                                          "a fixed chunk %lld", (long long) tokens, beside_ ? 1 : 0, rt_.stages.size(),
+                          rt_.pf_parts.size(), rt_.pf_parts.empty() ? -1LL : (long long) rt_.pf_parts[0].first,
+                          (long long) fixed_chunk);
     }
     const int group_now = basalt::prefill::Prefill::group();
     rt_.sp.set_head_chunk(head_tok);
