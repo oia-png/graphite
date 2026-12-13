@@ -37,4 +37,12 @@ void kitty_attn_probe(const float* q, int rows, int n_head, int n_kv, int head_d
 /// The kernels' shared-memory opt-in for head_dim and n_boost, done before a call is captured into a graph.
 void kitty_attn_prepare(int head_dim, int n_boost);
 
+/// A far-tier page coded on the card (src/kernels/cuda/kitty_encode.cu): positions [pos0, pos0 + 128) of `cells` (one
+/// record of `stride` bytes a position, fp16), attention layer ai's K and V at byte offsets k_off[ai] and v_off[ai] of a
+/// record (both arrays on the card), its n_kv heads of head_dim, into blocks [n_attn][n_kv][layout(head_dim, n_boost).size]
+/// at `out` (kitty.hpp): the bytes kitty::encode_block_f16 writes for the same rows. False on a shape it does not take or a
+/// launch that failed.
+bool kitty_encode_page(const uint8_t* cells, int64_t stride, int64_t pos0, const int64_t* k_off, const int64_t* v_off, int n_attn,
+                       int n_kv, int head_dim, int n_boost, uint8_t* out, void* stream);
+
 }  // namespace basalt::kernels

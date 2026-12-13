@@ -883,6 +883,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/bf16_gemv.cu
                         src/kernels/cuda/native_mmvq.cu
                         src/kernels/cuda/kitty_attn.cu
+                        src/kernels/cuda/kitty_encode.cu
                         src/kernels/cuda/q80_screen.cu
                         src/kernels/cuda/native_bf16.cu
                         src/kernels/cuda/dequant_bf16.cu
@@ -2317,6 +2318,10 @@ if(BUILD_TESTING)
   add_executable(kitty_attn_parity tests/kernels/kitty_attn_parity.cpp)
   target_link_libraries(kitty_attn_parity PRIVATE kernels kv_kitty warnings ${_gpu_runtime_target})
   basalt_gpu_test(NAME kitty_attn_parity COMMAND kitty_attn_parity)
+  # the card's page encoder against the CPU's, byte for byte
+  add_executable(kitty_encode_parity tests/kernels/kitty_encode_parity.cpp)
+  target_link_libraries(kitty_encode_parity PRIVATE kernels kv_kitty warnings ${_gpu_runtime_target})
+  basalt_gpu_test(NAME kitty_encode_parity COMMAND kitty_encode_parity)
 endif()
 # the GRU drafter's chain on the GPU (the engine's --draft-gru) and its trainer, a tool beside the engine
 add_library(spec_gru STATIC src/spec/gru_drafter.cu)

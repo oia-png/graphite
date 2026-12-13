@@ -128,7 +128,7 @@ namespace {
 
 // the keys of one head over the m rows of a page (row r's channel c at rows[r * stride + c]): codes[r * dim + c], a scale
 // and minimum per channel, and which channels are boosted (the largest sum |x| over the rows, summed in double and
-// compared as float)
+// compared as float, equal sums to the lower channel: the card's encoder picks the same ones)
 void encode_k_head(const float* rows, size_t stride, uint32_t m, int bits, int n_boost, int dim, uint8_t* codes, uint16_t* s16,
                    uint16_t* m16, bool* boosted) {
     float score[kMaxDim];
@@ -140,7 +140,8 @@ void encode_k_head(const float* rows, size_t stride, uint32_t m, int bits, int n
         order[c] = c;
         boosted[c] = false;
     }
-    std::partial_sort(order, order + n_boost, order + dim, [&](int a, int b) { return score[a] > score[b]; });
+    std::partial_sort(order, order + n_boost, order + dim,
+                      [&](int a, int b) { return score[a] > score[b] || (score[a] == score[b] && a < b); });
     for (int k = 0; k < n_boost; ++k) boosted[order[k]] = true;
     const int bits_hi = std::min(8, 2 * bits);
     for (int c = 0; c < dim; ++c)

@@ -4,7 +4,6 @@
 #include "basalt/log.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -22,32 +21,30 @@ int seek(std::FILE* f, uint64_t off) {
 #endif
 }
 
-// f(i) for i in [0, n) over a few threads
-template <class F>
-void parallel(int n, F&& f) {
-    const int t = std::max(1, std::min(n, (int) std::thread::hardware_concurrency() / 2));
-    std::atomic<int> next{0};
-    std::vector<std::thread> ts;
-    for (int k = 1; k < t; ++k)
-        ts.emplace_back([&] {
-            for (int i; (i = next.fetch_add(1)) < n;) f(i);
-        });
-    for (int i; (i = next.fetch_add(1)) < n;) f(i);
-    for (auto& th : ts) th.join();
-}
-
 constexpr float kDecay = 0.5f;   // the heat a probe leaves for the next
 constexpr float kKeep = 1.25f;   // a held unit's edge over a new one (no swap for a near tie)
 
 }  // namespace
 
 FarTier::~FarTier() {
+    if (wthread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(wmu_);
+            wstop_ = true;
+        }
+        wcv_.notify_all();
+        wthread_.join();
+    }
+    for (int i = 0; i < kWriteBufs; ++i) {
+        if (wbuf_[i]) cudaFreeHost(wbuf_[i]);
+        if (wdone_[i]) cudaEventDestroy(wdone_[i]);
+    }
     if (archive_) {
         std::fclose(archive_);
         std::error_code ec;
         std::filesystem::remove(archive_path_, ec);
     }
-    for (void* p : {(void*) d_list_, (void*) d_plist_, (void*) d_res_, (void*) d_score_, (void*) d_ml_})
+    for (void* p : {(void*) d_list_, (void*) d_plist_, (void*) d_res_, (void*) d_score_, (void*) d_ml_, (void*) d_koff_, (void*) d_voff_})
         if (p) cudaFree(p);
 }
 
@@ -124,7 +121,24 @@ bool FarTier::init(int64_t window, int64_t mag, const std::string& dir, int n_at
         return false;
     }
     h_page_.resize((size_t) page_bytes_);
-    h_blocks_.resize((size_t) n_attn * n_kv * L_.size);
+    // the encoder's offsets on the card; the writer's page-locked buffers and its thread
+    if (cudaMalloc(&d_koff_, (size_t) n_attn * 8) != cudaSuccess || cudaMalloc(&d_voff_, (size_t) n_attn * 8) != cudaSuccess ||
+        cudaMemcpy(d_koff_, k_off.data(), (size_t) n_attn * 8, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_voff_, v_off.data(), (size_t) n_attn * 8, cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "no device memory for the far tier's offsets";
+        return false;
+    }
+    for (int i = 0; i < kWriteBufs; ++i) {
+        if (cudaHostAlloc((void**) &wbuf_[i], (size_t) page_bytes_, cudaHostAllocDefault) != cudaSuccess ||
+            cudaEventCreateWithFlags(&wdone_[i], cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "no page-locked memory for the far tier's archive writes";
+            return false;
+        }
+        wfree_.push_back(i);
+    }
+    wthread_ = std::thread([this] { writer(); });
     kernels::kitty_attn_prepare(head_dim, L_.n_boost);   // the kernels' shared memory, before any window is captured
     on_ = true;
     if (!rebuild(err)) return false;
@@ -165,34 +179,82 @@ int FarTier::front_page(const core::PooledKv& kv) const {
     return f <= 0 ? 0 : (int) std::min<int64_t>(coded_, (f + kPage) / kPage);
 }
 
-bool FarTier::code_page(int page, std::string& err) {
-    if (cudaMemcpy(h_page_.data(), cells_ + (size_t) page * page_bytes_, (size_t) page_bytes_, cudaMemcpyDeviceToHost) != cudaSuccess) {
-        err = std::string("reading a page's cells: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
-    }
-    if (seek(archive_, (uint64_t) page * page_bytes_) || std::fwrite(h_page_.data(), 1, (size_t) page_bytes_, archive_) != (size_t) page_bytes_) {
-        err = "writing the far tier's archive " + archive_path_;
-        return false;
-    }
-    const size_t row = (size_t) stride_ / 2;   // a position's record in halves
-    parallel(n_attn_ * n_kv_, [&](int i) {
-        const int ai = i / n_kv_, h = i % n_kv_;
-        const uint16_t* k = reinterpret_cast<const uint16_t*>(h_page_.data() + k_off_[(size_t) ai]) + (size_t) h * hd_;
-        const uint16_t* v = reinterpret_cast<const uint16_t*>(h_page_.data() + v_off_[(size_t) ai]) + (size_t) h * hd_;
-        kernels::kitty::encode_block_f16(L_, k, row, v, row, 0, kPage, h_blocks_.data() + (size_t) i * L_.size);
-    });
+// a page's blocks coded on the card from its cells, and its cells on their way to the archive (both on the stream s)
+bool FarTier::code_page(int page, cudaStream_t s, std::string& err) {
     if (!pool_.ensure((uint64_t) (page + 1) * slot_bytes_, 0, err)) {
         err = "the far tier's pages: " + err;
         return false;
     }
-    if (cudaMemcpy(pool_.data() + (size_t) page * slot_bytes_, h_blocks_.data(), h_blocks_.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
-        err = std::string("writing a page's blocks: ") + cudaGetErrorString(cudaGetLastError());
+    if (!kernels::kitty_encode_page(cells_, stride_, (int64_t) page * kPage, d_koff_, d_voff_, n_attn_, n_kv_, hd_, L_.n_boost,
+                                    pool_.data() + (size_t) page * slot_bytes_, s)) {
+        err = std::string("coding a page on the card: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    return queue_write(page, s, err);
+}
+
+bool FarTier::queue_write(int page, cudaStream_t s, std::string& err) {
+    int b;
+    {
+        std::unique_lock<std::mutex> lk(wmu_);
+        wcv_.wait(lk, [&] { return !wfree_.empty() || wfailed_; });
+        if (wfailed_) {
+            err = "writing the far tier's archive " + archive_path_;
+            return false;
+        }
+        b = wfree_.back();
+        wfree_.pop_back();
+    }
+    if (cudaMemcpyAsync(wbuf_[b], cells_ + (size_t) page * page_bytes_, (size_t) page_bytes_, cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaEventRecord(wdone_[b], s) != cudaSuccess) {
+        err = std::string("reading a page's cells: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(wmu_);
+        wqueue_.emplace_back(page, b);
+    }
+    wcv_.notify_all();
+    return true;
+}
+
+void FarTier::writer() {
+    for (;;) {
+        std::pair<int, int> job;
+        {
+            std::unique_lock<std::mutex> lk(wmu_);
+            wcv_.wait(lk, [&] { return wstop_ || !wqueue_.empty(); });
+            if (wqueue_.empty()) return;   // stopping, nothing left
+            job = wqueue_.front();
+            wqueue_.pop_front();
+            ++wbusy_;
+        }
+        const auto [page, b] = job;
+        const bool ok = cudaEventSynchronize(wdone_[b]) == cudaSuccess && !seek(archive_, (uint64_t) page * page_bytes_) &&
+                        std::fwrite(wbuf_[b], 1, (size_t) page_bytes_, archive_) == (size_t) page_bytes_;
+        {
+            std::lock_guard<std::mutex> lk(wmu_);
+            if (!ok) wfailed_ = true;
+            wfree_.push_back(b);
+            --wbusy_;
+        }
+        wcv_.notify_all();
+    }
+}
+
+bool FarTier::wait_writes(std::string& err) {
+    std::unique_lock<std::mutex> lk(wmu_);
+    wcv_.wait(lk, [&] { return (wqueue_.empty() && wbusy_ == 0) || wfailed_; });
+    if (wfailed_) {
+        err = "writing the far tier's archive " + archive_path_;
+        return false;
+    }
+    if (archive_) std::fflush(archive_);
     return true;
 }
 
 bool FarTier::read_page(int page, std::string& err) {
+    if (!wait_writes(err)) return false;   // its own write may still be on its way
     if (seek(archive_, (uint64_t) page * page_bytes_) || std::fread(h_page_.data(), 1, (size_t) page_bytes_, archive_) != (size_t) page_bytes_) {
         err = "reading the far tier's archive " + archive_path_;
         return false;
@@ -212,8 +274,13 @@ bool FarTier::advance(int64_t end, core::PooledKv& kv, core::SharedKvPool& pool,
         return false;
     }
     while (coded_ < max_pages_ && (int64_t) (coded_ + 1) * kPage + window_ <= end) {
-        if (!code_page(coded_, err)) return false;
+        if (!code_page(coded_, s, err)) return false;
         ++coded_;
+    }
+    // the blocks and the copies for the archive read the cells: done before any of them goes back to the pool
+    if (cudaStreamSynchronize(s) != cudaSuccess) {
+        err = std::string("coding the far tier's pages: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
     }
     // with the probe every coded page leaves the card (the magnifier brings the wanted ones back); without it the newest
     // mag_pages_ stay

@@ -12,7 +12,9 @@
 // the newest coded pages exact instead (the cells under the window).
 //
 // The session's caches are one pooled range, a position's cells of every layer side by side (core::PooledKv), so a page
-// is one contiguous run of 128 x stride bytes: one copy to the host, one record in the archive.
+// is one contiguous run of 128 x stride bytes: one copy to the host, one record in the archive. A page is coded on the card
+// (kitty_encode_page, the CPU encoder's bytes) and its exact cells copied to page-locked memory, from which a thread of the
+// tier writes them to the archive behind the forward passes; a read of the archive waits for the writes before it.
 #pragma once
 
 #include "basalt/core/elastic_array.hpp"
@@ -22,9 +24,13 @@
 
 #include <cuda_runtime.h>
 
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace basalt::dense {
@@ -87,7 +93,12 @@ private:
     bool probes() const { return on_ && slots_ > 0 && far_ > 0; }
     // the hottest units by heat brought back exact, the others let go
     bool select(core::PooledKv& kv, core::SharedKvPool& pool, std::string& err);
-    bool code_page(int page, std::string& err);
+    bool code_page(int page, cudaStream_t s, std::string& err);
+    // the archive's writer: a page's cells in page-locked memory, written by the tier's thread (wait_writes: every write
+    // queued is done, false when one failed)
+    bool queue_write(int page, cudaStream_t s, std::string& err);
+    bool wait_writes(std::string& err);
+    void writer();
     // the residency map and the Kitty list from far_ and the magnified pages, both to the card; the probe's list too
     bool rebuild(std::string& err);
     bool read_page(int page, std::string& err);   // archive page -> its cells on the card
@@ -120,7 +131,18 @@ private:
     int windows_ = 0;
     std::FILE* archive_ = nullptr;
     std::string archive_path_;
-    std::vector<uint8_t> h_page_, h_blocks_;
+    std::vector<uint8_t> h_page_;
+    int64_t *d_koff_ = nullptr, *d_voff_ = nullptr;   // k_off_, v_off_ on the card (the encoder's)
+    static constexpr int kWriteBufs = 4;               // pages in page-locked memory on their way to the archive
+    uint8_t* wbuf_[kWriteBufs] = {};
+    cudaEvent_t wdone_[kWriteBufs] = {};               // a buffer's copy from the card has landed
+    std::vector<int> wfree_;
+    std::deque<std::pair<int, int>> wqueue_;           // (page, buffer)
+    int wbusy_ = 0;
+    bool wstop_ = false, wfailed_ = false;
+    std::mutex wmu_;
+    std::condition_variable wcv_;
+    std::thread wthread_;
 };
 
 }  // namespace basalt::dense
