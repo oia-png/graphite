@@ -211,8 +211,15 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                              basalt::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_dead, m.q_idx + t0 * IDXQ,
                                                                         steps0, nb, m.sel_batch, sel_stride, s,
                                                                         m.sel_scores, m.attn, tp_bytes, m.cs, active);
-        // the scores on tensor cores (3xTF32: FP32-level, not bitwise)
-        if (!bf_call && !tp_call && !basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * IDXQ,
+        // the scores on tensor cores (3xTF32: FP32-level, not bitwise); --exp qsa_fp16_scores=1 (256-wide head): FP16
+        // MMA, K = 256 as 16 steps of 16, about 5x faster again, a near-tie may select another block
+        static const bool fp16_scores = basalt::core::exp_flag("qsa_fp16_scores", 0) != 0;
+        const bool h16_call = !bf_call && !tp_call && fp16_scores && IDXD == 256 &&
+                              basalt::kernels::qsa_block_scores_h16_wide(st.idx_pooled, st.idx_dead, m.q_idx + t0 * IDXQ,
+                                                                         steps0, nb, sel_stride, s, m.sel_scores, m.cs,
+                                                                         active);
+        if (!bf_call && !tp_call && !h16_call &&
+            !basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * IDXQ,
                                                                          steps0, nb, sel_stride, s, m.sel_scores,
                                                                          m.cs, active))
             basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,

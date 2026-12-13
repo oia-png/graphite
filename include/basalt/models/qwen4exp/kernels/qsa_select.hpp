@@ -35,6 +35,14 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
 /// and qsa_block_scores_seg call it for that geometry.
 void qsa_block_scores_wide(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+/// qsa_block_scores_tc for the 256-wide head: the same 3xTF32 GEMM at K = 256 (qsa_select_wide.cu); qsa_block_scores_tc
+/// calls it for that geometry. False (nothing launched) when the card lacks TF32 MMA or the 99,072 bytes of shared memory.
+bool qsa_block_scores_tc_wide(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                              int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+/// The same scores in FP16 MMA (K = 256 as 16 steps of m16n8k16): six times fewer MMAs than 3xTF32, about 3 significant
+/// digits a value, so a near-tie can select another block. False (nothing launched) on another geometry or card.
+bool qsa_block_scores_h16_wide(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                               int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
 
 /// The same scores on tensor cores (3xTF32, FP32-level accuracy but another summation order: not bitwise; the tail
 /// block n_bid is the warp kernel's arithmetic). For the prompt path; false (nothing launched) on another geometry.
