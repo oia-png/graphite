@@ -93,6 +93,25 @@ __device__ __forceinline__ void cp8(void* dst, const void* src) {
 __device__ __forceinline__ void cp4(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(saddr(dst)), "l"(src));
 }
+// Q4_0 KV (kv_q4.cu: a row of 256 values is eight 18-byte blocks, an fp16 scale and 16 code bytes, element j in the
+// low nibble of byte j and j + 16 in the high one, value (code - 8) * scale) runs in the INT8 kernels' layout: a row's
+// two halves of four blocks (72 bytes) staged at row * 256 + half * 128 of the codes, decoded to FP16 as INT8 is.
+// The FP16 values of columns d .. d + 7 (d a multiple of 8) of a staged row.
+__device__ __forceinline__ uint4 q4_expand8(const uint8_t* row_codes, int d) {
+    const uint8_t* blk = row_codes + (d >> 7) * 128 + ((d & 127) >> 5) * 18;
+    const __half sc = __ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8)));
+    const __half2 sc2 = __halves2half2(sc, sc);
+    const int p = d & 31, sh = p >= 16 ? 4 : 0;
+    const uint8_t* qs = blk + 2 + (p & 15);
+    unsigned out[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int c0 = ((qs[2 * j] >> sh) & 15) - 8, c1 = ((qs[2 * j + 1] >> sh) & 15) - 8;
+        const __half2 v = __hmul2(__floats2half2_rn((float) c0, (float) c1), sc2);
+        out[j] = *reinterpret_cast<const unsigned*>(&v);
+    }
+    return make_uint4(out[0], out[1], out[2], out[3]);
+}
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 __device__ __forceinline__ void cp_wait0() { asm volatile("cp.async.wait_group 0;\n" ::); }
 __device__ __forceinline__ void ldsm_x2(unsigned& a, unsigned& b, unsigned addr) {
@@ -330,6 +349,17 @@ __global__ void __launch_bounds__(256, 1)
     // Q8: codes and scales into the packed slot; FP16: rows into dec (K first half, V second)
     auto stage = [&](bool key) {
         if constexpr (Q8) {
+            if (p.k_q4 != nullptr) {   // Q4_0: each row's two halves, eight bytes at a time (72 = 9 x 8)
+                const uint8_t* src = key ? p.k_q4 : p.v_q4;
+                for (int i = t; i < N * 18; i += 256) {
+                    const int row = i / 18, j = i % 18, half = j / 9, k = j % 9;
+                    const long long r = s.rows[row];
+                    uint8_t* dst = s.c.codes + row * 256 + half * 128 + k * 8;
+                    if (r >= 0) cp8(dst, src + (size_t) r * 144 + half * 72 + k * 8);
+                    else *reinterpret_cast<uint2*>(dst) = make_uint2(0, 0);
+                }
+                return;
+            }
             const int8_t* codes = key ? kq : vq;
             const uint16_t* sc = key ? ksc : vsc;
             for (int i = t; i < N * 16; i += 256) {
@@ -359,6 +389,14 @@ __global__ void __launch_bounds__(256, 1)
     // Q8: the packed codes times their per-64 scale, as FP16, into dec (exact codes 1024 + (c + 128) - 1152)
     auto expand = [&]() {
         if constexpr (Q8) {
+            if (p.k_q4 != nullptr) {
+                for (int i = t; i < N * 32; i += 256) {
+                    const int row = i / 32, d = (i % 32) * 8;
+                    *reinterpret_cast<uint4*>(s.c.dec + row * 256 + swz(row, d)) = q4_expand8(s.c.codes + row * 256, d);
+                }
+                __syncthreads();
+                return;
+            }
             for (int i = t; i < N * 32; i += 256) {
                 const int row = i / 32, d = (i % 32) * 8;
                 const uint2 packed = *reinterpret_cast<const uint2*>(s.c.codes + row * 256 + d);
@@ -631,6 +669,20 @@ __global__ void __launch_bounds__(256, 2)
     };
     auto stage = [&](bool key, int rows) {
         if constexpr (Q8) {
+            if (p.k_q4 != nullptr) {   // Q4_0: each D warp stages its own half of the pair's 16 rows (9 x 8 bytes a row)
+                const uint8_t* src = key ? p.k_q4 : p.v_q4;
+#pragma unroll
+                for (int it = 0; it < 5; ++it) {
+                    const int i = lane + 32 * it, k = i < 16 * 9 ? i / 9 : 0, piece = i % 9;
+                    const int r = __shfl_sync(0xffffffffu, rows, k);   // every lane takes part: k is a valid lane
+                    if (i < 16 * 9) {
+                        uint8_t* dst = s.c.codes + (first_key + k) * 256 + slice * 128 + piece * 8;
+                        if (r >= 0) cp8(dst, src + (size_t) r * 144 + slice * 72 + piece * 8);
+                        else *reinterpret_cast<uint2*>(dst) = make_uint2(0, 0);
+                    }
+                }
+                return;
+            }
             const int8_t* codes = key ? p.k_q : p.v_q;
             const uint16_t* sc = key ? p.k_scale : p.v_scale;
             // each D warp stages its own half's codes and scales: the half it decodes for K
@@ -663,6 +715,14 @@ __global__ void __launch_bounds__(256, 2)
     // decodes one D half of the pair's 16 rows (the swizzle stays inside the half)
     auto expand = [&](int half) {
         if constexpr (Q8) {
+            if (p.k_q4 != nullptr) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int row = first_key + j * 2 + (lane >> 4), d = half * 128 + (lane & 15) * 8;
+                    *reinterpret_cast<uint4*>(s.c.dec + row * 256 + swz(row, d)) = q4_expand8(s.c.codes + row * 256, d);
+                }
+                return;
+            }
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int row = first_key + j * 2 + (lane >> 4), d = half * 128 + (lane & 15) * 8;
@@ -935,9 +995,12 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
         !steps || !pools.page_table || cap > 4 * 513 || scratch == nullptr ||
         scratch_bytes < qsa_prompt_union_scratch_bytes(n_q) || (q_codes && (!q_full || !q_scales || s.n_head_kv > 8)))
         return false;
-    if (pools.k_q80 || pools.k_q4 || pools.v_q4 || pools.v_q51) return false;
-    const bool q8 = pools.k_q != nullptr;
-    if (q8 ? (!pools.v_q || !pools.k_scale || !pools.v_scale) : (!pools.k_pool || !pools.v_pool)) return false;
+    if (pools.k_q80 || pools.v_q51) return false;
+    // Q4_0 KV (rotated: the caller turns the FP32 rows back, then gates them): the INT8 kernels with its decode
+    const bool q4 = pools.k_q4 != nullptr || pools.v_q4 != nullptr;
+    if (q4 && (!pools.k_q4 || !pools.v_q4 || pools.kv_fp4 || pools.k_q || q_full || BF)) return false;
+    const bool q8 = q4 || pools.k_q != nullptr;
+    if (!q4 && (q8 ? (!pools.v_q || !pools.k_scale || !pools.v_scale) : (!pools.k_pool || !pools.v_pool))) return false;
     cudaStream_t st = (cudaStream_t) stream;
     UnionTile* tiles = reinterpret_cast<UnionTile*>(((uintptr_t) scratch + 255) & ~(uintptr_t) 255);
     const int groups = (int) ((n_q + UQ - 1) / UQ);

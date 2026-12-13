@@ -14,6 +14,7 @@
 // then times both over a prompt chunk (the old one in batches of 32, as src/models/qwen4exp/prefill/qsa.cpp calls it).
 // Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
@@ -45,7 +46,8 @@ template <typename T> T* up(const std::vector<T>& h) {
 float h2f(uint16_t b) { __half h; *reinterpret_cast<uint16_t*>(&h) = b; return __half2float(h); }
 uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uint16_t*>(&h); }
 
-int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0
+// heads: the query heads (24: qsa_real_shapes; 16: Qwen4-35B-A3B, the block-union kernel's geometry)
+int run(int fmt, int64_t ctx, int64_t nq, int reps, int64_t heads = 24) {   // fmt 1 int8, 0 fp16, 2 q4_0
     if (fmt == 2) {   // mode 4 (Q4_0 KV) needs int8 tensor cores: without them the dispatcher keeps the old kernel
         int dev = 0, major = 0;
         ck(cudaGetDevice(&dev), "device");
@@ -56,7 +58,11 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
             return 0;
         }
     }
-    const k::QsaShapes s = k::qsa_real_shapes();
+    k::QsaShapes s = k::qsa_real_shapes();
+    s.n_head = heads;
+    // the kernels built per shape run the active one: 16 heads are Qwen4-35B-A3B's (shape.hpp)
+    basalt::models::qwen4exp::active_shape_index_ref() =
+        heads == 16 ? basalt::models::qwen4exp::kA3bShape : basalt::models::qwen4exp::kFlashShape;
     const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
     const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
     std::mt19937 rng(1234 + fmt);
@@ -162,12 +168,15 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
             std::exit(2);
         }
     };
-    old_run();
+    // the old FP32 kernel takes 24 heads only: at 16 the batch kernel is the reference the new paths are held to
+    const bool with_old = heads == 24;
+    if (with_old) old_run();
     new_run();
     ck(cudaDeviceSynchronize(), "run");
     std::vector<float> o((size_t) (nq * NH * HD)), nw(o.size());
-    ck(cudaMemcpy(o.data(), d_old, o.size() * 4, cudaMemcpyDeviceToHost), "down");
     ck(cudaMemcpy(nw.data(), d_new, nw.size() * 4, cudaMemcpyDeviceToHost), "down");
+    if (with_old) ck(cudaMemcpy(o.data(), d_old, o.size() * 4, cudaMemcpyDeviceToHost), "down");
+    else o = nw;
     // 1. FP64 reference on a sample of queries
     double err_old = 0, err_new = 0, ref_scale = 0;
     for (int64_t i = 0; i < nq; i += std::max<int64_t>(1, nq / 16)) {
@@ -217,11 +226,13 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);
     float ms_old = 0, ms_new = 0;
-    cudaEventRecord(e0);
-    for (int r = 0; r < reps; ++r) old_run();
-    cudaEventRecord(e1);
-    ck(cudaEventSynchronize(e1), "time");
-    cudaEventElapsedTime(&ms_old, e0, e1);
+    if (with_old) {
+        cudaEventRecord(e0);
+        for (int r = 0; r < reps; ++r) old_run();
+        cudaEventRecord(e1);
+        ck(cudaEventSynchronize(e1), "time");
+        cudaEventElapsedTime(&ms_old, e0, e1);
+    }
     cudaEventRecord(e0);
     for (int r = 0; r < reps; ++r) new_run();
     cudaEventRecord(e1);
@@ -268,11 +279,74 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         gate_same = eq;
         cudaFree((void*) d_qf); cudaFree(d_a); cudaFree(d_b);
     }
+    // 5. Q4_0 at 16 query heads: the block-union kernel (FP16 q, k, v and p on tensor cores, FP32 accumulation; the prompt path's choice
+    // for Q4_0 KV), against FP64 on the same sample and against the batch kernel everywhere, and its time
+    bool union_ok = true;
+    if (fmt == 2 && heads == 16) {
+        float* d_u = nullptr;
+        void* uscratch = nullptr;
+        const uint64_t ub = k::qsa_prompt_union_scratch_bytes(nq) + 512;
+        ck(cudaMalloc(&d_u, nq * NH * HD * 4), "malloc");
+        ck(cudaMalloc(&uscratch, ub), "malloc");
+        auto union_run = [&]() {
+            return k::qsa_prompt_attn_union(d_q, pl, d_ids, d_steps, cap, s, d_u, nullptr, nullptr, nq, uscratch, ub, nullptr);
+        };
+        if (!union_run()) {
+            std::printf("  the block-union kernel refused the Q4_0 pools\n");
+            union_ok = false;
+        } else {
+            ck(cudaDeviceSynchronize(), "union");
+            std::vector<float> u((size_t) (nq * NH * HD));
+            ck(cudaMemcpy(u.data(), d_u, u.size() * 4, cudaMemcpyDeviceToHost), "down");
+            double err_u = 0, diff_u = 0;
+            for (int64_t i = 0; i < nq; i += std::max<int64_t>(1, nq / 16)) {
+                const int64_t w = steps[i * k::kStepCount + k::kStepWidth];
+                const int32_t* sel = ids.data() + i * cap;
+                for (int64_t h = 0; h < NH; ++h) {
+                    const int64_t kvh = h / (NH / NKV);
+                    std::vector<double> sco((size_t) w);
+                    double mx = -1e300;
+                    for (int64_t c = 0; c < w; ++c) {
+                        const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
+                        double a = 0;
+                        for (int64_t d = 0; d < HD; ++d) a += (double) q[(i * NH + h) * HD + d] * q4v(k4, row, d);
+                        sco[c] = a / 16.0;
+                        mx = std::max(mx, sco[c]);
+                    }
+                    double l = 0;
+                    for (auto& x : sco) { x = std::exp(x - mx); l += x; }
+                    for (int64_t d = 0; d < HD; ++d) {
+                        double a = 0;
+                        for (int64_t c = 0; c < w; ++c) {
+                            const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
+                            a += sco[c] * q4v(v4, row, d);
+                        }
+                        err_u = std::max(err_u, std::fabs(u[(size_t) ((i * NH + h) * HD + d)] - a / l));
+                    }
+                }
+            }
+            for (size_t i = 0; i < u.size(); ++i) diff_u = std::max(diff_u, (double) std::fabs(u[i] - nw[i]));
+            float ms_u = 0;
+            cudaEventRecord(e0);
+            for (int r = 0; r < reps; ++r) union_run();
+            cudaEventRecord(e1);
+            ck(cudaEventSynchronize(e1), "time");
+            cudaEventElapsedTime(&ms_u, e0, e1);
+            // FP16 math as the INT8 and FP16 KV kernels, one more rounding: the 4-bit values times their scale
+            union_ok = err_u <= 2.5e-3 * ref_scale && diff_u <= 3e-3 * scale;
+            std::printf("  q4_0 block union: vs FP64 %.3g (%.2g of the output scale), vs the batch kernel %.3g (%.2g); "
+                        "%.3f ms per chunk against the batch kernel's %.3f (%.2fx) %s\n",
+                        err_u, err_u / ref_scale, diff_u, diff_u / scale, ms_u / reps, ms_new / reps, ms_new / ms_u,
+                        union_ok ? "ok" : "FAIL");
+        }
+        cudaFree(d_u);
+        cudaFree(uscratch);
+    }
     const bool ok1 = fmt <= 1 ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
-    const bool ok2 = (fmt <= 1 ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same && gate_same;
+    const bool ok2 = (fmt <= 1 ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same && gate_same && union_ok;
     std::printf("%s %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
                 "scale); batch-independent %s; %.3f -> %.3f ms per chunk (%.2fx)\n",
-                ok1 && ok2 ? "PASS" : "FAIL", fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16", (long long) ctx, (long long) nq, err_old,
+                ok1 && ok2 ? "PASS" : "FAIL", fmt == 2 ? (heads == 16 ? "q4_0/16 heads" : "q4_0") : fmt == 1 ? "int8" : "fp16", (long long) ctx, (long long) nq, err_old,
                 err_new, ref_scale, diff, diff / scale, same ? "yes" : "NO", ms_old / reps, ms_new / reps, ms_old / ms_new);
     cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree(d_old); cudaFree(d_new);
     cudaFree(scratch);
@@ -297,6 +371,8 @@ int main(int argc, char** argv) {
     fails += run(0, ctx, nq, reps);   // FP16 KV
     fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)
     fails += run(2, 1500, std::min<int64_t>(nq, 1500), reps);
+    fails += run(2, ctx, nq, reps, 16);   // Q4_0 at Qwen4-35B-A3B's 16 heads: the block-union kernel too
+    fails += run(2, 1500, std::min<int64_t>(nq, 1500), reps, 16);
     fails += run(1, 1500, std::min<int64_t>(nq, 1500), reps);   // short context: the selection is every cell
     fails += run(1, 2100, std::min<int64_t>(nq, 256), reps);    // the identity-to-sparse edge
     std::printf("FAILURES: %d\n", fails);
