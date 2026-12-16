@@ -6,6 +6,7 @@
 // prompt path's many queries take the tensor-core scorer below (qsa_select.cu's block_scores_tc_kernel at width 256),
 // decode's few the warp kernel.
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "idx_key.cuh"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/log.hpp"
 #include "smem_opt_in.cuh"
@@ -23,9 +24,9 @@ namespace {
 constexpr int W = 256, HEADS = 4, R = 4, WARPS = 8;
 
 // the four heads' relu-summed dot products of a lane's eight dimensions of the key with the query rows `q` (head stride W)
-__device__ __forceinline__ float score_block(const float* key, const float* q, int lane) {
-    const float4 k0 = *reinterpret_cast<const float4*>(key + lane * 4);
-    const float4 k1 = *reinterpret_cast<const float4*>(key + 128 + lane * 4);
+__device__ __forceinline__ float score_block(const __half* key, const float* q, int lane) {
+    const float4 k0 = ldk4(key + lane * 4);
+    const float4 k1 = ldk4(key + 128 + lane * 4);
     float score = 0.0f;
 #pragma unroll
     for (int h = 0; h < HEADS; ++h) {
@@ -40,8 +41,8 @@ __device__ __forceinline__ float score_block(const float* key, const float* q, i
     return score;
 }
 
-__global__ void __launch_bounds__(WARPS * 32) block_scores_wide_kernel(const float* __restrict__ pooled,
-                                                                       const float* __restrict__ dead,
+__global__ void __launch_bounds__(WARPS * 32) block_scores_wide_kernel(const __half* __restrict__ pooled,
+                                                                       const __half* __restrict__ dead,
                                                                        const float* __restrict__ q_idx,
                                                                        const int32_t* __restrict__ steps,
                                                                        int64_t max_blocks, float* __restrict__ out) {
@@ -102,7 +103,7 @@ __device__ __forceinline__ void mma_tf32_w(float* c, const uint32_t* a, const ui
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
-__global__ void __launch_bounds__(128) block_scores_tc_wide_kernel(const float* __restrict__ pooled,
+__global__ void __launch_bounds__(128) block_scores_tc_wide_kernel(const __half* __restrict__ pooled,
                                                                    const float* __restrict__ q_idx,
                                                                    const int32_t* __restrict__ steps, int64_t nq,
                                                                    int64_t max_blocks, int64_t reach,
@@ -133,7 +134,7 @@ __global__ void __launch_bounds__(128) block_scores_tc_wide_kernel(const float* 
         for (int i = t; i < TCW_NB * W / 4; i += 128) {
             const int r = i / (W / 4), c = i % (W / 4);
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (b0 + r < hi_nbid) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * W)[c];
+            if (b0 + r < hi_nbid) v = ldk4(pooled + (b0 + r) * W + c * 4);
             *reinterpret_cast<float4*>(sK + r * TCW_KS + c * 4) = v;
         }
         __syncthreads();
@@ -190,7 +191,7 @@ __global__ void __launch_bounds__(128) block_scores_tc_wide_kernel(const float* 
 }
 
 // the tail block n_bid of each query (the `dead` key, +1e9 when it has cells), as the warp kernel scores it
-__global__ void __launch_bounds__(32) block_scores_wide_tail_kernel(const float* __restrict__ dead,
+__global__ void __launch_bounds__(32) block_scores_wide_tail_kernel(const __half* __restrict__ dead,
                                                                     const float* __restrict__ q_idx,
                                                                     const int32_t* __restrict__ steps,
                                                                     int64_t max_blocks, float* __restrict__ out) {
@@ -220,7 +221,7 @@ __device__ __forceinline__ void mma_f16_w(float* c, const uint32_t* a, uint32_t 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-__global__ void __launch_bounds__(128, 2) block_scores_h16_wide_kernel(const float* __restrict__ pooled,
+__global__ void __launch_bounds__(128, 2) block_scores_h16_wide_kernel(const __half* __restrict__ pooled,
                                                                        const float* __restrict__ q_idx,
                                                                        const int32_t* __restrict__ steps, int64_t nq,
                                                                        int64_t max_blocks, int64_t reach,
@@ -253,7 +254,7 @@ __global__ void __launch_bounds__(128, 2) block_scores_h16_wide_kernel(const flo
         for (int i = t; i < TCW_NB * W / 4; i += 128) {
             const int r = i / (W / 4), c = i % (W / 4);
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (b0 + r < hi_nbid) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * W)[c];
+            if (b0 + r < hi_nbid) v = ldk4(pooled + (b0 + r) * W + c * 4);
             __half2* d = reinterpret_cast<__half2*>(sK + r * H16_KS + c * 4);
             d[0] = __floats2half2_rn(v.x, v.y);
             d[1] = __floats2half2_rn(v.z, v.w);
@@ -339,7 +340,7 @@ bool h16_wide_device_ok() {
 
 }  // namespace
 
-bool qsa_block_scores_h16_wide(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+bool qsa_block_scores_h16_wide(const __half* pooled, const __half* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                                int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return true;
     if (s.idx_dim != W || s.idx_n_head != HEADS || s.idx_block != R || nq > 65535 * TCW_QT) return false;
@@ -355,7 +356,7 @@ bool qsa_block_scores_h16_wide(const float* pooled, const float* dead, const flo
     return true;
 }
 
-bool qsa_block_scores_tc_wide(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+bool qsa_block_scores_tc_wide(const __half* pooled, const __half* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                               int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return true;
     if (s.idx_dim != W || s.idx_n_head != HEADS || s.idx_block != R || nq > 65535 * TCW_QT) return false;
@@ -371,7 +372,7 @@ bool qsa_block_scores_tc_wide(const float* pooled, const float* dead, const floa
     return true;
 }
 
-void qsa_block_scores_wide(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+void qsa_block_scores_wide(const __half* pooled, const __half* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return;
     if (s.idx_dim != W || s.idx_n_head != HEADS || s.idx_block != R || nq > 65535) {

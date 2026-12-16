@@ -18,6 +18,7 @@
 // A streamed slot (kv_mode 1, INT8) carries its residency map; a resident one a null map, which the resolve skips.
 // Rows are `steps`-indexed as in the single-sequence kernels (the row's own position and counts), INT8 or FP16 pools.
 #pragma once
+#include <cuda_fp16.h>
 
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
@@ -44,7 +45,8 @@ struct QsaSegSlot {
     int32_t* page_table = nullptr;
     KvHostPools host;                                 ///< the host copy; all null when resident
     KvStreamMap map;                                  ///< a streamed slot's residency map; null `ctl` when resident
-    float *tail = nullptr, *dead = nullptr, *pooled = nullptr;
+    float* tail = nullptr;
+    __half *dead = nullptr, *pooled = nullptr;
     float* tail_snap = nullptr;                       ///< ((idx_block - 1) * idx_dim) floats: the tail before the window
     int32_t* block_pos = nullptr;
     int32_t max_cells = 0, pad = 0;

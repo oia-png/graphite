@@ -65,7 +65,7 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
         if (!st.idx_tail || !st.idx_dead || !st.idx_block_pos || !st.idx_pooled ||
             st.max_cells < 0 || tokens > (uint64_t) st.max_cells ||
             (tokens && tokens / (uint64_t) block >= (uint64_t) std::max<int64_t>(0, st.idx_pooled_rows)) ||
-            !product(pooled_bytes, {tokens / (uint64_t) block + 1, (uint64_t) g.idx_key_dim, sizeof(float)}))
+            !product(pooled_bytes, {tokens / (uint64_t) block + 1, (uint64_t) g.idx_key_dim, sizeof(__half)}))
             return fail(error, "invalid indexer running-state target");
     }
     return true;
@@ -117,7 +117,7 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
         !product(z.ple, {(uint64_t) basalt::kernels::NG_HIST, (uint64_t) basalt::kernels::ple_hc_dim(), sizeof(float)}) ||
         !product(z.tail, {(uint64_t) (basalt::kernels::qsa_real_shapes().idx_block - 1),
                           (uint64_t) g.idx_key_dim, sizeof(float)}) ||
-        !product(z.dead, {(uint64_t) g.idx_key_dim, sizeof(float)}))
+        !product(z.dead, {(uint64_t) g.idx_key_dim, sizeof(__half)}))
         return fail(error, "running-state byte count overflow");
     z.block_pos = sizeof(int32_t);
     size_t total = 0;

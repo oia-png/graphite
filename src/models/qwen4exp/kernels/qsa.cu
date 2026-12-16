@@ -155,8 +155,8 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
 /// the arguments are the same for every token and the graph replays correctly.
 __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
                                           int pos_base, const float* __restrict__ w_k_norm, float eps,
-                                          float* __restrict__ tail, float* __restrict__ dead,
-                                          float* __restrict__ pooled, int32_t* __restrict__ block_pos,
+                                          float* __restrict__ tail, __half* __restrict__ dead,
+                                          __half* __restrict__ pooled, int32_t* __restrict__ block_pos,
                                           int idx_dim, int r, int n_rot, const float* __restrict__ cos_tab,
                                           const float* __restrict__ sin_tab, const int32_t* __restrict__ mtab) {
     extern __shared__ double s_mean[];   // idx_dim doubles
@@ -235,11 +235,14 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
     // every shape and every magnitude), and it comes from `pos_base`, which is constant for a sequence.
     const int half = n_rot / 2;
     if (d < half) {
-        float* row = pooled + (size_t) b * idx_dim;
+        __half* row = pooled + (size_t) b * idx_dim;
         const size_t toff = (size_t) mrope_pos(mtab, pos_base + b * r, d) * half;
         // THE SAME `rope_neox_pair` THE STANDALONE ROPE KERNEL USES.  A second transcription of the pairing is
-        // what this project keeps finding written down wrong.
-        rope_neox_pair(row[d], row[half + d], cos_tab[toff + d], sin_tab[toff + d], row[d], row[half + d]);
+        // what this project keeps finding written down wrong.  (The row is FP16: rotated in FP32, stored rounded.)
+        float y0 = 0.0f, y1 = 0.0f;
+        rope_neox_pair(__half2float(row[d]), __half2float(row[half + d]), cos_tab[toff + d], sin_tab[toff + d], y0, y1);
+        row[d] = __float2half_rn(y0);
+        row[half + d] = __float2half_rn(y1);
     }
 }
 
@@ -247,7 +250,7 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
 
 /// One warp per indexer head, one block per pooled row; thread 0 sums the relu'd dots IN HEAD ORDER and maps
 /// the row's score onto its cells.  The reference's Relu is PER HEAD, so the dots cannot be summed first.
-__global__ void qsa_index_kernel(const float* __restrict__ pooled,
+__global__ void qsa_index_kernel(const __half* __restrict__ pooled,
                                  const float* __restrict__ q_idx, const float* __restrict__ bias,
                                  int idx_n_head, int idx_dim, long long r,
                                  const int32_t* __restrict__ step, float* __restrict__ cell_scores) {
@@ -267,7 +270,7 @@ __global__ void qsa_index_kernel(const float* __restrict__ pooled,
 
     double acc = 0.0;
     for (int d = lane; d < idx_dim; d += 32)
-        acc = __dadd_rn(acc, __dmul_rn((double) pooled[(size_t) b * idx_dim + d],
+        acc = __dadd_rn(acc, __dmul_rn((double) __half2float(pooled[(size_t) b * idx_dim + d]),
                                        (double) q_idx[(size_t) wid * idx_dim + d]));
     for (int o = 16; o > 0; o >>= 1) acc = __dadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, o));
     if (lane == 0) s_dot[wid] = acc;
@@ -606,7 +609,7 @@ void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
     if (stream == nullptr) check_sync("kv_append");
 }
 
-void qsa_index_step(const float* pooled, const float* q_idx, const float* bias, const QsaShapes& s,
+void qsa_index_step(const __half* pooled, const float* q_idx, const float* bias, const QsaShapes& s,
                     const int32_t* step, int64_t max_blocks, float* cell_scores, void* stream) {
     validate(s, "qsa_index");
     if (step == nullptr) fail("qsa_index: step is null");
@@ -738,7 +741,7 @@ void indexer_key_append(const float* raw, const int32_t* pos_dev, int32_t pos_ba
     if (stream == nullptr) check_sync("indexer_key_append");
 }
 
-void qsa_index(const float* pooled, int64_t n_bid, const float* q_idx, const float* bias, const QsaShapes& s,
+void qsa_index(const __half* pooled, int64_t n_bid, const float* q_idx, const float* bias, const QsaShapes& s,
                int64_t n_kv, float* cell_scores, void* stream) {
     validate(s, "qsa_index");
     if (n_bid < 0 || n_kv <= 0) fail("qsa_index: n_bid < 0 or n_kv <= 0");

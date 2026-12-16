@@ -8,6 +8,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -19,6 +20,13 @@
 #include <vector>
 
 namespace k = basalt::kernels;
+
+// the keys are stored FP16 on the card: the host copy is rounded the same way (the references read it) and its bits go up
+static std::vector<__half> as_half(std::vector<float>& v) {
+    std::vector<__half> h(v.size());
+    for (size_t i = 0; i < v.size(); ++i) { h[i] = __float2half_rn(v[i]); v[i] = __half2float(h[i]); }
+    return h;
+}
 
 namespace {
 void ck(cudaError_t e, const char* w) {
@@ -58,9 +66,9 @@ int main() {
     std::vector<float> pooled((size_t) MAXB * ID), dead(ID);
     for (auto& x : pooled) x = nd(rng);
     for (auto& x : dead) x = nd(rng);
-    float *d_pooled = dalloc<float>(pooled.size()), *d_dead = dalloc<float>(dead.size());
-    up(d_pooled, pooled);
-    up(d_dead, dead);
+    __half *d_pooled = dalloc<__half>(pooled.size()), *d_dead = dalloc<__half>(dead.size());
+    up(d_pooled, as_half(pooled));
+    up(d_dead, as_half(dead));
     cudaStream_t st = nullptr;
     ck(cudaStreamCreate(&st), "stream");
 

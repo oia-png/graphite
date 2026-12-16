@@ -52,16 +52,16 @@ struct Pools {
                                       : g.head_dim * (format == 1 ? 1 : 2);
         data[0].resize(96 * g.n_head_kv * per, 0xa5); data[1] = data[0];
         data[2].resize(format == 1 ? 96 * g.n_head_kv * (g.head_dim / 64) * 2 : 0, 0xa5); data[3] = data[2];
-        data[4].resize(26 * g.idx_key_dim * 4, 0xa5);
+        data[4].resize(26 * g.idx_key_dim * 2, 0xa5);   // FP16 keys
         data[5].resize(3 * g.idx_key_dim * 4, 0xa5);
-        data[6].resize(g.idx_key_dim * 4, 0xa5); data[7].assign(4, 0xa5);
+        data[6].resize(g.idx_key_dim * 2, 0xa5); data[7].assign(4, 0xa5);
         if (format == 2) { st.k_q4 = data[0].data(); st.v_q4 = data[1].data(); }
         else if (format == 1) {
             st.k_q = (int8_t*) data[0].data(); st.v_q = (int8_t*) data[1].data();
             st.k_scale = (uint16_t*) data[2].data(); st.v_scale = (uint16_t*) data[3].data();
         } else { st.k_pool = (uint16_t*) data[0].data(); st.v_pool = (uint16_t*) data[1].data(); }
-        st.idx_pooled = (float*) data[4].data(); st.idx_tail = (float*) data[5].data();
-        st.idx_dead = (float*) data[6].data(); st.idx_block_pos = (int32_t*) data[7].data();
+        st.idx_pooled = (__half*) data[4].data(); st.idx_tail = (float*) data[5].data();
+        st.idx_dead = (__half*) data[6].data(); st.idx_block_pos = (int32_t*) data[7].data();
     }
     ConversationKv image(const ModelGeometry& g, bool index) const {
         ConversationKv k;
@@ -70,7 +70,7 @@ struct Pools {
         k.pooled_rows = index ? 3 : 0;
         k.k.resize(data[0].size() / 8, 13); k.v = k.k;
         k.k_scale.resize(data[2].size() / 8, 13); k.v_scale = k.k_scale;
-        k.pooled.resize(k.pooled_rows * g.idx_key_dim * 4, 13);
+        k.pooled.resize(k.pooled_rows * g.idx_key_dim * 2, 13);   // FP16 keys
         return k;
     }
 };

@@ -64,7 +64,8 @@ struct Slot {
     int8_t *kq, *vq, *hkq, *hvq;
     uint16_t *ks, *vs, *hks, *hvs, *kp, *vp;
     int32_t* table;
-    float *tail, *dead, *pooled, *snap;
+    float *tail, *snap;
+    __half *dead, *pooled;   // the indexer keys are FP16
     int32_t* bpos;
 };
 Slot make_slot(std::mt19937& rng) {
@@ -77,7 +78,7 @@ Slot make_slot(std::mt19937& rng) {
     x.hks = dalloc<uint16_t>(ROWS * HD / 64); x.hvs = dalloc<uint16_t>(ROWS * HD / 64);
     x.kp = dalloc<uint16_t>(ROWS * HD); x.vp = dalloc<uint16_t>(ROWS * HD);
     x.table = dalloc<int32_t>(PAGES);
-    x.tail = dalloc<float>(TS); x.dead = dalloc<float>(ID); x.pooled = dalloc<float>((size_t) MAXB * ID);
+    x.tail = dalloc<float>(TS); x.dead = dalloc<__half>(ID); x.pooled = dalloc<__half>((size_t) MAXB * ID);
     x.snap = dalloc<float>(TS); x.bpos = dalloc<int32_t>(1);
     std::vector<int8_t> c(ROWS * HD);
     std::vector<uint16_t> sc(ROWS * HD / 64), hp(ROWS * HD);
@@ -99,7 +100,12 @@ Slot make_slot(std::mt19937& rng) {
         for (auto& v : h) v = nd(rng) * scale;
         up(d, h);
     };
-    rf(x.tail, TS, 1.f); rf(x.dead, ID, 1.f); rf(x.pooled, (size_t) MAXB * ID, 1.f);
+    auto rh = [&](__half* d, size_t n) {
+        std::vector<__half> h(n);
+        for (auto& v : h) v = __float2half_rn(nd(rng));
+        up(d, h);
+    };
+    rf(x.tail, TS, 1.f); rh(x.dead, ID); rh(x.pooled, (size_t) MAXB * ID);
     return x;
 }
 Slot clone(const Slot& a) {

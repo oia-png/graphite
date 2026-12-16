@@ -94,7 +94,7 @@ __device__ __forceinline__ void append_q8_row(float x, int d, long long pos, int
 // is taken before the norm's reduction.
 template <bool TAB>
 __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, const float* gamma, float epsilon,
-                                                   float* tail, float* dead, float* pooled, int32_t* block_pos,
+                                                   float* tail, __half* dead, __half* pooled, int32_t* block_pos,
                                                    int max_cells, const RopeArgs& ra, float* values, float* partials, int rope_off) {
     const int d = threadIdx.x;
     if (pos < 0 || pos >= max_cells) return;

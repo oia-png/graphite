@@ -94,7 +94,7 @@ inline uint64_t kv_bytes_per_token(const Geometry& g) {
     // indexer: ONE cached key per block, `idx_dim` wide, SHARED across the query heads.  See the note on
     // `indexer_key_heads` above - this term has been wrong in both directions and the derivation is why.
     const uint64_t idx_layer =
-        (uint64_t) g.indexer_key_heads * (uint64_t) g.indexer_key_dim / (uint64_t) g.qsa_block;
+        (uint64_t) g.indexer_key_heads * (uint64_t) g.indexer_key_dim * 2 / (uint64_t) g.qsa_block;   // FP16 keys
     return (uint64_t)g.n_qsa_layers * (per_layer + idx_layer);
 }
 

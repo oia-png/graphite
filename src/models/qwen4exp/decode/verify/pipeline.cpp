@@ -105,7 +105,7 @@ bool Verifier::pl_qsa_copy(bool save, std::string& err) {
                 list.n = 0;
             }
         };
-        if (rows > 0) add(st.idx_pooled + (size_t) b0 * ID, mine, (int) (rows * ID));
+        if (rows > 0) add(st.idx_pooled + (size_t) b0 * ID, mine, (int) (rows * ID * (int64_t) sizeof(__half) / 4));   // FP16 keys: two to a word
         add(st.idx_block_pos, mine + kPairRows * ID, 1);
     }
     if (list.n > 0) word_copy_list(list, cs_);

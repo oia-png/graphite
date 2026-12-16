@@ -3,6 +3,7 @@
 // concatenated, projected on a PCA basis, each component quantized with its own bit width, packed; and back. The pages
 // they read and write are q4_0 (kv_q4.hpp: Hadamard-rotated, 144 B per head and cell, [page][head][cell][144]).
 #pragma once
+#include <cuda_fp16.h>
 
 #include "basalt/models/qwen4exp/kernels/archive_mask.hpp"
 
@@ -56,6 +57,6 @@ void kvtc_scatter(const KvtcPools& pools, int layer, const int32_t* blocks, cons
 /// out [n][dim] fp32 <- in [n][dim] half (indexer keys with RoPE removed), rotated by RoPE at pos0 + i * pos_step (NEOX
 /// pairs over the first n_rot dimensions, tables [pos][n_rot / 2]).
 void kvtc_pooled_rope(const uint16_t* in, int64_t n, int dim, int n_rot, const float* cos_tab, const float* sin_tab,
-                      int64_t pos0, int64_t pos_step, float* out, void* stream);
+                      int64_t pos0, int64_t pos_step, __half* out, void* stream);
 
 }  // namespace basalt::kernels

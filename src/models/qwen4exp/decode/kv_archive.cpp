@@ -58,7 +58,7 @@ struct Layer {
     std::FILE* f = nullptr;            // raw pages (no codec)
     std::string path;
     int64_t loaded = 0;
-    float* pooled = nullptr;           // the indexer's pooled keys (device, [block][idx_dim])
+    __half* pooled = nullptr;          // the indexer's pooled keys (device, [block][idx_dim], FP16)
     std::vector<int32_t> zone_src;     // the searched part block each zone slot holds (-1: none)
     std::vector<uint16_t> zone_half;   // the zone's pooled keys, RoPE removed [slot][idx_dim]
     std::vector<float> part_heat;      // per searched part block
@@ -97,7 +97,7 @@ struct Archive {
     std::vector<std::vector<uint16_t>> pool;   // searched blocks' pooled keys per layer [n][idx_dim] (RoPE removed)
     std::vector<int32_t> src_part, src_block;  // each searched block's part (index into store.parts()) and block
     uint16_t* d_half = nullptr;             // device scratch of the parts' scoring
-    float* d_pooled = nullptr;
+    __half* d_pooled = nullptr;
     float* d_scores = nullptr;
     int32_t* d_steps = nullptr;
     std::vector<float> h_scores;
@@ -501,7 +501,7 @@ bool add_layer(const QsaState& st, const std::vector<std::pair<uint8_t*, uint64_
         a.zrecs.assign((size_t) (kvtc::Codec::kBatch * a.codec.record_bytes()), 0);
         // the parts' scoring scratch (allocated while the session is built)
         if (cudaMalloc((void**) &a.d_half, (size_t) (kScoreRows * idx_dim) * 2) != cudaSuccess ||
-            cudaMalloc((void**) &a.d_pooled, (size_t) ((kScoreRows + 2) * idx_dim) * 4) != cudaSuccess ||
+            cudaMalloc((void**) &a.d_pooled, (size_t) ((kScoreRows + 2) * idx_dim) * sizeof(__half)) != cudaSuccess ||
             cudaMalloc((void**) &a.d_scores, (size_t) (kProbeRows * (kScoreRows + 2)) * 4) != cudaSuccess ||
             cudaMalloc((void**) &a.d_steps, (size_t) (kProbeRows * basalt::kernels::kStepCount) * 4) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -686,13 +686,15 @@ static bool keep_part(int64_t first, int64_t end_b, int64_t& id, std::string& wh
     if (!archive_to(end_b, why)) return false;
     const int64_t n = end_b - first;
     std::vector<uint16_t> keys((size_t) (n * a.idx_dim) * a.order.size());   // layer-major, as the parts folder keeps them
+    std::vector<uint16_t> bits((size_t) (n * a.idx_dim));   // the card's FP16 keys
     std::vector<float> rows((size_t) (n * a.idx_dim));
     bool ok = true;
     for (size_t l = 0; l < a.order.size() && ok; ++l) {
         Layer* L = a.order[l];
-        ok = cudaMemcpyAsync(rows.data(), L->pooled + first * a.idx_dim, rows.size() * 4, cudaMemcpyDeviceToHost,
+        ok = cudaMemcpyAsync(bits.data(), L->pooled + first * a.idx_dim, bits.size() * 2, cudaMemcpyDeviceToHost,
                              a.stream) == cudaSuccess &&
              cudaStreamSynchronize(a.stream) == cudaSuccess;
+        for (size_t j = 0; ok && j < bits.size(); ++j) rows[j] = basalt::kernels::f32_from_f16(bits[j]);
         for (int64_t i = 0; i < n && ok; ++i) {
             float* r = rows.data() + i * a.idx_dim;
             unrope_row(r, (first + i) * a.page, a.n_rot);
@@ -798,7 +800,7 @@ bool zone_probe(const QsaState& st, const float* q, int64_t R, const basalt::ker
         if (cudaMemcpyAsync(a.d_half, pool.data() + i0 * dim, (size_t) (n * dim) * 2, cudaMemcpyHostToDevice, a.stream) !=
                 cudaSuccess ||
             cudaMemcpyAsync(a.d_steps, steps.data(), steps.size() * 4, cudaMemcpyHostToDevice, a.stream) != cudaSuccess ||
-            cudaMemsetAsync(a.d_pooled + n * dim, 0, (size_t) (2 * dim) * 4, a.stream) != cudaSuccess)
+            cudaMemsetAsync(a.d_pooled + n * dim, 0, (size_t) (2 * dim) * sizeof(__half), a.stream) != cudaSuccess)
             break;
         basalt::kernels::kvtc_pooled_rope(a.d_half, n, dim, a.n_rot, L->cos_tab, L->sin_tab, nominal, 0, a.d_pooled, a.stream);
         basalt::kernels::qsa_block_scores(a.d_pooled, a.d_pooled + (n + 1) * dim, q, a.d_steps, R, stride, s, a.d_scores,

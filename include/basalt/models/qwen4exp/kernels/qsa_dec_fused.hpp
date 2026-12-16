@@ -8,6 +8,7 @@
 //
 // INT8 K/V without rotation, or resident FP16 K/V in a batch window (qsa_dec_kv_post_supported).
 #pragma once
+#include <cuda_fp16.h>
 
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -36,7 +37,8 @@ struct QsaDecKvPost {
     KvHostPools host;                   ///< the host copy, when the cache streams
     const float* idx_raw = nullptr;     ///< [n][idx_dim] raw indexer keys; null: no indexer (a dense layer)
     const float* idx_k_norm = nullptr;  ///< [idx_dim]
-    float *tail = nullptr, *dead = nullptr, *pooled = nullptr;
+    float* tail = nullptr;
+    __half *dead = nullptr, *pooled = nullptr;
     int32_t* block_pos = nullptr;
     float* tail_snap = nullptr;         ///< non-null: the tail ((idx_block - 1) * idx_dim) copied here first
     int max_cells = 0;

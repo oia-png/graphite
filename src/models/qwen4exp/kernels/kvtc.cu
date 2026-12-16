@@ -224,7 +224,7 @@ __global__ void unpack_kernel(const uint8_t* __restrict__ in, KvtcQuant qk, Kvtc
 // one row a block of 128 threads: element d; pairs (i, i + n_rot / 2) for i < n_rot / 2 rotated
 __global__ void pooled_rope_kernel(const uint16_t* __restrict__ in, int dim, int n_rot, const float* __restrict__ cos_tab,
                                    const float* __restrict__ sin_tab, int64_t pos0, int64_t pos_step,
-                                   float* __restrict__ out) {
+                                   __half* __restrict__ out) {
     const int64_t r = blockIdx.x;
     const int64_t pos = pos0 + r * pos_step;
     const int half = n_rot / 2;
@@ -237,14 +237,14 @@ __global__ void pooled_rope_kernel(const uint16_t* __restrict__ in, int dim, int
             const float other = __half2float(__ushort_as_half(in[r * dim + (d < half ? d + half : d - half)]));
             y = d < half ? x * c - other * s : other * s + x * c;
         }
-        out[r * dim + d] = y;
+        out[r * dim + d] = __float2half_rn(y);
     }
 }
 
 }  // namespace
 
 void kvtc_pooled_rope(const uint16_t* in, int64_t n, int dim, int n_rot, const float* cos_tab, const float* sin_tab,
-                      int64_t pos0, int64_t pos_step, float* out, void* stream) {
+                      int64_t pos0, int64_t pos_step, __half* out, void* stream) {
     if (n <= 0) return;
     pooled_rope_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>(in, dim, n_rot, cos_tab, sin_tab, pos0, pos_step,
                                                                          out);

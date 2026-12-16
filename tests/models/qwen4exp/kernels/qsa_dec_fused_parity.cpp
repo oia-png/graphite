@@ -55,7 +55,8 @@ struct State {
     int8_t *kq, *vq, *hkq, *hvq;
     uint8_t *k4, *v4, *hk4, *hv4;
     uint16_t *ks, *vs, *hks, *hvs;
-    float *tail, *dead, *pooled, *snap;
+    float *tail, *snap;
+    __half *dead, *pooled;   // the indexer keys are FP16
     int32_t* bpos;
 };
 }  // namespace
@@ -95,7 +96,7 @@ int main(int argc, char** argv) {
             x.ks = dalloc<uint16_t>(rows * HD / 64); x.vs = dalloc<uint16_t>(rows * HD / 64);
             x.hks = dalloc<uint16_t>(rows * HD / 64); x.hvs = dalloc<uint16_t>(rows * HD / 64);
         }
-        x.tail = dalloc<float>(TS); x.dead = dalloc<float>(ID); x.pooled = dalloc<float>((size_t) (max_cells / 4 + 2) * ID);
+        x.tail = dalloc<float>(TS); x.dead = dalloc<__half>(ID); x.pooled = dalloc<__half>((size_t) (max_cells / 4 + 2) * ID);
         x.snap = dalloc<float>(TS); x.bpos = dalloc<int32_t>(1);
     }
     float *kcur0 = dalloc<float>((size_t) MT * NKV * HD), *kcur[2] = {dalloc<float>((size_t) MT * NKV * HD), dalloc<float>((size_t) MT * NKV * HD)};
@@ -268,14 +269,14 @@ int main(int argc, char** argv) {
             compare_pool("host k scales", st[0].hks, st[1].hks, rows * HD / 64);
             compare_pool("host v scales", st[0].hvs, st[1].hvs, rows * HD / 64);
         }
-        auto af = down(st[0].pooled, (size_t) (max_cells / 4 + 2) * ID), bf = down(st[1].pooled, (size_t) (max_cells / 4 + 2) * ID);
-        cmp("pooled", ndiff(af.data(), bf.data(), af.size()));
-        af = down(st[0].tail, TS); bf = down(st[1].tail, TS);
+        const auto ap = down(st[0].pooled, (size_t) (max_cells / 4 + 2) * ID), bp = down(st[1].pooled, (size_t) (max_cells / 4 + 2) * ID);
+        cmp("pooled", ndiff(ap.data(), bp.data(), ap.size()));
+        auto af = down(st[0].tail, TS), bf = down(st[1].tail, TS);
         cmp("tail", ndiff(af.data(), bf.data(), af.size()));
         af = down(st[0].snap, TS); bf = down(st[1].snap, TS);
         cmp("tail snapshot", ndiff(af.data(), bf.data(), af.size()));
-        af = down(st[0].dead, ID); bf = down(st[1].dead, ID);
-        cmp("dead", ndiff(af.data(), bf.data(), af.size()));
+        const auto ad = down(st[0].dead, ID), bd = down(st[1].dead, ID);
+        cmp("dead", ndiff(ad.data(), bd.data(), ad.size()));
         auto ai = down(st[0].bpos, 1), bi = down(st[1].bpos, 1);
         cmp("block_pos", ndiff(ai.data(), bi.data(), 1));
         af = down(kcur[0], (size_t) MT * NKV * HD); bf = down(kcur[1], (size_t) MT * NKV * HD);

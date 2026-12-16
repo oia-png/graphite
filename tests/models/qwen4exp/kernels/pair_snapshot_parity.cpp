@@ -32,7 +32,7 @@ using namespace basalt::kernels;
 
 constexpr int kKeyDim = 128;       // the model's indexer key dimension
 constexpr int kRows = 4;           // pooled rows a window's commit can complete
-constexpr int kRowWords = kRows * kKeyDim;
+constexpr int kRowWords = kRows * kKeyDim / 2;   // the keys are FP16: two to a word
 
 bool ck(cudaError_t e, const char* what) {
     if (e == cudaSuccess) return true;

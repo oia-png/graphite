@@ -16,6 +16,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -28,6 +29,13 @@
 #include <vector>
 
 namespace k = basalt::kernels;
+
+// the keys are stored FP16 on the card: the host copy is rounded the same way (the references read it) and its bits go up
+static std::vector<__half> as_half(std::vector<float>& v) {
+    std::vector<__half> h(v.size());
+    for (size_t i = 0; i < v.size(); ++i) { h[i] = __float2half_rn(v[i]); v[i] = __half2float(h[i]); }
+    return h;
+}
 namespace tp = basalt::kernels::two_pass;
 
 namespace {
@@ -95,6 +103,8 @@ Chunk make_chunk(const Case& c, int64_t stride) {
         }
     }
     for (auto& v : ch.dead) v = nd(rng);
+    (void) as_half(ch.pooled);   // FP16 on the card: every reference below reads the rounded keys
+    (void) as_half(ch.dead);
     for (int64_t i = 0; i < ch.nq; ++i)
         for (int64_t h = 0; h < H; ++h) {
             float* qh = ch.q.data() + (i * H + h) * D;
@@ -126,7 +136,8 @@ Chunk make_chunk(const Case& c, int64_t stride) {
 }
 
 struct Dev {
-    float *pooled = nullptr, *dead = nullptr, *q = nullptr, *ref = nullptr, *two = nullptr;
+    __half *pooled = nullptr, *dead = nullptr;
+    float *q = nullptr, *ref = nullptr, *two = nullptr;
     int32_t *steps = nullptr, *ref_ids = nullptr, *two_ids = nullptr;
     void* scratch = nullptr;
     uint64_t sbytes = 0;
@@ -138,12 +149,16 @@ Dev upload(const Chunk& ch, int64_t nq_cap, int64_t cap) {
     d.sbytes = k::qsa_two_pass_scratch_bytes(nq_cap, ch.max_blocks);
     d.n_sc = (size_t) (ch.nq * ch.max_blocks);
     d.n_id = (size_t) (ch.nq * cap);
-    ck(cudaMalloc(&d.pooled, ch.pooled.size() * 4)); ck(cudaMalloc(&d.dead, ch.dead.size() * 4));
+    ck(cudaMalloc(&d.pooled, ch.pooled.size() * 2)); ck(cudaMalloc(&d.dead, ch.dead.size() * 2));
     ck(cudaMalloc(&d.q, ch.q.size() * 4)); ck(cudaMalloc(&d.steps, ch.steps.size() * 4));
     ck(cudaMalloc(&d.ref, d.n_sc * 4)); ck(cudaMalloc(&d.two, d.n_sc * 4));
     ck(cudaMalloc(&d.ref_ids, d.n_id * 4)); ck(cudaMalloc(&d.two_ids, d.n_id * 4)); ck(cudaMalloc(&d.scratch, d.sbytes));
-    ck(cudaMemcpy(d.pooled, ch.pooled.data(), ch.pooled.size() * 4, cudaMemcpyHostToDevice));
-    ck(cudaMemcpy(d.dead, ch.dead.data(), ch.dead.size() * 4, cudaMemcpyHostToDevice));
+    {
+        std::vector<float> pc = ch.pooled, dc = ch.dead;   // rounded already: the copies give the same bits
+        const auto hp = as_half(pc), hd = as_half(dc);
+        ck(cudaMemcpy(d.pooled, hp.data(), hp.size() * 2, cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(d.dead, hd.data(), hd.size() * 2, cudaMemcpyHostToDevice));
+    }
     ck(cudaMemcpy(d.q, ch.q.data(), ch.q.size() * 4, cudaMemcpyHostToDevice));
     ck(cudaMemcpy(d.steps, ch.steps.data(), ch.steps.size() * 4, cudaMemcpyHostToDevice));
     ck(cudaMemset(d.ref, 0x7f, d.n_sc * 4)); ck(cudaMemset(d.two, 0x3e, d.n_sc * 4));
