@@ -68,11 +68,15 @@ int resident_load(Context& context) {
             const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
             const uint64_t complement = expert_total_bytes - gpu_held;
             basalt::platform::HostMemory hm;
-            const uint64_t avail =
-                basalt::platform::host_available_memory(hm) ? (o.resident_pin ? hm.pinnable : hm.available) : 0;
-            uint64_t cache_keep =
+            const bool read = basalt::platform::host_available_memory(hm);
+            // --ram-mode fixed: the machine's RAM less the engine's own, whatever other programs hold now; the file cache
+            // of the experts left in the file competes with them instead of being kept free
+            const bool fixed = basalt::platform::ram_fixed();
+            const uint64_t avail = fixed ? basalt::platform::fixed_available_memory()
+                                         : read ? (o.resident_pin ? hm.pinnable : hm.available) : 0;
+            uint64_t cache_keep = fixed ? 0 :
                 basalt::core::file_cache_keep(avail, resident_headroom, o.resident_pin, complement, *context.file_cache);
-            if (o.resident_pin) cache_keep = basalt::core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);
+            if (o.resident_pin && !fixed) cache_keep = basalt::core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);
             resident_headroom += cache_keep;
             const uint64_t room = basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
             const uint64_t copy =

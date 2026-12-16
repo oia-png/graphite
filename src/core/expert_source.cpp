@@ -173,6 +173,10 @@ namespace {
 
 // the RAM a copy may take: what page-locked memory may take when it is `pinned`
 bool available_memory_bytes(uint64_t& bytes, bool pinned) {
+    if (basalt::platform::ram_fixed()) {   // --ram-mode fixed: the machine's RAM, whatever other programs hold now
+        bytes = basalt::platform::fixed_available_memory();
+        return bytes > 0;
+    }
     basalt::platform::HostMemory m;
     if (!basalt::platform::host_available_memory(m)) return false;
     bytes = pinned ? m.pinnable : m.available;

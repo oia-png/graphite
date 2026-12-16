@@ -82,7 +82,7 @@ int cache_fill(Context& context) {
             if (!profile.empty() && srcp != nullptr) {
                 const int64_t n = xcache.per_layer_admission()
                                       ? (int64_t) profile.size()
-                                      : std::min<int64_t>((int64_t) profile.size(), xcache.slots());
+                                      : std::min<int64_t>((int64_t) profile.size(), xcache.expert_limit());
                 for (int64_t i = 0; i < n; ++i)
                     cache_bytes_now += basalt::kernels::cpu::expert_layout().blob_bytes(profile[(size_t) i].first);
             }
@@ -116,7 +116,7 @@ int cache_fill(Context& context) {
         // full
         const bool per_layer = xcache.per_layer_admission();
         const int64_t want = per_layer ? (int64_t) profile.size()
-                                       : std::min<int64_t>((int64_t) profile.size(), xcache.slots());
+                                       : std::min<int64_t>((int64_t) profile.size(), xcache.expert_limit());
         uint64_t fill_bytes = 0;
         uint64_t fill_total = 0;
         for (int64_t i = 0; i < want; ++i)

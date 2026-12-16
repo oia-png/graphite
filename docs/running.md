@@ -203,6 +203,28 @@ Basalt refuses settings that would leave the machine without memory, and never s
   above the guard, not on it. When some experts stay in the file, the
   tiers also leave the OS file cache they are read through a floor: one prompt chunk's file reads and two layers' share of
   those experts, at least 4 GiB, and never more than the RAM the experts are short of. Programs left idle beside a small reserve may be swapped out.
+- `--ram-mode fixed` (config `"ram-mode": "fixed"` in `engine`) plans the engine's RAM from the machine instead of the
+  free RAM: the tiers read the physical RAM less the engine's own pages in RAM (its private working set; not its private
+  commit, which on Windows counts the GPU's allocations), so the same `--resident-budget-gib` gives
+  the same experts in RAM at every start, other programs paging out to make room, and the experts left in the file get no
+  kept file cache. While serving the RAM guard is off: it neither gives the mapped experts back nor stops a request; the
+  load's watchdog only stops at 128 MiB free. `--ram-reserve-mib` is still left for the system (set it to what Windows and
+  the programs that must keep running, such as MCP servers, need). With `--expert-cache N` (Qwen4, serving) N is the
+  number of experts on the card for the whole run: the cache is sized as with `auto`, the elastic K/V's whole tail (its
+  growth to the full context, the reserve and the graphs' headroom) keeps its own slots at its end, and the experts get
+  the rest, at most N, so a conversation growing to the full context never takes one of them off the card. When other
+  programs hold so much VRAM at the start that N does not fit, fewer experts are kept and the start log says so: the
+  VRAM other programs hold is not taken (the driver would page this engine's own memory out instead). A prompt read
+  still lends slots for its buffers and gives them back, experts refilled, before the answer.
+
+  Both have a price, measured on a 32 GB laptop with an 8 GB card (Qwen4-35B-A3B, 1M archive config). The engine holds
+  more than its pinned copy: its own buffers, and the pages of the files it reads (the experts left in the file, the
+  token embedding, the archive) - about 8 GB beside a 12 GiB copy. With 15 GiB pinned the free RAM fell to 0.1-1 GB and
+  Windows paged (1,500-1,900 page reads a second), and every token waited on it: size the budget so a few GB stay free in
+  steady state. Fixed experts on the card are fixed low when the card is busy at the start: 683 of the 850 asked kept a
+  394K-token conversation at 33-38% card hits and 6-9 tok/s, where the auto cache would have held 1,418 experts at that
+  depth (after the FP16 indexer keys the auto cache keeps about 870 even at 1M). Use them when a constant speed matters
+  more than the best one.
 - While serving, the RAM guard holds the reserve: below it, it parks conversations to disk or drops them. A request waits up to 30 s
   for RAM to return; when it stays low through a whole wait, the next requests start without waiting until it is back above
   the reserve. A running request stops with an error only when RAM is critical (under 1 GiB free, or half the reserve when smaller,

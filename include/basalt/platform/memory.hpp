@@ -226,6 +226,18 @@ inline constexpr uint64_t kPromptFileReadBytes = 3584ull << 20;
 /// `pinned`) less ram_reserve().  `known` is false when the OS gives no reading (nothing is refused then).
 uint64_t ram_budget(bool* known = nullptr, bool pinned = true);
 
+/// The fixed RAM mode (--ram-mode fixed): the engine's RAM is planned from the machine, not from what other programs
+/// leave free.  ram_budget() and the expert tiers' sizing read fixed_available_memory(), so the same budget gives the
+/// same experts in RAM at every start, other programs paging out to make room; while serving the RAM guard neither
+/// gives the mapped experts back nor stops a request, and the load's watchdog only stops a machine with nearly nothing
+/// left.  --ram-reserve-mib stays free for the system (and its MCP servers) all the same.
+void set_ram_fixed(bool on);
+bool ram_fixed();
+/// The RAM this process could hold with every other program paged out: the machine's physical RAM less this process's
+/// own pages in RAM (its private working set; on Windows not its private commit, which counts the GPU's allocations).
+/// 0 when unknown.
+uint64_t fixed_available_memory();
+
 /// Polls available_memory() until `stop_memory_watchdog`.  Below `floor_bytes` it prints a `basalt error:` line and
 /// _exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.
 void start_memory_watchdog(uint64_t floor_bytes);

@@ -137,7 +137,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // comes only when experts may stay in the file.
     platform::HostMemory hm;
     auto available = [&] {
-        const uint64_t a = platform::host_available_memory(hm) ? hm.pinnable : 0;
+        const uint64_t a = platform::host_available_memory(hm) ? (platform::ram_fixed() ? platform::fixed_available_memory() : hm.pinnable) : 0;
         return a > s_.host_cache_keep ? a - s_.host_cache_keep : 0;
     };
     const uint64_t ram_reserve = platform::ram_reserve();

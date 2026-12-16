@@ -17,6 +17,7 @@
 #include <vector>
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
+#include <psapi.h>   // GetProcessMemoryInfo
 #include <dxgi1_4.h>
 #include <malloc.h>   // _aligned_malloc, _aligned_free, _heapmin
 #else
@@ -446,7 +447,45 @@ uint64_t ram_reserve() { return g_ram_reserve.load(); }
 
 void set_ram_reserve(uint64_t bytes) { g_ram_reserve = bytes; }
 
+namespace {
+std::atomic<bool> g_ram_fixed{false};
+
+// this process's own pages in RAM (its private working set: page-locked buffers and heap, not the mapped files' pages);
+// 0 when unknown.  Not the private commit: on Windows the GPU's allocations count in it (WDDM), the card's memory too.
+uint64_t own_private_bytes() {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS_EX2 pmc{};
+    pmc.cb = sizeof pmc;
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc)) return 0;
+    return (uint64_t) pmc.PrivateWorkingSetSize;
+#else
+    std::ifstream in("/proc/self/status");
+    std::string line;
+    while (std::getline(in, line))
+        if (line.rfind("RssAnon:", 0) == 0) return (uint64_t) std::strtoull(line.c_str() + 8, nullptr, 10) << 10;
+    return 0;
+#endif
+}
+}  // namespace
+
+void set_ram_fixed(bool on) { g_ram_fixed = on; }
+
+bool ram_fixed() { return g_ram_fixed.load(); }
+
+uint64_t fixed_available_memory() {
+    const uint64_t total = total_physical_memory(), own = own_private_bytes();
+    return total > own ? total - own : 0;
+}
+
 uint64_t ram_budget(bool* known, bool pinned) {
+    if (ram_fixed()) {
+        // the machine's RAM less this process's own and the reserve, whatever other programs hold now
+        const uint64_t room = fixed_available_memory();
+        if (known) *known = room > 0;
+        if (room == 0) return UINT64_MAX;
+        const uint64_t reserve = ram_reserve();
+        return room > reserve ? room - reserve : 0;
+    }
     HostMemory m;
     const bool read = host_available_memory(m);
     const uint64_t avail =
@@ -540,7 +579,12 @@ void watch_resident_ram(bool resident, uint64_t copy_bytes) {
     g_resident_copy = copy_bytes;
 }
 
-void start_memory_watchdog(uint64_t floor_bytes) { memory_watchdog().start(floor_bytes); }
+void start_memory_watchdog(uint64_t floor_bytes) {
+    // the fixed mode pins its experts while other programs page out, so the free RAM may run low during the load: only a
+    // machine with nearly nothing left stops it
+    if (ram_fixed()) floor_bytes = std::min<uint64_t>(floor_bytes, 128ull << 20);
+    memory_watchdog().start(floor_bytes);
+}
 
 void stop_memory_watchdog() { memory_watchdog().shutdown(); }
 
@@ -689,6 +733,12 @@ void ram_guard_reclaim_view(const void* base, uint64_t bytes) {
 
 void start_ram_guard(uint64_t floor_bytes) {
     g_guard_floor = floor_bytes;
+    if (ram_fixed()) {
+        // the engine keeps its RAM whatever other programs need: no give-back of the mapped experts, no stopped request
+        basalt::log::info("basalt", "RAM guard off: --ram-mode fixed keeps the engine's RAM (%llu MiB stay free for the system)",
+                          (unsigned long long) (ram_reserve() >> 20));
+        return;
+    }
     if (g_guard_on.exchange(true)) return;
     std::thread([] {
 #if defined(_WIN32)

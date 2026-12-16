@@ -176,6 +176,11 @@ public:
     /// full - **it never evicts**, because an eviction policy has to be chosen from measurements, and a placeholder policy would set the hit
     /// rate that everything downstream is then sized against.
     int32_t admit(int64_t layer, int64_t expert);
+    /// **FIXED EXPERTS** (--ram-mode fixed with an exact --expert-cache): `admit` places experts only in the first
+    /// `n` slots; the slots past them are the elastic K/V's tail and the loans' room, never an expert's home, so the
+    /// K/V growing with a conversation takes no expert off the card.  0: no limit (the default).
+    void set_expert_limit(int64_t n) { limit_ = n > 0 ? n : 0; }
+    int64_t expert_limit() const { return limit_ > 0 && limit_ < slots_ ? limit_ : slots_; }
 
     /// Publish a same-layer replacement after its slot copy has completed.
     void replace(int64_t layer, int32_t old_expert, int32_t new_expert) {
@@ -255,6 +260,7 @@ private:
     int64_t n_expert_ = 0;
     int64_t blob_ = 0;
     int64_t next_free_ = 0;
+    int64_t limit_ = 0;       // set_expert_limit (0: none)
     std::atomic<int64_t> fills_{0};
     /// `per_layer_` off (the default) leaves `next_free_` as the only admission counter.
     bool per_layer_ = false;

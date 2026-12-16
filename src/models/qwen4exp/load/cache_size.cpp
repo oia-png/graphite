@@ -1,4 +1,5 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
@@ -86,6 +87,13 @@ int cache_size(Context& context) {
     // Profiled slots are padded; sizing and allocation must charge the same stride.
     const uint64_t max_cache_blob = basalt::kernels::cpu::expert_layout().max_blob;
     const uint64_t cache_slot_bytes = profile.empty() ? max_cache_blob : (max_cache_blob + 255) / 256 * 256;
+    // --ram-mode fixed with an exact --expert-cache N (serving): N is the experts' count on the card, not the cache's size.
+    // The cache is sized as with --expert-cache auto (what the card has free, checked again once its slots are written),
+    // the elastic K/V's whole tail keeps its slots at its end, and the experts get the rest, at most N: the K/V growing
+    // with a conversation then never takes one of them off the card.  The VRAM other programs hold is not taken (the
+    // driver would move this engine's own memory out instead: measured, 6.5 tok/s).
+    const int64_t fixed_target = o.serve && o.expert_cache > 0 && basalt::platform::ram_fixed() ? o.expert_cache : 0;
+    if (fixed_target > 0) o.expert_cache = -1;
     const bool auto_cache = o.expert_cache < 0;
     if (o.expert_cache < 0) {
         // the prompt path's cuBLAS handle is made now, so the free figure below already has its device memory out
@@ -279,6 +287,45 @@ int cache_size(Context& context) {
             o.expert_cache = (int) fit;
         }
     }
+    // the elastic KV: what the sessions' unbacked cells would take is the cache's tail, lent back to them on demand,
+    // with the reserve and the window graphs' headroom a grow keeps free (what loads after the cache may take them)
+    uint64_t kv_unbacked = 0;
+    int64_t kv_tail_b = 0;
+    if (kv_floor > 0) {
+        auto add = [&](const basalt::core::SessionState& s) {
+            kv_unbacked += basalt::core::session_kv_bytes_for(s, s.max_cells) - basalt::core::session_kv_bytes_for(s, kv_floor);
+        };
+        add(ss);
+        if (!bslot_ss.empty())
+            for (const auto& u : bslot_ss[0])
+                if (u.get() != &ss) add(*u);
+        const bool windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+        kv_tail_b = basalt::program::kv_tail_bytes(
+            (int64_t) kv_unbacked, (int64_t) o.vram_reserve_mib << 20, windows ? (int64_t) serve::kGraphHeadroom : 0,
+            (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1));
+        xcache.set_elastic_tail(kv_tail_b);
+    }
+    // --ram-mode fixed with an exact --expert-cache N: the N experts never leave the card.  The cache is the N expert
+    // slots and then the elastic K/V's tail (with the reserve and graph headroom it keeps) in slots of the largest blob
+    // that no expert is admitted to, so the K/V growing with a conversation, and the loans, take only those; the slots
+    // are taken from other programs' VRAM when the card is short (on Windows the driver moves their allocations out).
+    const bool fixed_cache = fixed_target > 0 && o.expert_cache > 0;
+    const int64_t fixed_tail = fixed_cache && kv_tail_b > 0 ? (kv_tail_b + (int64_t) cache_slot_bytes - 1) / (int64_t) cache_slot_bytes : 0;
+    const int64_t fixed_tail_bytes = fixed_tail * (int64_t) ((max_cache_blob + 255) / 256 * 256);
+    int64_t fixed_experts = 0;
+    std::vector<int64_t> fixed_blobs;   // the profile's blob sizes, hottest first (sized slots)
+    // the experts beside the tail in so many bytes of cache: at most N
+    const auto fixed_split = [&](int64_t bytes) -> int64_t {
+        const int64_t room = bytes - fixed_tail_bytes;
+        if (room <= 0) return 0;
+        if (fixed_blobs.empty()) return std::min<int64_t>(fixed_target, room / (int64_t) cache_slot_bytes);
+        return std::min<int64_t>(fixed_target, basalt::core::blobs_within(fixed_blobs, (uint64_t) room));
+    };
+    if (fixed_cache && profile.empty()) {
+        fixed_experts = fixed_split((int64_t) o.expert_cache * (int64_t) cache_slot_bytes);
+        o.expert_cache = (int) (fixed_experts + fixed_tail);
+        xcache.set_expert_limit(fixed_experts);
+    }
     // A native pack's blobs differ per layer, so with a profile its slots are sized per pair: the same VRAM holds more
     // IQ3_XXS experts than slots of the largest blob would.
     std::vector<int64_t> sized_slots;
@@ -299,7 +346,18 @@ int cache_size(Context& context) {
             return fatal_start_error(basalt::core::exact_slots_refusal(
                 o.expert_cache, basalt::core::blobs_within(blobs, (uint64_t) free_room), "", free_b, o.vram_reserve_mib));
         }
-        sized_slots.assign(blobs.begin(), blobs.begin() + n_sized);
+        if (fixed_cache) {
+            // the experts (hottest first) in what the auto sizing granted less the tail, then the tail's slots
+            fixed_blobs = blobs;
+            int64_t granted = 0;
+            for (int64_t i = 0; i < n_sized; ++i) granted += (blobs[(size_t) i] + 255) / 256 * 256;
+            fixed_experts = fixed_split(std::min<int64_t>((int64_t) budget, granted));
+            sized_slots.assign(blobs.begin(), blobs.begin() + fixed_experts);
+            sized_slots.insert(sized_slots.end(), (size_t) fixed_tail, (int64_t) max_cache_blob);
+            xcache.set_expert_limit(fixed_experts);
+        } else {
+            sized_slots.assign(blobs.begin(), blobs.begin() + n_sized);
+        }
         o.expert_cache = (int) sized_slots.size();
     }
     // --vram-elastic: the cache in physical segments (the VRAM command resizes it between requests).  One GPU, serve
@@ -315,26 +373,21 @@ int cache_size(Context& context) {
             xcache.set_segment_bytes(o.vram_segment_mib << 20);
         }
     }
-    // the elastic KV: what the sessions' unbacked cells would take is the cache's tail, lent back to them on demand,
-    // with the reserve and the window graphs' headroom a grow keeps free (what loads after the cache may take them)
-    uint64_t kv_unbacked = 0;
-    if (kv_floor > 0) {
-        auto add = [&](const basalt::core::SessionState& s) {
-            kv_unbacked += basalt::core::session_kv_bytes_for(s, s.max_cells) - basalt::core::session_kv_bytes_for(s, kv_floor);
-        };
-        add(ss);
-        if (!bslot_ss.empty())
-            for (const auto& u : bslot_ss[0])
-                if (u.get() != &ss) add(*u);
-        const bool windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
-        xcache.set_elastic_tail(basalt::program::kv_tail_bytes(
-            (int64_t) kv_unbacked, (int64_t) o.vram_reserve_mib << 20, windows ? (int64_t) serve::kGraphHeadroom : 0,
-            (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1)));
-    }
     if (o.expert_cache > 0) {
         // keep the first `keep_bytes` of the cache (the profile's hottest experts first); false when nothing is left
         auto shrink_to = [&](int64_t keep_bytes) -> bool {
             if (keep_bytes <= 0) { o.expert_cache = 0; sized_slots.clear(); return false; }
+            if (fixed_cache) {   // fewer experts, the tail kept whole
+                fixed_experts = fixed_split(keep_bytes);
+                if (fixed_experts <= 0) { o.expert_cache = 0; sized_slots.clear(); return false; }
+                if (!fixed_blobs.empty()) {
+                    sized_slots.assign(fixed_blobs.begin(), fixed_blobs.begin() + fixed_experts);
+                    sized_slots.insert(sized_slots.end(), (size_t) fixed_tail, (int64_t) max_cache_blob);
+                }
+                o.expert_cache = (int) (fixed_experts + fixed_tail);
+                xcache.set_expert_limit(fixed_experts);
+                return true;
+            }
             if (!sized_slots.empty()) {
                 int64_t used = 0;
                 size_t keep = 0;
@@ -410,6 +463,15 @@ int cache_size(Context& context) {
     const int64_t kv_part = std::min<int64_t>(xcache.elastic_bytes(), (int64_t) kv_unbacked / tail_gran * tail_gran);
     const int64_t kv_tail_slots = xcache.valid() && kv_part > 0
         ? xcache.full_slots() - xcache.slots_within(xcache.full_bytes() - kv_part) : 0;
+    if (fixed_cache && xcache.valid()) {
+        if (fixed_experts < fixed_target)
+            basalt::log::warn("basalt generate", "--expert-cache %lld (--ram-mode fixed): %lld experts fit beside the K/V's "
+                              "%lld slots in the VRAM free at the start; other programs hold the rest",
+                              (long long) fixed_target, (long long) fixed_experts, (long long) fixed_tail);
+        basalt::log::info("basalt generate", "expert cache fixed: %lld experts on the card for the whole run, %lld slots "
+                          "(%.2f GiB) for the elastic K/V and the loans, never an expert's", (long long) fixed_experts,
+                          (long long) fixed_tail, (double) fixed_tail_bytes / 1073741824.0);
+    }
     if (kv_tail_slots > 0)
         basalt::log::info("basalt generate", "elastic KV: %lld cells backed per session, the other %.2f GiB of KV are "
                              "the expert cache's last %lld slots until a request needs them",
