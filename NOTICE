@@ -1,0 +1,8 @@
+graphite
+A fork of Basalt (https://github.com/jesdga95/basalt), version 0.7.0.
+
+Basalt - Copyright (c) 2026 Jesus Gulfo - MIT License (the full text is in LICENSE).
+graphite keeps Basalt's engine, models, kernels, server and documentation and changes or adds to them; every file it
+takes from Basalt stays under the MIT License above, with its copyright notice.
+
+Third-party components keep their own licenses: see THIRD_PARTY_LICENSES.

@@ -1,0 +1,112 @@
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="../assets/basalt-lockup-dark.png"><img src="../assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
+
+Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs
+on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the DGX Spark (GB10, Arm64), with what does not fit in VRAM
+(the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basalt.jgulfo.com](https://basalt.jgulfo.com).
+
+<p align="center"><img src="img/frontend.gif" alt="The Basalt web UI while a reply streams" width="720"></p>
+
+**Help wanted:** spare Blackwell compute for testing? See [Contributing](../CONTRIBUTING.md#other-ways-to-help).
+
+Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakYWw9G6).
+
+<p align="center">
+  <a href="https://github.com/sponsors/jesdga95"><img src="../assets/donate/github.svg" height="44" alt="Sponsor on GitHub"></a>
+  <a href="https://ko-fi.com/jesdga"><img src="../assets/donate/kofi.svg" height="44" alt="Support on Ko-fi"></a>
+  <a href="https://paypal.me/jesdga"><img src="../assets/donate/paypal.svg" height="44" alt="Donate on PayPal"></a>
+</p>
+
+## Requirements
+
+- Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](platforms.md)).
+- Or a DGX Spark or another GB10 machine: Linux Arm64 with its integrated Blackwell GPU (12.1) ([Arm64](arm64.md)).
+- Or an RTX Spark laptop: Windows on Arm with the N1X's integrated Blackwell GPU (12.1), built from source ([Arm64](arm64.md#windows-on-arm)).
+- CUDA 13.
+- CMake 3.24+, GCC 13+ (Linux), Python 3.12+, and enough system RAM for the experts that do not fit in VRAM.
+- The prebuilt Linux archives need glibc 2.38 and a libstdc++ with `GLIBCXX_3.4.32` (GCC 13's), so they do not run on Ubuntu 22.04 (glibc 2.35). Build from source or use the container image there ([platforms](platforms.md#release-archives)).
+
+## Quick start
+
+Prebuilt Linux (x64 and Arm64) and Windows archives are attached to each [release](https://github.com/jesdga95/basalt/releases) ([what they need](platforms.md#release-archives)); otherwise build from source:
+
+```sh
+git clone https://github.com/jesdga95/basalt && cd basalt
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=all
+cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
+                                        # Windows: add -G Ninja to the first line, from an x64 VS 2022 prompt ([platforms](platforms.md#building-on-windows))
+                                        # -DBASALT_MODELS is required: all, or the ids of the models you want, such as -DBASALT_MODELS=qwen4exp ([building](building.md#building-only-some-models))
+pip install -r requirements.txt
+hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-NVFP4-DQ6_K.basalt --local-dir models
+```
+
+Put the settings in `basalt_config.json`:
+
+```json
+{
+  "version": 2,
+  "models": [{ "model": "models/Qwen3.8-FN-NVFP4-DQ6_K.basalt", "gpu": "0,1", "gpu-mode": "peer", "kv": "int8" }],
+  "engine": { "resident-experts": true },
+  "server": { "port": 8080 }
+}
+```
+
+```sh
+bin/basalt serve --config basalt_config.json
+```
+
+The server listens on 127.0.0.1. Every setting: [configuration](configuration/index.md). More examples:
+[example configurations](configuration/examples.md).
+
+## Models
+
+| Model | Context | Drafter | Images | Pack | Precision |
+|---|---|---|---|---|---|
+| [Qwen3.8-Flash-Next](models/qwen38-flash-next.md) | 262K, longer with YaRN | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [precision](precision/qwen38-flash-next.md) |
+| [DeepSeek-V4.1-Flash](models/deepseek41.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt) | [precision](precision/deepseek41.md) |
+| [Qwen3.8-27B](models/qwen38-27b.md) | 262K | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) | [precision](precision/qwen38-27b.md) |
+| [Qwen3.6-35B-A3B](models/qwen36-35b-a3b.md) | 262K | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) | [precision](precision/qwen36-35b-a3b.md) |
+| [Hy4-flash](models/hy4-flash.md) | 1M | DFly2 | yes | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) ([hybrids](models/hy4-flash.md#community-hybrid-packs)) | [precision](precision/hy4-flash.md) |
+| [Inkling 2 Mini](models/inkling2.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) | [precision](precision/inkling2.md) |
+| [ERNIE-5.5-Flash](models/ernie55.md) | 1M | DSpark | no | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) | [precision](precision/ernie55.md) |
+| [Gemma 4](models/gemma4.md) | 262K | assistant drafter | 26B A4B and 31B | [Hugging Face](https://huggingface.co/jesdga/Gemma-4-Basalt) | [precision](precision/gemma4.md) |
+| [GLM-5.3-Flash](models/glm-5-3-flash.md) | the pack's own | next-n, off by default | no | [convert from Unsloth's GGUFs](models/glm-5-3-flash.md#pack) | [precision](models/glm-5-3-flash.md#against-the-bf16-reference) |
+
+Every model reads documents (PDF, text), and its drafter is on by default unless the table says otherwise.
+
+All models compared, with each one's context limit, flags and cards: [models](models/index.md).
+
+## Video
+
+Qwen3.8-Flash-Next and Qwen3.8-27B read video; DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and GLM-5.3-Flash do not. A video is named like an image in a chat message, and needs
+`--vision` and FFmpeg on the machine. Flash-Next decodes frames on the GPU with NVDEC; the 27B decodes them on the CPU.
+How a request names a video, and the limits: [video](running.md#video).
+
+## Documentation
+
+- **Run:** [running](running.md), [configuration](configuration/index.md), [models and the router](configuration/models.md),
+  [sampling](configuration/sampling.md), [image sources](configuration/image-sources.md),
+  [documents](configuration/documents.md),
+  [diagnostics](configuration/diagnostics.md), [basalt-probe](probe.md), [platforms](platforms.md).
+- **Models:** [models](models/index.md), [Flash-Next](models/qwen38-flash-next.md), [DeepSeek](models/deepseek41.md),
+  [Qwen3.8-27B](models/qwen38-27b.md), [Qwen3.6-35B-A3B](models/qwen36-35b-a3b.md), [Hy4-flash](models/hy4-flash.md), [Inkling 2 Mini](models/inkling2.md),
+  [ERNIE-5.5-Flash](models/ernie55.md), [Gemma 4](models/gemma4.md),
+  [the `.basalt` file](model-file.md), [file format changes](basalt-file-changelog.md).
+- **Quality:** [precision](precision/index.md), [method](precision/quality-suite.md).
+- **Build and develop:** [building](building.md), [adding a model](architecture/adding-a-model.md), [community runs](community.md),
+  [changelog](changelog/index.md), [contributing](../CONTRIBUTING.md).
+
+## Credits
+
+- **Code:** [Strata](https://github.com/Niko1221/Strata), the project Basalt forks (MIT); [Infernix](https://github.com/Wallawalla47/Infernix)
+  (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
+  (MIT); and ideas from [NInfer](https://github.com/Neroued/ninfer). Licences: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
+- **Models:** [Qwen](https://huggingface.co/Qwen), [DeepSeek](https://huggingface.co/deepseek-ai), [Tencent](https://huggingface.co/tencent) (Hy4-flash), Thinking Machines Lab (Inkling 2 Mini), [Baidu](https://huggingface.co/baidu) (ERNIE-5.5-Flash) and [Google](https://huggingface.co/google) (Gemma 4), under the licences on their cards;
+  [Unsloth](https://huggingface.co/unsloth)'s GGUFs; [NVIDIA](https://huggingface.co/nvidia)'s NVFP4 checkpoints;
+  [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4)'s NVFP4 27B (Apache-2.0); [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)'s DFlash 2 drafter.
+
+Thank you to everyone who has [contributed](https://github.com/jesdga95/basalt/graphs/contributors) or
+[sponsored](https://github.com/sponsors/jesdga95) the project.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
