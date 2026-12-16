@@ -20,6 +20,12 @@ struct WindowParts {
     // into the parts above and never picks a gap cause
     double side_gpu_wait_ms = 0;  ///< waiting for the GPU outside any Owner scope
     double side_cpu_ms = 0;       ///< offload and launch work outside any Owner scope
+    // counts, not times: the CPU expert pool's distinct experts and the (token, expert) pairs they served
+    double cpu_experts = 0;
+    double cpu_pairs = 0;
+    // the expert blobs served from the RAM copy and read from the mapped model files (the SSD tier), running counts
+    double ram_reads = 0;
+    double file_reads = 0;
 };
 
 }  // namespace basalt::core

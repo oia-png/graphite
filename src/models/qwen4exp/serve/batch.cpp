@@ -223,6 +223,10 @@ bool QfnEngine::window_parts(basalt::core::WindowParts& p) const {
     const basalt::core::window_clock::Totals w = basalt::core::window_clock::read();
     p.side_gpu_wait_ms = (double) w.side_gpu_wait / 1e6;
     p.side_cpu_ms = (double) w.side_cpu / 1e6;
+    p.cpu_experts = (double) basalt::core::window_clock::cpu_experts.load(std::memory_order_relaxed);
+    p.cpu_pairs = (double) basalt::core::window_clock::cpu_pairs.load(std::memory_order_relaxed);
+    p.ram_reads = (double) src.ram_reads();
+    p.file_reads = (double) src.file_reads();
     return true;
 }
 

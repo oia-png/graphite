@@ -43,6 +43,15 @@ inline thread_local int64_t launch{0};        ///< this thread launching graphs/
 inline std::atomic<int64_t> side_gpu_wait{0};  ///< waiting for the GPU outside any Owner scope
 inline std::atomic<int64_t> side_cpu{0};       ///< offload and launch work outside any Owner scope
 
+// process-wide counts of the CPU expert pool's batches (diagnostics, read into WindowParts): the distinct experts it
+// computed and the (token, expert) pairs they served, so a window's sharing of CPU experts between its tokens shows
+inline std::atomic<int64_t> cpu_experts{0};
+inline std::atomic<int64_t> cpu_pairs{0};
+inline void count_cpu_experts(int64_t experts, int64_t pairs) {
+    cpu_experts.fetch_add(experts, std::memory_order_relaxed);
+    cpu_pairs.fetch_add(pairs, std::memory_order_relaxed);
+}
+
 inline thread_local bool t_owner = false;   // this thread owns the window being timed
 
 /// marks the current thread as the window owner for its scope; nesting works (the dtor restores the previous flag)

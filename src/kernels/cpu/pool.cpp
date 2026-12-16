@@ -654,6 +654,11 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
 
 bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return false;
+    {
+        int64_t pairs = 0;
+        for (int i = 0; i < n; ++i) pairs += jobs[i].nt;
+        core::window_clock::count_cpu_experts(n, pairs);
+    }
     // One driver at a time (a pool shared by the split's two tiers): the gate is ours until finish. A layer that runs
     // whole in start ends the batch there, and with it the hold. pend_tasks_ is only written under the gate so a
     // waiting driver never clears an active batch's count before acquiring.
@@ -723,6 +728,11 @@ void ExpertPool::finish_split_multi_native() {
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
+    {
+        int64_t pairs = 0;
+        for (int i = 0; i < n; ++i) pairs += jobs[i].nt;
+        core::window_clock::count_cpu_experts(n, pairs);
+    }
     batch_gate_.acquire();   // one batch at a time, whoever drives the pool
     run_split_multi_native_locked(f, jobs, n);
     batch_gate_.release();

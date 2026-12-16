@@ -434,6 +434,13 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
                          msd(tw1, Clock::now()));
             for (int i = 0; i < T - 1; ++i) std::fprintf(f, " %.4f", (double) w.chance[i]);
             std::fputc('\n', f);
+            // the window's parts, when the session times them: P gpu_wait cpu_offload host launch side_gpu_wait side_cpu
+            // (ms), then the CPU expert pool's distinct experts and the (token, expert) pairs they served, then the expert
+            // blobs served from the RAM copy and read from the mapped model files
+            if (w.have_parts)
+                std::fprintf(f, "P %.3f %.3f %.3f %.3f %.3f %.3f %.0f %.0f %.0f %.0f\n", w.parts.gpu_wait_ms,
+                             w.parts.cpu_offload_ms, w.parts.host_ms, w.parts.launch_ms, w.parts.side_gpu_wait_ms,
+                             w.parts.side_cpu_ms, w.parts.cpu_experts, w.parts.cpu_pairs, w.parts.ram_reads, w.parts.file_reads);
             if (fin != nullptr) std::fflush(f);
         }
     }

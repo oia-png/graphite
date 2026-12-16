@@ -76,6 +76,10 @@ inline basalt::core::WindowParts parts_diff(const basalt::core::WindowParts& now
     p.launch_ms = d(now.launch_ms, before.launch_ms);
     p.side_gpu_wait_ms = d(now.side_gpu_wait_ms, before.side_gpu_wait_ms);
     p.side_cpu_ms = d(now.side_cpu_ms, before.side_cpu_ms);
+    p.cpu_experts = d(now.cpu_experts, before.cpu_experts);
+    p.cpu_pairs = d(now.cpu_pairs, before.cpu_pairs);
+    p.ram_reads = d(now.ram_reads, before.ram_reads);
+    p.file_reads = d(now.file_reads, before.file_reads);
     return p;
 }
 
