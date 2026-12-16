@@ -376,6 +376,11 @@ bool place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo, int64_t b_hi
             for (int32_t b : cand) L->ring.give_up(b);
         }
         if (L->ring.free_pages() < need) {
+            // pages of blocks past this write: nothing of this sequence is there yet (a longer one's left, or the
+            // look-ahead's), written again when the sequence gets there
+            for (int64_t b = b_hi; b < L->n_pages && L->ring.free_pages() < need; ++b) L->ring.give_up(b);
+        }
+        if (L->ring.free_pages() < need) {
             err = "K/V archive: the ring of " + std::to_string(a.ring) + " pages cannot hold " + std::to_string(need) +
                   " more blocks";
             return false;
@@ -567,6 +572,16 @@ bool prepare(SessionState& s, int64_t lo, int64_t hi, const Drain& drain, std::s
     const int64_t b_lo = std::min(lo / a.page, n_pages), b_hi = std::min((hi + a.page - 1) / a.page, n_pages);
     const int64_t w0 = a.written;
     bool synced = false;
+    // a rewind (the sequence goes on from lo, below where the last one ended, a cancelled read's or a longer turn's):
+    // the blocks past lo's own block hold that sequence's cells, stale now. Their pages go back to the ring (the read
+    // writes them again when it gets there); kept, they held as much as a window's worth of pages that the read
+    // after the rewind then lacked ("the ring ... cannot hold N more blocks").
+    if (lo != 0 && lo < a.end) {
+        const int64_t top_r = std::min(n_pages, lo % a.page != 0 ? b_lo + 1 : b_lo);
+        const int64_t old_hi = std::min(n_pages, (a.end + a.page - 1) / a.page);
+        for (Layer* L : Ls)
+            for (int64_t b = std::max(top_r, a.arch_hi); b < old_hi; ++b) L->ring.give_up(b);
+    }
     if (lo == 0) {
         for (Layer* L : Ls) L->ring.reset();
         a.zone = 0;
