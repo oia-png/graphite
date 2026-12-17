@@ -1685,10 +1685,13 @@ std::string Front::unload_engine() {
 
 bool Front::run_gen(int lane, const GenRequest& g, const std::function<bool(const GenEvent&)>& on_event, GenDone& done, std::string& err,
                     bool& err_request) {
-    // a batch slot when there are several (requests run at once); an engine of one slot runs its request solo, as the
-    // Python front does for a request alone (serve/engine/process.py _may_go_solo): the solo path is the faster one
-    // (Qwen4: 44.9 tok/s solo, 27.8 in its one batch slot), and one slot runs nothing beside it anyway
-    const int slot = engine_.slots() > 1 ? lane : -1;
+    // a batch slot when there are several (requests run at once), and on a continuous engine (INFO continuous=1: every
+    // request runs in a slot of its KV pool, a lone one's window is the solo window) even with one, as the Python front
+    // sends every request there (serve/engine/process.py: no solo path on a continuous engine). Qwen4-35B-A3B with its
+    // DFlash 2 drafts, one slot: through GEN this front ran 62.7 tok/s where the Python front ran 73.2 (same card, same
+    // round); through BGEN the two run alike (65.9 and 65.1). Else an engine of one slot runs its request solo.
+    const bool continuous = engine_.info().get_string("continuous") == "1";
+    const int slot = engine_.slots() > 1 || (continuous && engine_.slots() == 1) ? lane : -1;
     return engine_.generate(g, [&](const GenEvent& e) {
         {
             std::lock_guard<std::mutex> lk(live_mu_);
