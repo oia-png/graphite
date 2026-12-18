@@ -469,7 +469,7 @@ private:
                           (double) free_b / 1073741824.0);
         o.host_embedding_bytes = embd_bf16;
         o.gpu_weight_bytes = used_;
-        const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident) +
+        const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident, o.sessions) +
                                 dense::session_bytes(g, dense::exact_positions(o), false, o.kv_format(), o.kv_resident, 0, 0) +
                                 dense::far_bytes(g, o);
         // the load's own check: what the session and its scratch take, the reserve, and one spare of 256 MiB (not the

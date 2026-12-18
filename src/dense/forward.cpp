@@ -927,6 +927,10 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
         (void) cudaGetLastError();
         return false;
     };
+    if (T < 1 || T > m.win_rows) {   // the results' buffers hold win_rows rows (model.cpp, result_rows)
+        err = m.o.arch + ": a decode window of " + std::to_string(T) + " rows (at most " + std::to_string(m.win_rows) + ")";
+        return false;
+    }
     if (m.ws_done) cudaStreamWaitEvent(s, m.ws_done, 0);
     rec_wait(m, s);
     const int32_t bounds[2] = {0, T}, first[2] = {(int32_t) pos, 0};
@@ -1178,9 +1182,13 @@ namespace {
 // launch_window's: each card's graph keyed by launch shape alone in its model's batch.
 bool launch_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3, std::string& err) {
     const cudaStream_t s = segs[0].st->stream;
-    stage_batch(m, segs, S, tokens, pos3);
     int rows = 0;
     for (int k = 0; k < S; ++k) rows += segs[k].T;
+    if (rows > m.win_rows) {
+        err = m.o.arch + ": a batch window of " + std::to_string(rows) + " rows (at most " + std::to_string(m.win_rows) + ")";
+        return false;
+    }
+    stage_batch(m, segs, S, tokens, pos3);
     model::GraphLru<core::CapturedGraph>::Key key = batch_graph_key(m, segs, S);
     key.push_back((uint64_t) rows);
     if (core::CapturedGraph* g = m.batch.graphs.find(key)) {

@@ -183,6 +183,8 @@ public:
     bool chunk_ready = false;
     uint64_t chunk_keep = 0;   // device memory the prompt workspaces leave free besides their headroom (the KV pool's room)
     int chunk = kChunk;                          // rows a prompt chunk reads at once, set by ensure_chunk
+    int chunk_cap = kChunk;                      // the most ensure_chunk tries (size_kv_pool lowers it when the pool came out short)
+    int win_rows = kBatch;                       // rows a decode window's results hold (logits, attention partials): result_rows
     // K/V streaming: the VRAM copy of one attention layer's far cells a prompt chunk reads (at = the resident cells; at
     // INT64_MAX without streaming), filled on stage_side from stage_free (the stage's last reader done) to stage_ready
     kernels::KvFar stage;

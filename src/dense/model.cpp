@@ -148,14 +148,20 @@ void wgemm_need(const Geometry& g, size_t& partial, size_t& tickets) {
         }
 }
 
-size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_context, int far_splits = 0) {
-    const size_t W = kBatch, H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim;
+// The rows a decode window's results hold (its logits and the attention's split partials, which grow with the rows): one
+// session's window (kWindow) on a model of one session without a drafter of its own, else kBatch. The other buffers keep
+// kBatch rows: MMQ quantizes and multiplies whole tiles of kBatch rows past kNarrow (forward.cpp). On Qwen3-8B with one
+// slot the results' 209 MiB of 128 rows are 52 of 32.
+int result_rows(int sessions, Drafter drafter) { return sessions == 1 && drafter == Drafter::None ? kWindow : kBatch; }
+
+size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_context, int far_splits, int rows) {
+    const size_t W = kBatch, R = (size_t) rows, H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim;
     size_t f = 4 * W * H + W * g.value_width() + W * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) + 3 * W * g.n_ff;
-    if (g.attn_layers() > 0) f += kernels::gqa_decode_scratch_floats(max_context, kBatch, g.n_head, g.head_dim, far_splits);
+    if (g.attn_layers() > 0) f += kernels::gqa_decode_scratch_floats(max_context, rows, g.n_head, g.head_dim, far_splits);
     f += W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads) + (sizeof(BatchTable) + 3) / 4;
     f += (std::max<size_t>(1, (size_t) g.attn_layers()) * W * sizeof(kernels::AttnSegKv) + 3) / 4;
     f += (size_t) g.gdn_layers() * W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads);   // the rows until their commit
-    f += W * 2 * H + kernels::row_logprobs_scratch_floats(kBatch, g.n_vocab) + W * g.value_width() + W * (size_t) g.n_vocab +
+    f += W * 2 * H + kernels::row_logprobs_scratch_floats(rows, g.n_vocab) + W * g.value_width() + R * (size_t) g.n_vocab +
          W * kernels::kLogprobStride;
     f += block_scratch_floats(g, bd);
     size_t wp, wt;
@@ -353,10 +359,11 @@ int64_t resident_cells(int64_t max_context, int64_t kv_resident) {
     return kv_resident > 0 && kv_resident < max_context ? kv_resident : max_context;
 }
 
-uint64_t shared_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
+uint64_t shared_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident, int sessions) {
     const uint64_t stage = g.attn_layers() > 0 ? (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * cell_bytes(g, kv) : 0;
     const uint64_t kv8 = g.attn_layers() > 0 && kv == 2 ? (uint64_t) max_context * cell_bytes(g, 1) : 0;
-    return window_bytes(g, BlockDrafter{}, max_context) + chunk_bytes(g, kMinChunk) + stage + kv8 + kSharedSpare;
+    return window_bytes(g, BlockDrafter{}, max_context, 0, result_rows(sessions, Drafter::None)) + chunk_bytes(g, kMinChunk) + stage +
+           kv8 + kSharedSpare;
 }
 
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
@@ -651,13 +658,13 @@ bool Model::ensure_chunk(std::string& err) {
     // than kChunkHeadroom for the decode windows' graphs, or less than chunk_keep (with the KV pool: the room for one
     // conversation of the whole context, which a small card would otherwise give to a full chunk). The layer and prompt
     // splits size their hand-offs by kChunk.
-    // The room is the free memory before any chunk less the chunk's bytes: under WDDM (Windows) a fresh cudaMalloc may
-    // not show in cudaMemGetInfo until its pages are first touched, so asking after the reserve took a full chunk on an
-    // 8 GB card that then left the KV pool short (Qwen3-8B: 1,097 of 1,784 free MiB).
+    // The room is the card's free memory before any chunk (core::gpu_mem_info, as the KV pool reads it: under WDDM
+    // cudaMemGetInfo reports the process's budget, hundreds of MiB more than the card has free while other programs hold
+    // VRAM) less the chunk's bytes, so a fresh allocation that the count shows late cannot pass for room either.
     pre_arena.reserve(0);
     size_t free0 = 0, total0 = 0;
-    const bool known = cudaMemGetInfo(&free0, &total0) == cudaSuccess;
-    int rows = kChunk;
+    const bool known = core::gpu_mem_info(&free0, &total0) == cudaSuccess;
+    int rows = std::max(kMinChunk, std::min(kChunk, chunk_cap));
     for (;;) {
         const uint64_t need = chunk_bytes(gg, (size_t) rows);
         const bool fixed = split || prompt_split || rows <= kMinChunk;
@@ -671,7 +678,7 @@ bool Model::ensure_chunk(std::string& err) {
         pre_arena.reserve(0);
         rows /= 2;
     }
-    // its pages made resident now, so the KV pool's cudaMemGetInfo after it counts them (WDDM, as above)
+    // its pages made resident now, so the KV pool's reading after it counts them
     if (cudaMemset(pre_arena.data(), 0, pre_arena.size()) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
         err = o.arch + ": clearing the prompt workspaces failed";
         return false;
@@ -787,7 +794,8 @@ uint64_t pool_position_bytes(const Model& m) {
 }
 // The device memory the batch windows' graphs and the image encoder take besides the pool: one slot runs no batch window
 uint64_t graph_spare(const Model& m) {
-    if (m.o.sessions <= 1) return m.o.vision ? (3ull << 28) : (1ull << 28);
+    // one session: its windows' graphs took at most 70 MiB on Qwen3-8B with prompt-lookup drafts (windows of 1 to 9 rows)
+    if (m.o.sessions <= 1) return m.o.vision ? (3ull << 28) : (1ull << 27);
     return m.o.vision ? (3ull << 29) : (1ull << 30);
 }
 uint64_t pool_room(const Model& m, uint64_t reserve) {
@@ -831,10 +839,18 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
     // conversation (pool_room's spare once the chunk is placed: the reserve and the graphs' room)
     m.chunk_keep = full + reserve + graph_spare(m);
     if (!m.ensure_chunk(err)) return false;
-    const uint64_t budget = pool_room(m, reserve);
+    uint64_t budget = pool_room(m, reserve);
+    // the free memory the chunk was sized against moves (WDDM counts allocations and frees late, other programs come and
+    // go): while the pool came out short of one conversation, the chunk halves and is placed again
+    while (budget < full && m.chunk > kMinChunk && !m.split && !m.prompt_split) {
+        m.chunk_cap = m.chunk / 2;
+        m.chunk_ready = false;
+        if (!m.ensure_chunk(err)) return false;
+        budget = pool_room(m, reserve);
+    }
     if (budget < full) {
         size_t free_b = 0, total_b = 0;
-        cudaMemGetInfo(&free_b, &total_b);
+        core::gpu_mem_info(&free_b, &total_b);
         err = m.o.arch + ": the KV pool's " + std::to_string(budget >> 20) + " MiB do not hold one conversation of the whole context (" +
               std::to_string(full >> 20) + " MiB: " + std::to_string((full - far) >> 20) + " of cells and a slot's buffers); " +
               std::to_string(free_b >> 20) + " MiB free past the decode scratch and the prompt chunk, " +
@@ -849,7 +865,7 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
     return true;
 }
 
-// Q4_K products in the tile format (docs/design/tile-format.md, Options::tile_q4k): the loader gave each Q4_K matrix of the
+// Q4_K and Q6_K products in the tile format (docs/design/tile-format.md, Options::tile_gemm): the loader gave each such matrix of the
 // layers a slot its tiles fit; once the weights have landed (attach_drafter, after the adapter's own reordering), each is
 // copied to the scratch and rewritten in its slot, its weights first and its scales after them. One workspace and one
 // ticket array serve every product: a stream runs one at a time.
@@ -980,14 +996,27 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         err = o.arch + ": out of device memory for the routed experts' scratch";
         return nullptr;
     }
+    m->win_rows = result_rows(o.sessions, o.drafter);
     const size_t dec_bytes = window_bytes(g, o.drafter == Drafter::Block ? w.dflash : BlockDrafter{}, o.max_context,
-                                          o.far_window > 0 ? FarTier::kSplits : 0);
+                                          o.far_window > 0 ? FarTier::kSplits : 0, m->win_rows);
     if (!m->dec_arena.reserve(dec_bytes)) {
         err = o.arch + ": out of device memory for the decode scratch";
         return nullptr;
     }
-    basalt::log::info("basalt dense", "%s: decode scratch %.0f MiB (windows of up to %d rows over %lld cells)", o.arch.c_str(),
-                      (double) dec_bytes / 1048576.0, kBatch, (long long) o.max_context);
+    {   // where it goes: the logits, the window gemm's workspace and activation rows, the attention's split partials
+        size_t wp = 0, wt = 0;
+        wgemm_need(g, wp, wt);
+        const double mib = 1048576.0;
+        const double logits = (double) m->win_rows * (double) g.n_vocab * 4.0 +
+                              (double) kernels::row_logprobs_scratch_floats(m->win_rows, g.n_vocab) * 4.0;
+        const double wgemm = (double) (wp + wt + 1) * 4.0 + 2.0 * (double) act_slot(g);
+        const double attn = g.attn_layers() > 0 ? (double) kernels::gqa_decode_scratch_floats(o.max_context, m->win_rows, g.n_head, g.head_dim,
+                                                                                               o.far_window > 0 ? FarTier::kSplits : 0) * 4.0
+                                                : 0.0;
+        basalt::log::info("basalt dense", "%s: decode scratch %.0f MiB (windows of up to %d rows over %lld cells): logits %.0f, window "
+                          "gemm %.0f, attention %.0f, the rest %.0f", o.arch.c_str(), (double) dec_bytes / mib, m->win_rows,
+                          (long long) o.max_context, logits / mib, wgemm / mib, attn / mib, ((double) dec_bytes - logits - wgemm - attn) / mib);
+    }
     const size_t W = kBatch, H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim, KV = (size_t) g.n_kv * g.head_dim;
     WindowScratch& b = m->ws;
     Arena& a = m->dec_arena;
@@ -1012,12 +1041,12 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     b.u = a.take<float>(W * g.n_ff);
     b.h = a.take<float>(W * g.n_ff);
     if (g.attn_layers() > 0)
-        b.attn = a.take<float>(kernels::gqa_decode_scratch_floats(o.max_context, kBatch, g.n_head, g.head_dim,
+        b.attn = a.take<float>(kernels::gqa_decode_scratch_floats(o.max_context, m->win_rows, g.n_head, g.head_dim,
                                                                   o.far_window > 0 ? FarTier::kSplits : 0));
     b.tok = a.take<int32_t>(W);
     b.pos = a.take<int32_t>(W * 3);
     b.cat = a.take<float>(W * 2 * H);
-    b.lp_scratch = a.take<float>(kernels::row_logprobs_scratch_floats(kBatch, g.n_vocab));
+    b.lp_scratch = a.take<float>(kernels::row_logprobs_scratch_floats(m->win_rows, g.n_vocab));
     b.lp = a.take<float>(W * kernels::kLogprobStride);   // a batched drafter step's picks
     if (o.drafter == Drafter::Block) {
         const BlockDrafter& bd = w.dflash;
@@ -1035,7 +1064,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         b.battn = a.take<float>(kernels::gqa_decode_scratch_floats(bd.window + 256, kBatch, bd.n_head, bd.head_dim));
     }
     b.y = a.take<float>(W * g.value_width());
-    b.hl = a.take<float>(W * (size_t) g.n_vocab);
+    b.hl = a.take<float>((size_t) m->win_rows * (size_t) g.n_vocab);
     b.iota = a.take<int32_t>(W);
     b.bounds = a.take<int32_t>(2);
     b.pos0 = a.take<int32_t>(2);
