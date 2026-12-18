@@ -127,4 +127,105 @@ Q4KTileSpot q4k_tile_spot(int64_t row, int64_t col, int64_t cols) {
     return spot;
 }
 
+// ---- Q6_K
+
+namespace {
+constexpr int kQ6Ql = 0, kQ6Qh = 128, kQ6Sc = 192, kQ6D = 208;
+
+// value k (0..255) of a Q6_K block: its 6 bits (0..63)
+int q6_value(const uint8_t* b, int k) {
+    const int n = k / 128, kk = k % 128, part = kk / 32, l = kk % 32;
+    const uint8_t ql = b[kQ6Ql + 64 * n + l + (part & 1) * 32];
+    const uint8_t qh = b[kQ6Qh + 32 * n + l];
+    const int lo = part < 2 ? (ql & 0xF) : (ql >> 4);
+    const int hi = (qh >> (2 * part)) & 3;
+    return lo | (hi << 4);
+}
+void q6_set(uint8_t* b, int k, int v) {
+    const int n = k / 128, kk = k % 128, part = kk / 32, l = kk % 32;
+    uint8_t& ql = b[kQ6Ql + 64 * n + l + (part & 1) * 32];
+    uint8_t& qh = b[kQ6Qh + 32 * n + l];
+    if (part < 2) ql = (uint8_t) ((ql & 0xF0) | (v & 0xF));
+    else ql = (uint8_t) ((ql & 0x0F) | ((v & 0xF) << 4));
+    qh = (uint8_t) ((qh & ~(3 << (2 * part))) | (((v >> 4) & 3) << (2 * part)));
+}
+// lane l's register r (0..7) of segment s: its row in the tile and the column of its value b (0..3) in the super-block
+int q6_row(int l, int r) { return l / 4 + ((r & 1) ? 8 : 0); }
+int q6_col(int s, int l, int r, int b) { return 64 * s + 16 * (r / 2) + 4 * (l % 4) + b; }
+}  // namespace
+
+Q6KTileSizes q6k_tile_sizes(int64_t rows, int64_t cols) {
+    Q6KTileSizes s;
+    s.row_tiles = (rows + kTileRows - 1) / kTileRows;
+    s.supers = cols / kSuper;
+    s.weight_bytes = (size_t) (s.row_tiles * s.supers) * kQ6SuperBytes;
+    s.scale_bytes = (size_t) (s.row_tiles * s.supers) * kQ6ScaleTileBytes;
+    return s;
+}
+
+void q6k_to_tiles(const uint8_t* q6k, int64_t rows, int64_t cols, uint8_t* weights, uint8_t* scales, int64_t tile0, int64_t tile1) {
+    const Q6KTileSizes z = q6k_tile_sizes(rows, cols);
+    const size_t row_bytes = (size_t) z.supers * kQ6KBytes;
+    for (int64_t t = tile0; t < tile1 && t < z.row_tiles; ++t)
+        for (int64_t sb = 0; sb < z.supers; ++sb) {
+            uint8_t* dst = weights + (size_t) (t * z.supers + sb) * kQ6SuperBytes;
+            for (int s = 0; s < 4; ++s)
+                for (int l = 0; l < 32; ++l) {
+                    uint8_t* lo = dst + s * kQ6SegBytes + l * 16;
+                    uint8_t* hi = dst + s * kQ6SegBytes + 512 + l * 8;
+                    for (int i = 0; i < 16; ++i) lo[i] = 0;
+                    for (int i = 0; i < 8; ++i) hi[i] = 0;
+                    for (int r = 0; r < 8; ++r)
+                        for (int b = 0; b < 4; ++b) {
+                            const int64_t row = t * kTileRows + q6_row(l, r);
+                            const int v = row < rows ? q6_value(q6k + (size_t) row * row_bytes + (size_t) sb * kQ6KBytes, q6_col(s, l, r, b)) : 0;
+                            uint8_t& lb = lo[4 * (r % 4) + b];
+                            lb = (uint8_t) (lb | ((v & 0xF) << (r < 4 ? 0 : 4)));
+                            hi[4 * (r / 4) + b] = (uint8_t) (hi[4 * (r / 4) + b] | (((v >> 4) & 3) << (2 * (r % 4))));
+                        }
+                }
+            uint8_t* sd = scales + (size_t) (t * z.supers + sb) * kQ6ScaleTileBytes;
+            for (int r = 0; r < kTileRows; ++r) {
+                uint8_t* o = sd + r * kQ6ScaleRowBytes;
+                const int64_t row = t * kTileRows + r;
+                if (row >= rows) {
+                    std::memset(o, 0, kQ6ScaleRowBytes);
+                    continue;
+                }
+                const uint8_t* b = q6k + (size_t) row * row_bytes + (size_t) sb * kQ6KBytes;
+                std::memcpy(o, b + kQ6D, 2);
+                std::memcpy(o + 2, b + kQ6Sc, 16);
+            }
+        }
+}
+
+void q6k_from_tiles(const uint8_t* weights, const uint8_t* scales, int64_t rows, int64_t cols, uint8_t* q6k) {
+    const Q6KTileSizes z = q6k_tile_sizes(rows, cols);
+    const size_t row_bytes = (size_t) z.supers * kQ6KBytes;
+    for (int64_t row = 0; row < rows; ++row)
+        for (int64_t sb = 0; sb < z.supers; ++sb) {
+            uint8_t* b = q6k + (size_t) row * row_bytes + (size_t) sb * kQ6KBytes;
+            for (int k = 0; k < 256; ++k) q6_set(b, k, q6k_tile_value(weights, scales, row, sb * 256 + k, cols).q);
+            const uint8_t* o = scales + (size_t) ((row / kTileRows) * z.supers + sb) * kQ6ScaleTileBytes + (size_t) (row % kTileRows) * kQ6ScaleRowBytes;
+            std::memcpy(b + kQ6D, o, 2);
+            std::memcpy(b + kQ6Sc, o + 2, 16);
+        }
+}
+
+Q6KTileValue q6k_tile_value(const uint8_t* weights, const uint8_t* scales, int64_t row, int64_t col, int64_t cols) {
+    const int64_t supers = cols / kSuper, t = row / kTileRows, sb = col / kSuper;
+    const int rt = (int) (row % kTileRows), k = (int) (col % kSuper);
+    const int s = k / 64, kb = (k % 64) / 16, q = (k % 16) / 4, b = k % 4;
+    const int r = 2 * kb + (rt >= 8 ? 1 : 0), l = 4 * (rt % 8) + q;
+    const uint8_t* seg = weights + (size_t) (t * supers + sb) * kQ6SuperBytes + (size_t) s * kQ6SegBytes;
+    const uint8_t lb = seg[l * 16 + 4 * (r % 4) + b];
+    const uint8_t hb = seg[512 + l * 8 + 4 * (r / 4) + b];
+    Q6KTileValue v;
+    v.q = ((r < 4 ? lb : lb >> 4) & 0xF) | (((hb >> (2 * (r % 4))) & 3) << 4);
+    const uint8_t* o = scales + (size_t) (t * supers + sb) * kQ6ScaleTileBytes + (size_t) rt * kQ6ScaleRowBytes;
+    std::memcpy(&v.d, o, 2);
+    v.scale = (int8_t) o[2 + k / 16];
+    return v;
+}
+
 }  // namespace basalt::kernels::tiles

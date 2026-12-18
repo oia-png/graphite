@@ -634,7 +634,7 @@ bool Model::ready_products(std::string& err) {
         for (const Linear* l : {&Lp->qkv, &Lp->z, &Lp->out, &Lp->q, &Lp->k, &Lp->v, &Lp->o, &Lp->gate, &Lp->up, &Lp->down})
             if (l->w) ls.push_back(l);
     for (const Linear* l : ls) {
-        if (l->type == kTypeF8 || l->type == kTypeNvfp4Planes || l->type == kTypeQ4KT) continue;   // the window gemm's or the tile product's, not MMQ's
+        if (l->type == kTypeF8 || l->type == kTypeNvfp4Planes || tiled(l->type)) continue;   // the window gemm's or the tile product's, not MMQ's
         if (!prefill::mmq::fits(l->type, l->rows)) {
             err = o.arch + ": the products have no tile for a " + std::to_string(l->rows) + "-row matrix";
             return false;
@@ -854,7 +854,7 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
 // copied to the scratch and rewritten in its slot, its weights first and its scales after them. One workspace and one
 // ticket array serve every product: a stream runs one at a time.
 bool tile_layout(Model& m, std::string& err) {
-    if (!m.o.tile_q4k) return true;
+    if (!m.o.tile_gemm) return true;
     namespace tl = kernels::tiles;
     if (cudaDeviceGetAttribute(&m.tile_sms, cudaDevAttrMultiProcessorCount, m.dev) != cudaSuccess || m.tile_sms <= 0) {
         err = m.o.arch + ": reading the card's multiprocessors failed";
@@ -863,21 +863,22 @@ bool tile_layout(Model& m, std::string& err) {
     size_t ws_bytes = 0, ticket_bytes = 0;
     int tiled = 0;
     auto conv = [&](Linear& l) {
-        if (!l.w || l.type != 12 || l.rows <= 0 || l.cols % 256 != 0) return;
-        const size_t raw = (size_t) l.rows * (size_t) (l.cols / 256) * 144;
-        const tl::Q4KTileSizes ts = tl::q4k_tile_sizes(l.rows, l.cols);
+        const bool q4 = l.type == 12, q6 = l.type == 14;   // GGUF Q4_K, Q6_K
+        if (!l.w || !(q4 || q6) || l.rows <= 0 || l.cols % 256 != 0) return;
+        const size_t raw = (size_t) l.rows * (size_t) (l.cols / 256) * (q4 ? tl::kQ4KBytes : tl::kQ6KBytes);
+        const size_t wbytes = q4 ? tl::q4k_tile_sizes(l.rows, l.cols).weight_bytes : tl::q6k_tile_sizes(l.rows, l.cols).weight_bytes;
+        const tl::Format f = q4 ? tl::Format::Q4K : tl::Format::Q6K;
         m.drafter_tmp = std::max(m.drafter_tmp, raw);
         uint8_t* slot = static_cast<uint8_t*>(const_cast<void*>(l.w));
         const int64_t rows = l.rows, cols = l.cols;
-        const size_t wbytes = ts.weight_bytes;
         m.drafter_steps.push_back([=](void* tmp) {
             if (basalt::core::device_copy(tmp, slot, raw, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
-            return tl::q4k_tiles_on_device(tmp, rows, cols, slot, slot + wbytes, nullptr) && cudaDeviceSynchronize() == cudaSuccess;
+            return tl::tiles_on_device(f, tmp, rows, cols, slot, slot + wbytes, nullptr) && cudaDeviceSynchronize() == cudaSuccess;
         });
-        l.type = kTypeQ4KT;
+        l.type = q4 ? kTypeQ4KT : kTypeQ6KT;
         l.tile_scales = slot + wbytes;
-        ws_bytes = std::max(ws_bytes, tl::q4k_tile_workspace_bytes(rows, cols, m.tile_sms));
-        ticket_bytes = std::max(ticket_bytes, tl::q4k_tile_ticket_bytes(rows));
+        ws_bytes = std::max(ws_bytes, tl::tile_workspace_bytes(rows, cols, m.tile_sms));
+        ticket_bytes = std::max(ticket_bytes, tl::tile_ticket_bytes(rows));
         ++tiled;
     };
     for (Layer& L : m.w.layers)
@@ -900,7 +901,7 @@ bool tile_layout(Model& m, std::string& err) {
         m.owned.push_back(p);
         m.tile_tickets = static_cast<int*>(p);
     }
-    basalt::log::info("basalt dense", "%s: %d Q4_K matrices take the tile format (the tensor cores' int8 products)", m.o.arch.c_str(),
+    basalt::log::info("basalt dense", "%s: %d Q4_K and Q6_K matrices take the tile format (the tensor cores' int8 products)", m.o.arch.c_str(),
                       tiled);
     return true;
 }

@@ -370,8 +370,8 @@ private:
             return false;
         }
         // one allocation for every tensor the stack reads from the card (a Q4_K matrix in the tile format: room for its tiles)
-        tile_q4k_ = core::exp_flag("tile_gemm", 0.0) > 0;
-        o.tile_q4k = tile_q4k_;
+        tile_gemm_ = core::exp_flag("tile_gemm", 0.0) > 0;
+        o.tile_gemm = tile_gemm_;
         uint64_t bytes = 0;
         for (const auto& [name, t] : tensors_)
             if (on_card(name)) bytes += (slot_bytes(t) + 255) & ~(uint64_t) 255;
@@ -582,16 +582,24 @@ private:
         if (t.shape.size() != 2 || !prefill::mmq::supported((int) t.type)) return 0;
         return prefill::mmq::read_past_bytes((int) t.type, (int64_t) t.shape[0]);
     }
-    // Q4_K matrices of the layers in the tile format (--exp tile_gemm=1, docs/design/tile-format.md): the dense stack
+    // Q4_K and Q6_K matrices of the layers in the tile format (--exp tile_gemm=1, docs/design/tile-format.md): the dense stack
     // rewrites them in their slots once the weights have landed, so a slot holds the larger of the two forms
     bool tiled(const TensorInfo& t) const {
-        return tile_q4k_ && t.name.starts_with("blk.") && (int) t.type == 12 && t.shape.size() == 2 && t.shape[0] % 256 == 0;
+        return tile_gemm_ && t.name.starts_with("blk.") && ((int) t.type == 12 || (int) t.type == 14) && t.shape.size() == 2 &&
+               t.shape[0] % 256 == 0;
     }
     uint64_t slot_bytes(const TensorInfo& t) const {
         uint64_t n = tensor_payload_bytes(t) + read_past(t);
         if (tiled(t)) {
-            const kernels::tiles::Q4KTileSizes ts = kernels::tiles::q4k_tile_sizes((int64_t) t.shape[1], (int64_t) t.shape[0]);
-            n = std::max<uint64_t>(n, ts.weight_bytes + ts.scale_bytes);
+            namespace tl = kernels::tiles;
+            const int64_t rows = (int64_t) t.shape[1], cols = (int64_t) t.shape[0];
+            if ((int) t.type == 12) {
+                const tl::Q4KTileSizes ts = tl::q4k_tile_sizes(rows, cols);
+                n = std::max<uint64_t>(n, ts.weight_bytes + ts.scale_bytes);
+            } else {
+                const tl::Q6KTileSizes ts = tl::q6k_tile_sizes(rows, cols);
+                n = std::max<uint64_t>(n, ts.weight_bytes + ts.scale_bytes);
+            }
         }
         return n;
     }
@@ -645,7 +653,7 @@ private:
     std::map<std::string, TensorInfo> tensors_;
     core::LoadPlan reads_;
     int file_ = 0;
-    bool tile_q4k_ = false;
+    bool tile_gemm_ = false;
     uint64_t path_data_ = 0;
     uint8_t* block_ = nullptr;
     uint64_t block_size_ = 0, used_ = 0;

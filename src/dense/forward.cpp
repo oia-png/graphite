@@ -60,11 +60,13 @@ bool on_mmvq(const Model& m, int type, int64_t cols, int T) {
     const bool b32 = type == 2 || type == 6 || type == 7 || type == 8 || type == 20;   // Q4_0 Q5_0 Q5_1 Q8_0 IQ4_NL
     return cols % (b32 ? 32 : type == 42 ? 64 : 256) == 0;
 }
-// the activations in q8_1 blocks: MMVQ's, and the tile product's for every window (kTypeQ4KT)
-bool on_q81(const Model& m, int type, int64_t cols, int T) { return type == kTypeQ4KT || on_mmvq(m, type, cols, T); }
+// the activations in q8_1 blocks: MMVQ's, and the tile product's for every window (kTypeQ4KT, kTypeQ6KT)
+bool on_q81(const Model& m, int type, int64_t cols, int T) { return tiled(type) || on_mmvq(m, type, cols, T); }
 // y [T][rows] = W x on the tensor cores from the tile format, T up to kernels::tiles::kMaxTokens (a window, or a slice)
 void tile_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
-    kernels::tiles::q4k_tile_gemm(l.w, l.tile_scales, l.rows, l.cols, xq, T, y, m.tile_ws, m.tile_tickets, m.tile_sms, s);
+    namespace tl = kernels::tiles;
+    tl::tile_gemm(l.type == kTypeQ4KT ? tl::Format::Q4K : tl::Format::Q6K, l.w, l.tile_scales, l.rows, l.cols, xq, T, y,
+                  m.tile_ws, m.tile_tickets, m.tile_sms, s);
 }
 // the vocabulary rows the block drafter's head scores: the first kDraftVocab when the head is in planes or F8, else all
 int64_t draft_vocab(const Model& m) {
@@ -113,7 +115,7 @@ void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t s) {
     kernels::to_bf16(m.ws.tmp, m.ws.x, (int64_t) T * H, s);
 }
 void mmq_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
-    if (l.type == kTypeQ4KT) {
+    if (tiled(l.type)) {
         tile_run(m, l, xq, y, T, s);
         return;
     }
@@ -225,7 +227,7 @@ void prod_swiglu(Model& m, const Linear& gate, const Linear& up, const float* x,
 // the tensor scale applied
 void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t s) {
     const void* xq = m.cs.xq;
-    if (l.type == kTypeQ4KT) {   // the chunk in slices of the tile product's widest window (chunk_act's q8_1 blocks)
+    if (tiled(l.type)) {   // the chunk in slices of the tile product's widest window (chunk_act's q8_1 blocks)
         constexpr int kSlice = kernels::tiles::kMaxTokens;
         const size_t row_q = (size_t) (l.cols / 32) * 36;
         for (int t0 = 0; t0 < T; t0 += kSlice)
@@ -264,7 +266,7 @@ void chunk_act(Model& m, const float* x, int type, int64_t cols, int T, cudaStre
     ChunkScratch& b = m.cs;
     if (type == kTypeF8) prefill::fp8::quantize(x, T, cols, cols, b.xq, s);
     else if (type == kTypeNvfp4Planes) prefill::fp4_dense::quantize(x, T, cols, cols, b.a4, b.gs, s);
-    else if (type == kTypeQ4KT) {   // the tile product's q8_1 blocks, rows one after another (the quantizer takes 320 at most)
+    else if (tiled(type)) {   // the tile product's q8_1 blocks, rows one after another (the quantizer takes 320 at most)
         const size_t row_q = (size_t) (cols / 32) * 36;
         for (int t0 = 0; t0 < T; t0 += 256)
             kernels::native_quantize_q8_1(x + (size_t) t0 * (size_t) cols, static_cast<uint8_t*>(b.xq) + (size_t) t0 * row_q, (int) cols,

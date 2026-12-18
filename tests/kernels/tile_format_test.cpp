@@ -1,7 +1,9 @@
 // tests/kernels/tile_format_test.cpp - the Q4_K tile format (include/basalt/kernels/tile_format.hpp): random Q4_K
 // matrices rewritten into tiles (in two halves, as threads would split them) and back give the same bytes; every weight
 // read through the tiles dequantizes to the same float as ggml's dequantize_row_q4_K gives; each lane's 16 bytes are the
-// mma.m16n8k32 A fragments (PTX ISA's layout for 8-bit A) of the pair's two blocks; padding rows are zeros.
+// mma.m16n8k32 A fragments (PTX ISA's layout for 8-bit A) of the pair's two blocks; padding rows are zeros. The Q6_K
+// format the same way: round trip, dequantization against ggml's dequantize_row_q6_K's own reading, and each lane's 8
+// registers rebuilt from its 16 low and 8 high bytes are the mma.m16n8k16 A fragments (q - 32 as signed bytes).
 #include "basalt/kernels/tile_format.hpp"
 
 #include <cmath>
@@ -152,6 +154,96 @@ void run(int64_t rows, int64_t cols, std::mt19937& rng) {
             }
 }
 
+// ---- Q6_K
+
+// value k of a Q6_K block as ggml's dequantize_row_q6_K reads it: (6 bits) - 32, and its scale
+int q6k_ref(const uint8_t* b, int k, int* scale) {
+    const int n = k / 128, kk = k % 128, l = kk % 32, part = kk / 32;
+    const uint8_t* ql = b + 64 * n;
+    const uint8_t* qh = b + 128 + 32 * n;
+    const int8_t* sc = (const int8_t*) (b + 192) + 8 * n;
+    int q = 0;
+    switch (part) {
+    case 0: q = (ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4); break;
+    case 1: q = (ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4); break;
+    case 2: q = (ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4); break;
+    default: q = (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4); break;
+    }
+    *scale = sc[l / 16 + 2 * part];
+    return q - 32;
+}
+
+void run_q6(int64_t rows, int64_t cols, std::mt19937& rng) {
+    const int64_t supers = cols / tf::kSuper;
+    std::vector<uint8_t> q6((size_t) (rows * supers) * tf::kQ6KBytes);
+    for (auto& b : q6) b = (uint8_t) rng();
+    // finite d: a random FP16 of exponent 1..29
+    for (int64_t i = 0; i < rows * supers; ++i) {
+        uint8_t* b = q6.data() + (size_t) i * tf::kQ6KBytes;
+        const uint16_t d = (uint16_t) ((rng() & 0x83FF) | ((1 + rng() % 29) << 10));
+        std::memcpy(b + 208, &d, 2);
+    }
+    const tf::Q6KTileSizes z = tf::q6k_tile_sizes(rows, cols);
+    std::vector<uint8_t> w(z.weight_bytes, 0xAB), sc(z.scale_bytes, 0xCD);
+    const int64_t half = z.row_tiles / 2;
+    tf::q6k_to_tiles(q6.data(), rows, cols, w.data(), sc.data(), 0, half);
+    tf::q6k_to_tiles(q6.data(), rows, cols, w.data(), sc.data(), half, z.row_tiles);
+    std::vector<uint8_t> back(q6.size(), 0);
+    tf::q6k_from_tiles(w.data(), sc.data(), rows, cols, back.data());
+    check(back == q6, "q6 round trip", rows, cols);
+    // every weight through the tiles equals ggml's reading
+    for (int64_t row = 0; row < rows; ++row)
+        for (int64_t col = 0; col < cols; ++col) {
+            const uint8_t* b = q6.data() + (size_t) (row * supers + col / tf::kSuper) * tf::kQ6KBytes;
+            int scale = 0;
+            const int ref = q6k_ref(b, (int) (col % tf::kSuper), &scale);
+            const tf::Q6KTileValue v = tf::q6k_tile_value(w.data(), sc.data(), row, col, cols);
+            uint16_t d = 0;
+            std::memcpy(&d, b + 208, 2);
+            const float want = half_to_float(d) * (float) scale * (float) ref;
+            const float got = half_to_float(v.d) * (float) v.scale * (float) (v.q - 32);
+            check(v.q - 32 == ref && v.scale == scale && v.d == d && got == want, "q6 value", row, col, v.q);
+        }
+    // each lane's registers rebuilt as a kernel would are the m16n8k16 A fragments: register 2kb row g, 2kb+1 row g+8,
+    // byte b at column 16kb + 4q + b of the segment
+    for (int64_t t = 0; t < z.row_tiles; ++t)
+        for (int64_t sb = 0; sb < supers; ++sb)
+            for (int s = 0; s < 4; ++s) {
+                const uint8_t* seg = w.data() + (size_t) (t * supers + sb) * tf::kQ6SuperBytes + (size_t) s * tf::kQ6SegBytes;
+                for (int l = 0; l < 32; ++l) {
+                    uint32_t lo[4], hi[2];
+                    std::memcpy(lo, seg + l * 16, 16);
+                    std::memcpy(hi, seg + 512 + l * 8, 8);
+                    for (int i = 0; i < 8; ++i) {
+                        const uint32_t nib = (i < 4 ? lo[i] : lo[i - 4] >> 4) & 0x0F0F0F0Fu;
+                        const uint32_t top = ((hi[i / 4] >> (2 * (i % 4))) & 0x03030303u) << 4;
+                        const uint32_t reg = (((nib | top) | 0x80808080u) - 0x20202020u) ^ 0x80808080u;   // q - 32 per byte
+                        const int g = l / 4, q = l % 4, kb = i / 2;
+                        const int64_t row = t * tf::kTileRows + g + (i % 2 ? 8 : 0);
+                        for (int b = 0; b < 4; ++b) {
+                            const int8_t got = (int8_t) (reg >> (8 * b));
+                            const int64_t col = sb * tf::kSuper + 64 * s + 16 * kb + 4 * q + b;
+                            int scale = 0;
+                            const int want = row < rows ? q6k_ref(q6.data() + (size_t) (row * supers + sb) * tf::kQ6KBytes,
+                                                                  (int) (col % tf::kSuper), &scale)
+                                                        : -32;
+                            check(got == want, "q6 A fragment", row, col, got);
+                        }
+                    }
+                }
+            }
+    // padding rows: zero scales (their d is 0, so they add nothing)
+    for (int64_t t = 0; t < z.row_tiles; ++t)
+        for (int64_t sb = 0; sb < supers; ++sb)
+            for (int r = 0; r < tf::kTileRows; ++r) {
+                if (t * tf::kTileRows + r < rows) continue;
+                const uint8_t* o = sc.data() + (size_t) (t * supers + sb) * tf::kQ6ScaleTileBytes + (size_t) r * tf::kQ6ScaleRowBytes;
+                bool zero = true;
+                for (int i = 0; i < tf::kQ6ScaleRowBytes; ++i) zero = zero && o[i] == 0;
+                check(zero, "q6 padding row scales", t, sb, r);
+            }
+}
+
 }  // namespace
 
 int main() {
@@ -162,6 +254,13 @@ int main() {
         run(sh[0], sh[1], rng);
         ++n;
     }
+    for (const auto& sh : shapes) {
+        run_q6(sh[0], sh[1], rng);
+        ++n;
+    }
+    const tf::Q6KTileSizes s6 = tf::q6k_tile_sizes(4096, 4096);
+    const double bits6 = 8.0 * (double) (s6.weight_bytes + s6.scale_bytes) / (4096.0 * 4096.0);
+    check(std::fabs(bits6 - 6.5625) < 1e-9, "6.5625 bits a weight");
     // the size: 4.625 bits a weight (the padded rows aside)
     const tf::Q4KTileSizes s = tf::q4k_tile_sizes(4096, 4096);
     const double bits = 8.0 * (double) (s.weight_bytes + s.scale_bytes) / (4096.0 * 4096.0);
@@ -170,6 +269,6 @@ int main() {
         std::printf("tile_format_test: %d failures\n", failures);
         return 1;
     }
-    std::printf("tile_format_test: %d shapes, round trip, dequantization, A fragments and padding all PASS (%.3f bits a weight)\n", n, bits);
+    std::printf("tile_format_test: %d shapes, round trip, dequantization, A fragments and padding all PASS (Q4_K %.3f bits a weight, Q6_K %.4f)\n", n, bits, bits6);
     return 0;
 }

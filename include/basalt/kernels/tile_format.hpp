@@ -62,4 +62,35 @@ struct Q4KTileSpot {
 };
 Q4KTileSpot q4k_tile_spot(int64_t row, int64_t col, int64_t cols);
 
+// ---- Q6_K (ggml's block_q6_K: 128 bytes of low nibbles, 64 of high 2 bits, 16 int8 scales, FP16 d: 210 bytes a
+// super-block), for the 8-bit integer mma.m16n8k16: one block of 16 values is one Q6_K scale group, its weights
+// q - 32 (-32..31) exact as signed bytes. A row tile's super-block takes 3072 bytes of weights in 4 segments of 64
+// values, each 512 bytes of low nibbles (32 lanes x 16) then 256 of high bits (32 lanes x 8). Lane l (g = l / 4,
+// q = l % 4) holds in a segment the A fragments of its 4 blocks kb: register R(2 kb) the 4 values of row g at
+// columns 16 kb + 4q .. + 3, R(2 kb + 1) those of row g + 8. Its 16 low bytes are 4 words, word i holding R(i)'s low
+// nibbles in its low nibbles and R(i + 4)'s in its high ones; its 8 high bytes 2 words, word h holding in byte b bits
+// 2r, 2r + 1 the high bits of value b of R(4h + r). R = ((lo | hi << 4) per byte) - 32 per byte.
+// Scales: for each row tile and super-block, 16 rows x 18 bytes: the row's d (FP16 as stored), its 16 int8 scales.
+// 6.5625 bits a weight: Q6_K's own size.
+constexpr int kQ6KBytes = 210;
+constexpr int kQ6SegBytes = 768;                       ///< 64 values of a row tile: 512 low + 256 high
+constexpr int kQ6SuperBytes = 4 * kQ6SegBytes;         ///< 3072
+constexpr int kQ6ScaleRowBytes = 18;
+constexpr int kQ6ScaleTileBytes = kTileRows * kQ6ScaleRowBytes;   ///< 288
+
+struct Q6KTileSizes {
+    int64_t row_tiles = 0, supers = 0;
+    size_t weight_bytes = 0, scale_bytes = 0;
+};
+Q6KTileSizes q6k_tile_sizes(int64_t rows, int64_t cols);
+void q6k_to_tiles(const uint8_t* q6k, int64_t rows, int64_t cols, uint8_t* weights, uint8_t* scales, int64_t tile0, int64_t tile1);
+void q6k_from_tiles(const uint8_t* weights, const uint8_t* scales, int64_t rows, int64_t cols, uint8_t* q6k);
+/// Weight (row, col)'s 6-bit value read back through the tile arrays (0..63, before the - 32), and its row's d and scale.
+struct Q6KTileValue {
+    int q = 0;
+    uint16_t d = 0;
+    int8_t scale = 0;
+};
+Q6KTileValue q6k_tile_value(const uint8_t* weights, const uint8_t* scales, int64_t row, int64_t col, int64_t cols);
+
 }  // namespace basalt::kernels::tiles
