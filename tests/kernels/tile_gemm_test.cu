@@ -2,8 +2,9 @@
 //
 //   tile_gemm_test          correctness: random Q4_K matrices and activations (Q8_1 from native_quantize_q8_1);
 //                           every output against a float64 sum of the same integers and scales; every token's output
-//                           in windows of 2..32 bit for bit its output alone; MMVQ's output beside it (informational)
-//   tile_gemm_test --bench  GB/s of the tile product (1, 8, 16, 32 tokens) and of MMVQ (1, 8) on the matrices of
+//                           in windows of 2..128 bit for bit its output alone; the card's repacker byte for byte the
+//                           CPU converter's tiles; MMVQ's output beside it (informational)
+//   tile_gemm_test --bench  GB/s of the tile product (1 to 128 tokens) and of MMVQ (1, 8) on the matrices of
 //                           Qwen3-8B and Llama-3.2-3B, against a read-only kernel's GB/s (the card's ceiling); each
 //                           matrix cycles through copies larger than the L2 so its bytes come from memory
 #include "basalt/kernels/native_mmvq.hpp"
@@ -157,28 +158,51 @@ void correctness(int64_t rows, int64_t cols, std::mt19937& rng) {
     std::vector<uint8_t> xq(xq_bytes);
     CK(cudaMemcpy(xq.data(), d.xq, xq_bytes, cudaMemcpyDeviceToHost));
 
-    // 1. against float64, 32 tokens
-    check(tf::q4k_tile_gemm(d.w, d.s, rows, cols, d.xq, 32, d.y, d.ws, d.tickets, sms, g_st), "launch");
+    // 0. the card's repacker gives the CPU converter's bytes
+    {
+        void *dw = nullptr, *ds = nullptr;
+        CK(cudaMalloc(&dw, wt.size()));
+        CK(cudaMalloc(&ds, st.size()));
+        check(tf::q4k_tiles_on_device(d.raw, rows, cols, dw, ds, g_st), "repack launch");
+        CK(cudaStreamSynchronize(g_st));
+        std::vector<uint8_t> w2(wt.size()), s2(st.size());
+        CK(cudaMemcpy(w2.data(), dw, w2.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(s2.data(), ds, s2.size(), cudaMemcpyDeviceToHost));
+        check(w2 == wt && s2 == st, "card repacker equals the CPU converter", (double) rows, (double) cols);
+        cudaFree(dw);
+        cudaFree(ds);
+    }
+
+    // 1. against float64 (128 tokens on small matrices, 32 on large ones: the reference runs on the CPU)
+    const int RT = rows * cols <= ((int64_t) 4 << 20) ? 128 : 32;
+    check(tf::q4k_tile_gemm(d.w, d.s, rows, cols, d.xq, RT, d.y, d.ws, d.tickets, sms, g_st), "launch");
     CK(cudaStreamSynchronize(g_st));
-    std::vector<float> y((size_t) 32 * (size_t) rows);
+    std::vector<float> y((size_t) RT * (size_t) rows);
     CK(cudaMemcpy(y.data(), d.y, y.size() * 4, cudaMemcpyDeviceToHost));
-    const std::vector<double> ref = reference(raw, rows, cols, xq, 32);
+    const std::vector<double> ref = reference(raw, rows, cols, xq, RT);
     double scale = 0.0, worst = 0.0;
     for (const double v : ref) scale = std::max(scale, std::fabs(v));
     for (size_t i = 0; i < y.size(); ++i) worst = std::max(worst, std::fabs((double) y[i] - ref[i]));
-    check(worst <= 2e-5 * scale + 1e-6, "against float64", worst, scale);
+    check(worst <= 2e-5 * scale + 1e-6, "a window against float64", worst, scale);
+    std::vector<float> wide((size_t) tf::kMaxTokens * (size_t) rows);   // every token in the widest window
+    check(tf::q4k_tile_gemm(d.w, d.s, rows, cols, d.xq, tf::kMaxTokens, d.y, d.ws, d.tickets, sms, g_st), "launch, 128");
+    CK(cudaMemcpy(wide.data(), d.y, wide.size() * 4, cudaMemcpyDeviceToHost));
 
     // 2. a token alone gives the bits it gets in any window
-    std::vector<float> alone((size_t) 32 * (size_t) rows);
-    for (int t = 0; t < 32; ++t) {
+    std::vector<float> alone((size_t) tf::kMaxTokens * (size_t) rows);
+    for (int t = 0; t < tf::kMaxTokens; ++t) {
         const void* xt = static_cast<const uint8_t*>(d.xq) + (size_t) t * (size_t) (cols / 32) * 36;
         check(tf::q4k_tile_gemm(d.w, d.s, rows, cols, xt, 1, d.y1, d.ws, d.tickets, sms, g_st), "launch, 1 token", t);
         CK(cudaGetLastError());
         CK(cudaMemcpy(alone.data() + (size_t) t * (size_t) rows, d.y1, (size_t) rows * 4, cudaMemcpyDeviceToHost));
     }
+    double worst_narrow = 0.0;   // every token alone against float64
+    for (size_t i = 0; i < ref.size(); ++i) worst_narrow = std::max(worst_narrow, std::fabs((double) alone[i] - ref[i]));
+    check(worst_narrow <= 2e-5 * scale + 1e-6, "tokens alone against float64", worst_narrow, scale);
     int windows_equal = 0;
-    for (const int T : {2, 3, 7, 8, 9, 15, 16, 17, 24, 31, 32}) {
-        CK(cudaMemsetAsync(d.y, 0xFF, (size_t) 32 * (size_t) rows * 4, g_st));   // no earlier answer may pass for this one
+    const int widths[] = {2, 3, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 40, 63, 64, 65, 100, 127, 128};
+    for (const int T : widths) {
+        CK(cudaMemsetAsync(d.y, 0xFF, (size_t) tf::kMaxTokens * (size_t) rows * 4, g_st));   // no earlier answer may pass
         check(tf::q4k_tile_gemm(d.w, d.s, rows, cols, d.xq, T, d.y, d.ws, d.tickets, sms, g_st), "launch, window", T);
         CK(cudaGetLastError());
         std::vector<float> yw((size_t) T * (size_t) rows);
@@ -195,8 +219,8 @@ void correctness(int64_t rows, int64_t cols, std::mt19937& rng) {
     CK(cudaMemcpy(ym.data(), d.y1, ym.size() * 4, cudaMemcpyDeviceToHost));
     double mm = 0.0;
     for (size_t i = 0; i < ym.size(); ++i) mm = std::max(mm, std::fabs((double) ym[i] - ref[i]));
-    std::printf("  %5lld x %5lld  split %d: max |tile - f64| %.3g, |mmvq - f64| %.3g (of %.3g); %d/11 windows bit-equal\n",
-                (long long) rows, (long long) cols, tf::q4k_tile_ksplit(rows, cols, sms), worst, mm, scale, windows_equal);
+    std::printf("  %5lld x %5lld  split %d: max |window - f64| %.3g, |alone - f64| %.3g, |mmvq - f64| %.3g (of %.3g); %d/19 windows bit-equal\n",
+                (long long) rows, (long long) cols, tf::q4k_tile_ksplit(rows, cols, sms), worst, worst_narrow, mm, scale, windows_equal);
     for (void* p : {d.raw, d.w, d.s, d.x, d.xq, (void*) d.y, (void*) d.y1, (void*) d.ws, (void*) d.tickets}) cudaFree(p);
 }
 
@@ -252,19 +276,19 @@ void bench(const char* name, int64_t rows, int64_t cols, double ceil_gbs, std::m
         CK(cudaMemcpy(cw[c], wt.data(), wt.size(), cudaMemcpyHostToDevice));
         CK(cudaMemcpy(cs[c], st.data(), st.size(), cudaMemcpyHostToDevice));
     }
-    std::vector<float> x((size_t) 32 * (size_t) cols, 0.5f);
+    std::vector<float> x((size_t) tf::kMaxTokens * (size_t) cols, 0.5f);
     float *dx = nullptr, *dy = nullptr, *ws = nullptr;
     void* xq = nullptr;
     int* tickets = nullptr;
     CK(cudaMalloc(&dx, x.size() * 4));
-    CK(cudaMalloc(&xq, (size_t) 32 * (size_t) (cols / 32) * 36));
-    CK(cudaMalloc(&dy, (size_t) 32 * (size_t) rows * 4));
+    CK(cudaMalloc(&xq, (size_t) tf::kMaxTokens * (size_t) (cols / 32) * 36));
+    CK(cudaMalloc(&dy, (size_t) tf::kMaxTokens * (size_t) rows * 4));
     const size_t wsb = tf::q4k_tile_workspace_bytes(rows, cols, sms);
     if (wsb) CK(cudaMalloc(&ws, wsb));
     CK(cudaMalloc(&tickets, tf::q4k_tile_ticket_bytes(rows)));
     CK(cudaMemset(tickets, 0, tf::q4k_tile_ticket_bytes(rows)));
     CK(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
-    basalt::kernels::native_quantize_q8_1(dx, xq, (int) cols, 32, g_st);
+    basalt::kernels::native_quantize_q8_1(dx, xq, (int) cols, tf::kMaxTokens, g_st);
     cudaEvent_t a, b;
     cudaEventCreate(&a);
     cudaEventCreate(&b);
@@ -285,7 +309,7 @@ void bench(const char* name, int64_t rows, int64_t cols, double ceil_gbs, std::m
         const double gbs = (double) raw.size() / (us * 1e-6) / 1e9;
         std::printf(" mmvq%-2d %6.1f us %5.0f GB/s %3.0f%% |", T, us, gbs, 100 * gbs / ceil_gbs);
     }
-    for (const int T : {1, 8, 16, 32}) {
+    for (const int T : {1, 8, 16, 32, 64, 128}) {
         const double us = time_us([&](int c) { tf::q4k_tile_gemm(cw[c], cs[c], rows, cols, xq, T, dy, ws, tickets, sms, g_st); });
         const double gbs = (double) tile_bytes / (us * 1e-6) / 1e9;
         std::printf(" tile%-2d %6.1f us %5.0f GB/s %3.0f%% |", T, us, gbs, 100 * gbs / ceil_gbs);

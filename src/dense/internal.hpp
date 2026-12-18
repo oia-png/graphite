@@ -35,6 +35,7 @@ constexpr size_t kChunkHeadroom = 256ull << 20;   // device memory a cut-down ch
 constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: the most its plan picks for a full chunk
 constexpr int kTypeF8 = 44;       // F8_E4M3 projections (Linear::type)
 constexpr int kTypeQ8P = 108;     // Q8_0 in planes (window_gemm Format::Q8), made at load for the decode window
+constexpr int kTypeQ4KT = 109;    // Q4_K in the tile format (kernels/tile_format.hpp), made at load for the tile product
 constexpr int kTypeNvfp4Planes = 45;   // NVFP4_PLANES matrices (Linear::type, nvfp4_planes.hpp)
 
 /// The priority of every stream a decode window runs on: the lowest. A prompt chunk read beside windows (pre_stream, the
@@ -220,6 +221,9 @@ public:
     BlockDrafter bd_dec;                         // the block drafter as decode windows run it (its products in Q8 planes)
     Linear mtp_head;                             // the MTP drafter's head rows (mtp_vocab) as NVFP4 planes, when made (w null: none)
     std::vector<void*> owned;                    // device buffers the model allocated (Q8 plane copies, a wider workspace)
+    float* tile_ws = nullptr;                    // the tile products' split-K sums (one product at a time on a stream)
+    int* tile_tickets = nullptr;                 // and their tickets (zero between products)
+    int tile_sms = 0;                            // the card's multiprocessors, the split's input (the same every call)
     std::vector<std::function<bool(void*)>> drafter_steps;   // bd_dec's forms, made once the weights have landed (attach_drafter)
     size_t drafter_tmp = 0;                      // the scratch they go through
     void* enc_arena = nullptr;

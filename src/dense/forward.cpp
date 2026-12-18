@@ -9,6 +9,8 @@
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/tile_format.hpp"
+#include "basalt/kernels/tile_gemm.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -58,6 +60,12 @@ bool on_mmvq(const Model& m, int type, int64_t cols, int T) {
     const bool b32 = type == 2 || type == 6 || type == 7 || type == 8 || type == 20;   // Q4_0 Q5_0 Q5_1 Q8_0 IQ4_NL
     return cols % (b32 ? 32 : type == 42 ? 64 : 256) == 0;
 }
+// the activations in q8_1 blocks: MMVQ's, and the tile product's for every window (kTypeQ4KT)
+bool on_q81(const Model& m, int type, int64_t cols, int T) { return type == kTypeQ4KT || on_mmvq(m, type, cols, T); }
+// y [T][rows] = W x on the tensor cores from the tile format, T up to kernels::tiles::kMaxTokens (a window, or a slice)
+void tile_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
+    kernels::tiles::q4k_tile_gemm(l.w, l.tile_scales, l.rows, l.cols, xq, T, y, m.tile_ws, m.tile_tickets, m.tile_sms, s);
+}
 // the vocabulary rows the block drafter's head scores: the first kDraftVocab when the head is in planes or F8, else all
 int64_t draft_vocab(const Model& m) {
     const Linear& hd = m.w.head;
@@ -70,7 +78,7 @@ const void* wact(Model& m, const float* x, int type, int64_t cols, int T, cudaSt
         wg::pack(x, cols, cols, T, m.ws.xq, s);
         return m.ws.xq;
     }
-    if (on_mmvq(m, type, cols, T)) kernels::native_quantize_q8_1(x, m.ws.x8, (int) cols, T, s);
+    if (on_q81(m, type, cols, T)) kernels::native_quantize_q8_1(x, m.ws.x8, (int) cols, T, s);
     else prefill::mmq::quantize(x, nullptr, m.ws.x8, type, cols, cols, mmq_tile(T), s);
     return m.ws.x8;
 }
@@ -91,7 +99,7 @@ const void* wnorm(Model& m, const uint16_t* x, const float* w, float* xn, int ty
         wg::norm_pack(x, w, eps, cols, T, m.ws.xq, xn, s);
         return m.ws.xq;
     }
-    if (on_mmvq(m, type, cols, T)) {
+    if (on_q81(m, type, cols, T)) {
         kernels::native_rms_norm_quantize_q8_1(x, w, eps, xn, m.ws.x8, (int) cols, T, s);
         return m.ws.x8;
     }
@@ -105,6 +113,10 @@ void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t s) {
     kernels::to_bf16(m.ws.tmp, m.ws.x, (int64_t) T * H, s);
 }
 void mmq_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
+    if (l.type == kTypeQ4KT) {
+        tile_run(m, l, xq, y, T, s);
+        return;
+    }
     if (on_mmvq(m, l.type, l.cols, T)) {   // rows [T][l.rows], as MMQ's ld_dst = l.rows
         kernels::native_mmvq(l.type, l.w, xq, y, (int) l.cols, (int) l.rows, T, s);
         return;
@@ -213,6 +225,14 @@ void prod_swiglu(Model& m, const Linear& gate, const Linear& up, const float* x,
 // the tensor scale applied
 void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t s) {
     const void* xq = m.cs.xq;
+    if (l.type == kTypeQ4KT) {   // the chunk in slices of the tile product's widest window (chunk_act's q8_1 blocks)
+        constexpr int kSlice = kernels::tiles::kMaxTokens;
+        const size_t row_q = (size_t) (l.cols / 32) * 36;
+        for (int t0 = 0; t0 < T; t0 += kSlice)
+            tile_run(m, l, static_cast<const uint8_t*>(xq) + (size_t) t0 * row_q, y + (size_t) t0 * (size_t) l.rows,
+                     std::min(kSlice, T - t0), s);
+        return;
+    }
     if (l.type == kTypeF8) {
         prefill::fp8::gemm((const uint8_t*) l.w, l.rows, l.cols, l.scale, xq, T, y, l.rows, prefill::fp8::Epilogue::Store, s);
         return;
@@ -244,6 +264,12 @@ void chunk_act(Model& m, const float* x, int type, int64_t cols, int T, cudaStre
     ChunkScratch& b = m.cs;
     if (type == kTypeF8) prefill::fp8::quantize(x, T, cols, cols, b.xq, s);
     else if (type == kTypeNvfp4Planes) prefill::fp4_dense::quantize(x, T, cols, cols, b.a4, b.gs, s);
+    else if (type == kTypeQ4KT) {   // the tile product's q8_1 blocks, rows one after another (the quantizer takes 320 at most)
+        const size_t row_q = (size_t) (cols / 32) * 36;
+        for (int t0 = 0; t0 < T; t0 += 256)
+            kernels::native_quantize_q8_1(x + (size_t) t0 * (size_t) cols, static_cast<uint8_t*>(b.xq) + (size_t) t0 * row_q, (int) cols,
+                                          std::min(256, T - t0), s);
+    }
     else prefill::mmq::quantize(x, nullptr, b.xq, type, cols, cols, T, s);
 }
 

@@ -13,6 +13,8 @@
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/tile_format.hpp"
+#include "basalt/kernels/tile_gemm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 #include "basalt/vision/mmproj.hpp"
@@ -632,7 +634,7 @@ bool Model::ready_products(std::string& err) {
         for (const Linear* l : {&Lp->qkv, &Lp->z, &Lp->out, &Lp->q, &Lp->k, &Lp->v, &Lp->o, &Lp->gate, &Lp->up, &Lp->down})
             if (l->w) ls.push_back(l);
     for (const Linear* l : ls) {
-        if (l->type == kTypeF8 || l->type == kTypeNvfp4Planes) continue;   // the window gemm's, not MMQ's
+        if (l->type == kTypeF8 || l->type == kTypeNvfp4Planes || l->type == kTypeQ4KT) continue;   // the window gemm's or the tile product's, not MMQ's
         if (!prefill::mmq::fits(l->type, l->rows)) {
             err = o.arch + ": the products have no tile for a " + std::to_string(l->rows) + "-row matrix";
             return false;
@@ -829,6 +831,62 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
     basalt::log::info("basalt dense", "KV pool: %.2f GiB for the running slots' own buffers (%.0f MiB each at least) and cells, %lld positions in all (%.1f KiB each)",
                       (double) budget / 1073741824.0, (double) m.last_fixed / 1048576.0,
                       (long long) (budget / std::max<uint64_t>(pos_bytes, 1)), (double) pos_bytes / 1024.0);
+    return true;
+}
+
+// Q4_K products in the tile format (docs/design/tile-format.md, Options::tile_q4k): the loader gave each Q4_K matrix of the
+// layers a slot its tiles fit; once the weights have landed (attach_drafter, after the adapter's own reordering), each is
+// copied to the scratch and rewritten in its slot, its weights first and its scales after them. One workspace and one
+// ticket array serve every product: a stream runs one at a time.
+bool tile_layout(Model& m, std::string& err) {
+    if (!m.o.tile_q4k) return true;
+    namespace tl = kernels::tiles;
+    if (cudaDeviceGetAttribute(&m.tile_sms, cudaDevAttrMultiProcessorCount, m.dev) != cudaSuccess || m.tile_sms <= 0) {
+        err = m.o.arch + ": reading the card's multiprocessors failed";
+        return false;
+    }
+    size_t ws_bytes = 0, ticket_bytes = 0;
+    int tiled = 0;
+    auto conv = [&](Linear& l) {
+        if (!l.w || l.type != 12 || l.rows <= 0 || l.cols % 256 != 0) return;
+        const size_t raw = (size_t) l.rows * (size_t) (l.cols / 256) * 144;
+        const tl::Q4KTileSizes ts = tl::q4k_tile_sizes(l.rows, l.cols);
+        m.drafter_tmp = std::max(m.drafter_tmp, raw);
+        uint8_t* slot = static_cast<uint8_t*>(const_cast<void*>(l.w));
+        const int64_t rows = l.rows, cols = l.cols;
+        const size_t wbytes = ts.weight_bytes;
+        m.drafter_steps.push_back([=](void* tmp) {
+            if (basalt::core::device_copy(tmp, slot, raw, cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
+            return tl::q4k_tiles_on_device(tmp, rows, cols, slot, slot + wbytes, nullptr) && cudaDeviceSynchronize() == cudaSuccess;
+        });
+        l.type = kTypeQ4KT;
+        l.tile_scales = slot + wbytes;
+        ws_bytes = std::max(ws_bytes, tl::q4k_tile_workspace_bytes(rows, cols, m.tile_sms));
+        ticket_bytes = std::max(ticket_bytes, tl::q4k_tile_ticket_bytes(rows));
+        ++tiled;
+    };
+    for (Layer& L : m.w.layers)
+        for (Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) conv(*l);
+    if (ws_bytes > 0) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, ws_bytes) != cudaSuccess) {
+            err = m.o.arch + ": out of device memory for the tile products' workspace";
+            return false;
+        }
+        m.owned.push_back(p);
+        m.tile_ws = static_cast<float*>(p);
+    }
+    if (ticket_bytes > 0) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, ticket_bytes) != cudaSuccess || cudaMemset(p, 0, ticket_bytes) != cudaSuccess) {
+            err = m.o.arch + ": out of device memory for the tile products' tickets";
+            return false;
+        }
+        m.owned.push_back(p);
+        m.tile_tickets = static_cast<int*>(p);
+    }
+    basalt::log::info("basalt dense", "%s: %d Q4_K matrices take the tile format (the tensor cores' int8 products)", m.o.arch.c_str(),
+                      tiled);
     return true;
 }
 
@@ -1034,7 +1092,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         m->kv8.ks = (uint16_t*) (m->kv8.v + cells);
         m->kv8.vs = m->kv8.ks + cells / 64;
     }
-    if (!decode_drafter(*m, err) || !decode_planes(*m, err)) return nullptr;
+    if (!tile_layout(*m, err) || !decode_drafter(*m, err) || !decode_planes(*m, err)) return nullptr;
     if (!m->ready_products(err) || cudaDeviceSynchronize() != cudaSuccess) {
         if (err.empty()) err = o.arch + ": readying the products failed";
         return nullptr;

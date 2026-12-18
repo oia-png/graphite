@@ -10,7 +10,8 @@
 //     warp's 2048 bytes of weights (4 pairs) and 320 of scales, and the window's activations (each token's 8 Q8_1
 //     blocks, 288 bytes), which the 4 warps share; the weights and scales of the first stages go before pdl_wait (they
 //     do not depend on the kernel before), the activations after it;
-//   - while the tensor cores multiply one stage, the next ones are on their way;
+//   - while the tensor cores multiply one stage, the next ones are on their way (3 stages up to 32 tokens, 2 above);
+//   - each token's exact sum of a block's 32 activation integers is counted once a stage, in shared memory;
 //   - each warp's sums are its rows' whole answers for its run of K; with K split, every block writes its run's sums
 //     and the last to finish (a ticket) adds them in block order.
 //
@@ -30,7 +31,6 @@ namespace basalt::kernels::tiles {
 namespace {
 
 constexpr int kWarps = 4;                          // row tiles a block
-constexpr int kStages = 3;
 constexpr int kQ81Bytes = 36;                      // a Q8_1 block: half2 ds, 32 int8
 constexpr int kTileWeights = 4 * kPairBytes;       // a row tile's weights of one super-block: 2048
 constexpr int kActToken = 8 * kQ81Bytes;           // a token's activations of one super-block: 288
@@ -40,7 +40,11 @@ template <int NT> struct StageLayout {
     static constexpr int scales = kWarps * kTileWeights;                 // 8192
     static constexpr int acts = scales + kWarps * kScaleTileBytes;       // 9472
     static constexpr int bytes = acts + 8 * NT * kActToken;              // + 2304 a column tile
+    static constexpr int stages = NT <= 4 ? 3 : 2;                       // 128 tokens: 2 stages of 45 KiB
+    static constexpr int sums = stages * bytes;                          // the stage's exact sums, [token][block] int32
+    static constexpr int smem = sums + 8 * NT * 8 * 4;
     static_assert(acts % 16 == 0 && bytes % 16 == 0, "16-byte copies");
+    static_assert(smem <= 99 * 1024, "an sm_120 block's shared memory");
 };
 
 __device__ __forceinline__ void cp16(void* smem, const void* gmem) {
@@ -99,7 +103,9 @@ __global__ void __launch_bounds__(kWarps * 32) q4k_tile_kernel(const uint8_t* __
     const int64_t ksplit = gridDim.y, ky = blockIdx.y;
     const int64_t pairs = cols / kPair, supers = cols / kSuper, xblocks = cols / 32;
     const int64_t s0 = supers * ky / ksplit, s1 = supers * (ky + 1) / ksplit;   // this block's super-blocks
+    constexpr int kStages = L::stages;
     const auto stage_at = [&](int64_t s) { return smem + ((s - s0) % kStages) * L::bytes; };
+    int* sums = reinterpret_cast<int*>(smem + L::sums);
 
     // the first stages: weights and scales before the wait (constant), activations after it; one group a stage
 #pragma unroll
@@ -129,6 +135,15 @@ __global__ void __launch_bounds__(kWarps * 32) q4k_tile_kernel(const uint8_t* __
         cp_wait<kStages - 1>();
         __syncthreads();   // the activations came through every warp's copies
         const uint8_t* st = stage_at(s);
+        // every token's exact sum of each block's 32 integers, once for the 4 warps
+        for (int i = threadIdx.x; i < tokens * 8; i += kWarps * 32) {
+            const int* v = reinterpret_cast<const int*>(st + L::acts + (i / 8) * kActToken + (i % 8) * kQ81Bytes + 4);
+            int a = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) a = __dp4a(v[k], 0x01010101, a);
+            sums[i] = a;
+        }
+        __syncthreads();
         if (mine) {
             const uint8_t* r0 = st + L::scales + warp * kScaleTileBytes + g * kScaleRowBytes;
             const uint8_t* r1 = r0 + 8 * kScaleRowBytes;
@@ -151,24 +166,18 @@ __global__ void __launch_bounds__(kWarps * 32) q4k_tile_kernel(const uint8_t* __
                         // B: token 8 nt + g, values 4q .. 4q + 3 and 16 + 4q .. 16 + 4q + 3 of block j
                         const int tg = 8 * nt + g;
                         int bv0 = 0, bv1 = 0;
-                        float d8g = 0.0f;
                         if (tg < tokens) {
                             const uint8_t* blk = st + L::acts + tg * kActToken + j * kQ81Bytes;
-                            d8g = __low2float(*reinterpret_cast<const half2*>(blk));
                             bv0 = *reinterpret_cast<const int*>(blk + 4 + 4 * q);
                             bv1 = *reinterpret_cast<const int*>(blk + 4 + 16 + 4 * q);
                         }
                         int d[4];
                         mma_u8s8(a, bv0, bv1, d);
-                        // the token's exact sum of its 32 integers: the group's 4 lanes hold 8 bytes each
-                        int ag = __dp4a(bv0, 0x01010101, __dp4a(bv1, 0x01010101, 0));
-                        ag += __shfl_xor_sync(0xffffffffu, ag, 1);
-                        ag += __shfl_xor_sync(0xffffffffu, ag, 2);
-                        // D's columns are tokens 8 nt + 2q and + 1: their sums and scales from groups 2q and 2q + 1
-                        const int at0 = __shfl_sync(0xffffffffu, ag, 4 * (2 * q));
-                        const int at1 = __shfl_sync(0xffffffffu, ag, 4 * (2 * q + 1));
-                        const float d80 = __shfl_sync(0xffffffffu, d8g, 4 * (2 * q));
-                        const float d81 = __shfl_sync(0xffffffffu, d8g, 4 * (2 * q + 1));
+                        // D's columns are tokens 8 nt + 2q and + 1: their scales and exact sums
+                        const int t0 = 8 * nt + 2 * q, t1 = t0 + 1;
+                        const float d80 = t0 < tokens ? __low2float(*reinterpret_cast<const half2*>(st + L::acts + t0 * kActToken + j * kQ81Bytes)) : 0.0f;
+                        const float d81 = t1 < tokens ? __low2float(*reinterpret_cast<const half2*>(st + L::acts + t1 * kActToken + j * kQ81Bytes)) : 0.0f;
+                        const int at0 = t0 < tokens ? sums[t0 * 8 + j] : 0, at1 = t1 < tokens ? sums[t1 * 8 + j] : 0;
                         acc[nt][0] += d80 * (dsc0 * (float) d[0] - dmn0 * (float) at0);
                         acc[nt][1] += d81 * (dsc0 * (float) d[1] - dmn0 * (float) at1);
                         acc[nt][2] += d80 * (dsc1 * (float) d[2] - dmn1 * (float) at0);
@@ -224,7 +233,7 @@ __global__ void __launch_bounds__(kWarps * 32) q4k_tile_kernel(const uint8_t* __
 template <int NT>
 void launch(dim3 grid, cudaStream_t s, const uint8_t* w, const uint8_t* sc, int64_t rows, int64_t cols, const uint8_t* x,
             int tokens, float* y, float* ws, int* tickets) {
-    const size_t smem = (size_t) kStages * StageLayout<NT>::bytes;
+    const size_t smem = (size_t) StageLayout<NT>::smem;
     // asked for every width: 3 stages of 24 tokens take exactly the 48 KiB a launch gets unasked, and the kernel's own
     // shared int is past it; of 32 tokens, 55 KiB
     static const bool opted =
@@ -250,25 +259,78 @@ size_t q4k_tile_workspace_bytes(int64_t rows, int64_t cols, int sms) {
     return (size_t) k * (size_t) row_tiles * 16 * kMaxTokens * sizeof(float);
 }
 
+namespace {
+// q4k_to_tiles on the card (tile_format.cpp, byte for byte): each output byte of the weights is one Q4_K byte, each
+// row's 20 scale bytes its d and dmin as stored and its 8 scales and minimums unpacked
+__global__ void q4k_repack_kernel(const uint8_t* __restrict__ raw, int64_t rows, int64_t cols, uint8_t* __restrict__ w,
+                                  uint8_t* __restrict__ sc) {
+    const int64_t pairs = cols / kPair, supers = cols / kSuper, row_bytes = supers * kQ4KBytes;
+    const int64_t row_tiles = (rows + kTileRows - 1) / kTileRows;
+    const int64_t nw = row_tiles * pairs * kPairBytes, ns = row_tiles * supers * kTileRows;
+    const int64_t step = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < nw; i += step) {
+        const int64_t tp = i / kPairBytes, t = tp / pairs, p = tp % pairs;
+        const int within = (int) (i % kPairBytes), l = within / 16, j = within % 16;
+        const int64_t row = t * kTileRows + l / 4 + (((j / 4) & 1) ? 8 : 0);
+        const int col = 4 * (l % 4) + (j % 4) + (j >= 8 ? 16 : 0);
+        w[i] = row < rows ? raw[row * row_bytes + (p / 4) * kQ4KBytes + 16 + 32 * (p % 4) + col] : 0;
+    }
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < ns; i += step) {
+        const int64_t ts = i / kTileRows, t = ts / supers, sb = ts % supers;
+        const int r = (int) (i % kTileRows);
+        const int64_t row = t * kTileRows + r;
+        uint8_t* o = sc + ts * kScaleTileBytes + r * kScaleRowBytes;
+        if (row >= rows) {
+            for (int k = 0; k < kScaleRowBytes; ++k) o[k] = 0;
+            continue;
+        }
+        const uint8_t* b = raw + row * row_bytes + sb * kQ4KBytes;
+        for (int k = 0; k < 4; ++k) o[k] = b[k];
+        const uint8_t* q = b + 4;
+        for (int jj = 0; jj < 8; ++jj) {
+            uint8_t s_, m_;
+            if (jj < 4) {
+                s_ = q[jj] & 63;
+                m_ = q[jj + 4] & 63;
+            } else {
+                s_ = (uint8_t) ((q[jj + 4] & 0xF) | ((q[jj - 4] >> 6) << 4));
+                m_ = (uint8_t) ((q[jj + 4] >> 4) | ((q[jj] >> 6) << 4));
+            }
+            o[4 + jj] = s_;
+            o[12 + jj] = m_;
+        }
+    }
+}
+}  // namespace
+
+bool q4k_tiles_on_device(const void* q4k, int64_t rows, int64_t cols, void* weights, void* scales, void* stream) {
+    if (rows < 1 || cols < kSuper || cols % kSuper != 0) return false;
+    q4k_repack_kernel<<<1024, 256, 0, static_cast<cudaStream_t>(stream)>>>(static_cast<const uint8_t*>(q4k), rows, cols,
+                                                                          static_cast<uint8_t*>(weights),
+                                                                          static_cast<uint8_t*>(scales));
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
 size_t q4k_tile_ticket_bytes(int64_t rows) { return (size_t) ((rows + kTileRows - 1) / kTileRows) * sizeof(int); }
 
 bool q4k_tile_gemm(const void* weights, const void* scales, int64_t rows, int64_t cols, const void* x_q8_1, int tokens,
                    float* y, float* workspace, int* tickets, int sms, void* stream) {
     if (tokens < 1 || tokens > kMaxTokens || rows < 1 || cols < kSuper || cols % kSuper != 0) return false;
+    const int64_t row_tiles = (rows + kTileRows - 1) / kTileRows;
     const int ksplit = q4k_tile_ksplit(rows, cols, sms);
     if (ksplit > 1 && (workspace == nullptr || tickets == nullptr)) return false;
-    const int64_t row_tiles = (rows + kTileRows - 1) / kTileRows;
     const dim3 grid((unsigned) ((row_tiles + kWarps - 1) / kWarps), (unsigned) ksplit);
     const auto* w = static_cast<const uint8_t*>(weights);
     const auto* sc = static_cast<const uint8_t*>(scales);
     const auto* x = static_cast<const uint8_t*>(x_q8_1);
     auto s = static_cast<cudaStream_t>(stream);
-    switch ((tokens + 7) / 8) {
-    case 1: launch<1>(grid, s, w, sc, rows, cols, x, tokens, y, workspace, tickets); break;
-    case 2: launch<2>(grid, s, w, sc, rows, cols, x, tokens, y, workspace, tickets); break;
-    case 3: launch<3>(grid, s, w, sc, rows, cols, x, tokens, y, workspace, tickets); break;
-    default: launch<4>(grid, s, w, sc, rows, cols, x, tokens, y, workspace, tickets); break;
-    }
+    const int nt = (tokens + 7) / 8;
+    if (nt == 1) launch<1>(grid, s, w, sc, rows, cols, x, tokens, y, workspace, tickets);
+    else if (nt == 2) launch<2>(grid, s, w, sc, rows, cols, x, tokens, y, workspace, tickets);
+    else if (nt == 3) launch<3>(grid, s, w, sc, rows, cols, x, tokens, y, workspace, tickets);
+    else if (nt == 4) launch<4>(grid, s, w, sc, rows, cols, x, tokens, y, workspace, tickets);
+    else if (nt <= 8) launch<8>(grid, s, w, sc, rows, cols, x, tokens, y, workspace, tickets);
+    else launch<16>(grid, s, w, sc, rows, cols, x, tokens, y, workspace, tickets);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 

@@ -16,7 +16,7 @@
 
 namespace basalt::kernels::tiles {
 
-constexpr int kMaxTokens = 32;   ///< 4 column tiles of the mma's 8
+constexpr int kMaxTokens = 128;   ///< 16 column tiles of the mma's 8: a decode window or a slice of a prompt chunk
 
 /// The split of K across blocks for a matrix of `rows` x `cols` on a card of `sms` multiprocessors (1: none).
 int q4k_tile_ksplit(int64_t rows, int64_t cols, int sms);
@@ -26,10 +26,14 @@ int q4k_tile_ksplit(int64_t rows, int64_t cols, int sms);
 size_t q4k_tile_workspace_bytes(int64_t rows, int64_t cols, int sms);
 size_t q4k_tile_ticket_bytes(int64_t rows);
 
-/// y = W x for `tokens` (1..32) tokens. `weights`, `scales`: the tile arrays (q4k_to_tiles); `x_q8_1`: the Q8_1 blocks;
+/// y = W x for `tokens` (1..128) tokens. `weights`, `scales`: the tile arrays (q4k_to_tiles); `x_q8_1`: the Q8_1 blocks;
 /// `workspace`, `tickets`: as above (may be null when q4k_tile_ksplit is 1). `sms`: the card's multiprocessors (the
 /// same value every call, or the split changes). Returns false when `tokens` or the shapes are out of range.
 bool q4k_tile_gemm(const void* weights, const void* scales, int64_t rows, int64_t cols, const void* x_q8_1, int tokens,
                    float* y, float* workspace, int* tickets, int sms, void* stream);
+
+/// q4k_to_tiles (tile_format.hpp) on the card, byte for byte: the Q4_K matrix `q4k` (device) into the tile arrays
+/// (device, sized by q4k_tile_sizes; they must not overlap `q4k`). False on shapes out of range or a failed launch.
+bool q4k_tiles_on_device(const void* q4k, int64_t rows, int64_t cols, void* weights, void* scales, void* stream);
 
 }  // namespace basalt::kernels::tiles

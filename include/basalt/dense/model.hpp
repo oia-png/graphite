@@ -38,6 +38,7 @@ struct Linear {
     int64_t rows = 0, cols = 0;
     const float* scale = nullptr;
     const float* row_scales = nullptr;
+    const void* tile_scales = nullptr;   ///< a Q4_K matrix in the tile format (kTypeQ4KT): its scale arrays (tile_format.hpp)
 };
 
 struct Layer {
@@ -183,6 +184,9 @@ struct Options {
     /// pool on the card as its conversation grows (core::ElasticArray over the whole context, core::KvPool), so a session
     /// costs its recurrent state and small buffers alone until it holds cells. One card, every cell on it.
     bool kv_pool = false;
+    /// Q4_K products in the tile format on the tensor cores (docs/design/tile-format.md): the loader left every Q4_K matrix
+    /// of the layers room for its tiles, which attach_drafter makes once the weights have landed
+    bool tile_q4k = false;
     /// The layers this card holds and runs, [layer_begin, layer_end) (layer_end 0: to the last); its sessions keep the cells
     /// and recurrent state of those layers only.
     int layer_begin = 0, layer_end = 0;
