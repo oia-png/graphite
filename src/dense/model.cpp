@@ -356,7 +356,7 @@ int64_t resident_cells(int64_t max_context, int64_t kv_resident) {
 uint64_t shared_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
     const uint64_t stage = g.attn_layers() > 0 ? (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * cell_bytes(g, kv) : 0;
     const uint64_t kv8 = g.attn_layers() > 0 && kv == 2 ? (uint64_t) max_context * cell_bytes(g, 1) : 0;
-    return window_bytes(g, BlockDrafter{}, max_context) + chunk_bytes(g, kMinChunk) + stage + kv8 + (512ull << 20);
+    return window_bytes(g, BlockDrafter{}, max_context) + chunk_bytes(g, kMinChunk) + stage + kv8 + kSharedSpare;
 }
 
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
@@ -651,14 +651,19 @@ bool Model::ensure_chunk(std::string& err) {
     // than kChunkHeadroom for the decode windows' graphs, or less than chunk_keep (with the KV pool: the room for one
     // conversation of the whole context, which a small card would otherwise give to a full chunk). The layer and prompt
     // splits size their hand-offs by kChunk.
+    // The room is the free memory before any chunk less the chunk's bytes: under WDDM (Windows) a fresh cudaMalloc may
+    // not show in cudaMemGetInfo until its pages are first touched, so asking after the reserve took a full chunk on an
+    // 8 GB card that then left the KV pool short (Qwen3-8B: 1,097 of 1,784 free MiB).
+    pre_arena.reserve(0);
+    size_t free0 = 0, total0 = 0;
+    const bool known = cudaMemGetInfo(&free0, &total0) == cudaSuccess;
     int rows = kChunk;
     for (;;) {
-        const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
+        const uint64_t need = chunk_bytes(gg, (size_t) rows);
         const bool fixed = split || prompt_split || rows <= kMinChunk;
-        size_t free_b = 0, total_b = 0;
-        if (fits && (fixed || (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-                               free_b >= std::max<uint64_t>(kChunkHeadroom, chunk_keep))))
-            break;
+        const bool room = known && free0 >= need + std::max<uint64_t>(kChunkHeadroom, chunk_keep);
+        const bool fits = (fixed || room) && pre_arena.reserve(need);
+        if (fits) break;
         if (fixed) {
             err = o.arch + ": out of device memory for the prompt workspaces";
             return false;
@@ -666,9 +671,14 @@ bool Model::ensure_chunk(std::string& err) {
         pre_arena.reserve(0);
         rows /= 2;
     }
-    if (rows < kChunk)
-        basalt::log::info("basalt dense", "%s: prompt chunks of %d tokens (the device is short of memory for %d)", o.arch.c_str(),
-                          rows, kChunk);
+    // its pages made resident now, so the KV pool's cudaMemGetInfo after it counts them (WDDM, as above)
+    if (cudaMemset(pre_arena.data(), 0, pre_arena.size()) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        err = o.arch + ": clearing the prompt workspaces failed";
+        return false;
+    }
+    basalt::log::info("basalt dense", "%s: prompt chunks of %d tokens, %llu MiB (%llu MiB free before them, %llu kept beside)",
+                      o.arch.c_str(), rows, (unsigned long long) (pre_arena.size() >> 20), (unsigned long long) (free0 >> 20),
+                      (unsigned long long) (std::max<uint64_t>(kChunkHeadroom, chunk_keep) >> 20));
     chunk = rows;
     const size_t T = (size_t) rows, H = (size_t) gg.n_embd, AQ = (size_t) gg.n_head * gg.head_dim, C = (size_t) gg.conv_channels();
     const size_t VD = (size_t) gg.value_width(), HV = (size_t) gg.gdn_v_heads, KV = (size_t) gg.n_kv * gg.head_dim;
@@ -823,8 +833,13 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
     if (!m.ensure_chunk(err)) return false;
     const uint64_t budget = pool_room(m, reserve);
     if (budget < full) {
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
         err = m.o.arch + ": the KV pool's " + std::to_string(budget >> 20) + " MiB do not hold one conversation of the whole context (" +
-              std::to_string(full >> 20) + " MiB); lower --max-context or --max-running";
+              std::to_string(full >> 20) + " MiB: " + std::to_string((full - far) >> 20) + " of cells and a slot's buffers); " +
+              std::to_string(free_b >> 20) + " MiB free past the decode scratch and the prompt chunk, " +
+              std::to_string(graph_spare(m) >> 20) + " kept for the windows' graphs, " + std::to_string(reserve >> 20) +
+              " reserved; lower --max-context or --max-running";
         return false;
     }
     m.kv_pool.pool.set_budget(budget - far);   // the far tier's pages are allocated beside the pool
@@ -964,11 +979,14 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         err = o.arch + ": out of device memory for the routed experts' scratch";
         return nullptr;
     }
-    if (!m->dec_arena.reserve(window_bytes(g, o.drafter == Drafter::Block ? w.dflash : BlockDrafter{}, o.max_context,
-                                           o.far_window > 0 ? FarTier::kSplits : 0))) {
+    const size_t dec_bytes = window_bytes(g, o.drafter == Drafter::Block ? w.dflash : BlockDrafter{}, o.max_context,
+                                          o.far_window > 0 ? FarTier::kSplits : 0);
+    if (!m->dec_arena.reserve(dec_bytes)) {
         err = o.arch + ": out of device memory for the decode scratch";
         return nullptr;
     }
+    basalt::log::info("basalt dense", "%s: decode scratch %.0f MiB (windows of up to %d rows over %lld cells)", o.arch.c_str(),
+                      (double) dec_bytes / 1048576.0, kBatch, (long long) o.max_context);
     const size_t W = kBatch, H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim, KV = (size_t) g.n_kv * g.head_dim;
     WindowScratch& b = m->ws;
     Arena& a = m->dec_arena;

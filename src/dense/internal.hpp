@@ -59,6 +59,7 @@ public:
     void rewind(size_t mark) { used_ = mark; }
     size_t mark() const { return used_; }
     size_t size() const { return size_; }
+    void* data() const { return base_; }
 private:
     uint8_t* base_ = nullptr;
     size_t size_ = 0, used_ = 0;

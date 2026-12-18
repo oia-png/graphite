@@ -164,8 +164,16 @@ public:
         if (draft_) {   // the draft model's weights ready before the target's sessions make its sessions
             if (!draft_->finish_weights(err) || !dense::attach_drafter(*draft_->model_, err)) return {model::Status::Error, err};
         }
+        // the card's free memory at each step of the attach, in the log: where a small card's room goes
+        const auto free_mib = [] {
+            size_t f = 0, t = 0;
+            core::gpu_mem_info(&f, &t);
+            return (unsigned long long) (f >> 20);
+        };
+        const unsigned long long free_loaded = free_mib();
         if (!finish_weights(err)) return {model::Status::Error, err};
         if (!dense::attach_drafter(*model_, err)) return {model::Status::Error, err};
+        const unsigned long long free_ready = free_mib();
         const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 0) << 20;
         const int slots = draft_ ? 1 : std::max(req.sessions, 1);   // a draft model: one slot (its sessions keep their own cells)
         for (int i = 0; i < slots; ++i) {
@@ -180,6 +188,10 @@ public:
             if (!s) return {model::Status::Error, err};
             sessions.push_back(std::move(s));
         }
+        const unsigned long long free_sessions = free_mib();
+        basalt::log::info("basalt decoder", "%s: VRAM free %llu MiB with the weights loaded, %llu once they are laid out (the "
+                          "embedding's raw copy freed), %llu with %zu session(s) made, before the KV pool and the prompt chunk",
+                          arch_.c_str(), free_loaded, free_ready, free_sessions, sessions.size());
         if (!dense::size_kv_pool(*model_, reserve, err)) return {model::Status::Error, err};
         return {};
     }
@@ -460,10 +472,14 @@ private:
         const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident) +
                                 dense::session_bytes(g, dense::exact_positions(o), false, o.kv_format(), o.kv_resident, 0, 0) +
                                 dense::far_bytes(g, o);
+        // the load's own check: what the session and its scratch take, the reserve, and one spare of 256 MiB (not the
+        // scratch's kSharedSpare as well: the prompt chunk shrinks to the room it finds, and on an 8 GB card the two spares
+        // together refused Qwen3-8B with a draft model where llama.cpp fits it)
         const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 0) << 20;
-        if (need_b + reserve + (256ull << 20) > free_b) {
+        if (need_b - std::min(need_b, dense::kSharedSpare) + reserve + (256ull << 20) > free_b) {
             err = "decoder: a session of " + std::to_string((long long) o.max_context) + " cells needs " +
-                  std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " + std::to_string((unsigned long long) (free_b >> 20)) +
+                  std::to_string((unsigned long long) ((need_b - std::min(need_b, dense::kSharedSpare) + (256ull << 20)) >> 20)) + " MiB, " +
+                  std::to_string((unsigned long long) (free_b >> 20)) +
                   " MiB are free; lower --max-context";
             return false;
         }
