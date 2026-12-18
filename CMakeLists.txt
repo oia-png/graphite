@@ -884,6 +884,7 @@ endif()
 # kernels link `artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
 # reference is the whole point - a kernel checked against another copy of itself proves nothing.
 add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
+                        src/kernels/cuda/tile_gemm.cu src/kernels/tile_format.cpp
                         src/kernels/cuda/expert_plan.cu
                         src/kernels/cuda/sampler.cu
                         src/kernels/cuda/logprobs.cu
@@ -1417,6 +1418,12 @@ target_link_libraries(window_gemm_two_gpu PRIVATE window_gemm kernels ${_gpu_run
 basalt_gpu_test(NAME window_gemm_two_gpu COMMAND window_gemm_two_gpu)
 set_tests_properties(window_gemm_two_gpu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # the FP8 and FP4 codes as bf16x2 (narrow_bf16.cuh): the direct cvt (CUDA 13.2+) and the f16 route, every input
+# the Q4_K tile product (docs/design/tile-format.md): against float64, windows bit-equal to tokens alone; --bench: GB/s
+add_executable(tile_gemm_test tests/kernels/tile_gemm_test.cu)
+target_include_directories(tile_gemm_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(tile_gemm_test PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME tile_gemm_test COMMAND tile_gemm_test)
+set_tests_properties(tile_gemm_test PROPERTIES TIMEOUT 600)
 add_executable(narrow_bf16_parity tests/kernels/narrow_bf16_parity.cu)
 set_target_properties(narrow_bf16_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(narrow_bf16_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

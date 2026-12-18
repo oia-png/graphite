@@ -68,19 +68,49 @@ Q4_K_M), the price of dropping the 6-bit unpacking from every product.
 One kernel for 1 to 32 tokens (the window's tokens are the instruction's 8 columns, up to 4 column tiles reusing the
 same A registers, so weights are read once for the whole window):
 
-- **Work.** A warp owns one row tile and a slice of K. A block is 4 warps on the same row tile, each a quarter of K
-  (their sums added in shared memory in warp order). When a matrix has too few row tiles to give every one of the 36
-  SMs several blocks (K/V projections), K is also split across blocks.
-- **Async pipeline.** Each warp streams its pairs (512 bytes of weights, the pair's scales, the window's 64 activation
-  bytes per token) through a ring of 4 stages in shared memory with `cp.async` 16-byte copies; the first stages are
-  issued before the programmatic-dependent-launch wait, since weights do not depend on the previous kernel.
-- **Assembly.** Within a block, warps add in warp order; across blocks, each writes its partial row tile to a
-  workspace and the last to finish (a ticket counter) adds them in block order and writes the output. The order never
-  depends on timing, so the result is the same bits every run.
+- **Work.** A block is 4 warps on 4 row tiles (64 rows) over the same run of super-blocks, so the window's
+  activations are staged once per block and shared by its warps; each warp's sums are its rows' whole answers for that
+  run. When a matrix has too few row tiles to keep every one of the 36 SMs busy (K/V projections), K is split across
+  blocks.
+- **Async pipeline.** Everything a super-block needs goes through one ring of 3 stages in shared memory with
+  `cp.async` 16-byte copies: each warp's 2048 bytes of weights (4 pairs) and 320 of scales, and every token's 8 Q8_1
+  blocks (288 bytes). The weights and scales of the first stages are issued before the programmatic-dependent-launch
+  wait (they do not depend on the previous kernel), the activations after it. While the tensor cores multiply one
+  stage, the next ones are on their way.
+- **Assembly.** Without a split, each warp writes its rows. With one, every block writes its run's sums to a workspace
+  and the last to finish (a ticket counter) adds them in block order. The order never depends on timing, so the result
+  is the same bits every run.
 - **Exactness for drafts.** Every token column goes through the same sequence of integer sums and float steps whatever
   the window's width, so a token's output in a window of 8 or 32 is bit for bit its output alone: drafted windows keep
   verifying exactly against plain decoding. (It is not bit for bit llama.cpp's MMVQ, which adds in another order;
   MMVQ stays as the reference and the fallback.)
+
+## Measured (2026-12-18)
+
+RTX 5070 Laptop (a read-only kernel streams 360 GB/s), `tile_gemm_test --bench`, each matrix cycling through copies
+larger than the L2, time a product:
+
+| matrix | MMVQ 1 token | MMVQ 8 | tiles 1 | tiles 8 | tiles 16 | tiles 32 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Qwen3-8B q, o 4096 x 4096 | 30.8 us | 66.6 | 35.0 | 35.3 | 39.8 | 90.3 |
+| Qwen3-8B gate, up 12288 x 4096 | 80.6 | 193.7 | 87.1 | 86.9 | 93.3 | 207.5 |
+| Qwen3-8B down 4096 x 12288 | 82.5 | 201.3 | 94.2 | 92.8 | 104.1 | 232.3 |
+| Llama-3.2-3B gate, up 8192 x 3072 | 43.1 | 110.0 | 47.6 | 49.3 | 55.6 | 125.9 |
+| Llama-3.2-3B down 3072 x 8192 | 42.8 | 86.0 | 48.0 | 48.7 | 51.2 | 115.7 |
+
+A window of 8 tokens costs what one does (MMVQ: 2.2-2.4 times one), 16 tokens 5-14% more. One token alone is 6-15%
+slower than MMVQ, which already streams 85-98% of the ceiling on the large matrices: the plain one-token decode keeps
+MMVQ. 32 tokens take 55 KiB of shared memory for the ring and fit fewer blocks on a multiprocessor: a smaller ring for
+wide windows is the next step. Small matrices (K/V projections, 1024 rows) reach 30-56% of the ceiling on either
+kernel.
+
+## Prompt reads
+
+A prompt chunk (hundreds of tokens) runs on MMQ today, which reads the weights in Q4_K's own layout. Once a tensor is
+rewritten into tiles, MMQ cannot read it, and keeping both copies does not fit: Qwen3-8B Q4_K_M takes 4.7 GB of an 8 GB
+card. So the tile format needs a second kernel for wide windows: the same tiles and pairs, a block of warps on 4-8 row
+tiles against 64-128 tokens with the activations in shared memory (a plain tiled GEMM on the same m16n8k32). Until it
+exists, a model keeps its tensors in Q4_K, and the decode kernel is measured on its own (tile_gemm_test --bench).
 
 ## The conversion
 
@@ -98,10 +128,11 @@ whole path off (the current kernels).
 3. **Q4_K tiles.** The repacker with a round-trip test (tiles back to Q4_K, byte equal); the kernel with tests against
    a float64 dequantized reference and bitwise equality of a column alone and in windows of 2..32; the kernel alone
    against MMVQ, per shape, for 1, 8, 16, 32 tokens.
-4. **In the decoder.** Qwen3-8B, Llama-3B, Qwen2.5-1.5B: plain decode, drafted decode, answers with drafts identical to
+4. **The prompt kernel** (above), against MMQ on the same matrices for 128 and 512 tokens.
+5. **In the decoder.** Qwen3-8B, Llama-3B, Qwen2.5-1.5B: plain decode, drafted decode, answers with drafts identical to
    answers without.
-5. **Q6_K** (Q4_K_M models keep some tensors in Q6_K), then Q5_K and Q8_0.
-6. **Wide windows.** Windows of 16-32 tokens for tree drafts (several continuations checked in one window).
+6. **Q6_K** (Q4_K_M models keep some tensors in Q6_K), then Q5_K and Q8_0.
+7. **Wide windows.** Windows of 16-32 tokens for tree drafts (several continuations checked in one window).
 
 Targets, to be checked against step 1: one-token decode near 85-90% of the memory ceiling (Qwen3-8B Q4_K_M runs 58-61
 tok/s today, about 70-75% of its ceiling of about 82), and a window of 32 tokens for little more than one.
