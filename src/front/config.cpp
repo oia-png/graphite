@@ -206,6 +206,17 @@ bool config_from_json(const Json& c, const std::string& path, const fs::path& he
             else std::fprintf(stderr, "[server] note: the model option %s is not read by the native front yet\n", n.c_str());
             continue;
         }
+        if (n == "draft-model" && v.is_string() && !v.str().empty()) {   // a GGUF drafter gets its companion pack too, as the
+            fs::path dp(v.str());                                         // model does (serve/engine/modelfile.py): the engine
+            if (dp.is_relative()) dp = here / dp;                         // reads a drafter from a pack only
+            std::string draft = fs::absolute(dp).lexically_normal().string();
+            if (fs::path(draft).extension() == ".gguf") {
+                draft = companion(draft, err);
+                if (draft.empty()) return false;
+            }
+            cfg.engine_args.insert(cfg.engine_args.end(), {"--draft-model", draft});
+            continue;
+        }
         if (n == "draft-vocab" && v.is_string() && v.str() == "cyrillic") {
             const std::string list = cyrillic_draft_vocab(cfg.pack, err);
             if (list.empty()) return false;
