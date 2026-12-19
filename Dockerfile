@@ -70,6 +70,8 @@ COPY --from=builder /opt/basalt/data             /opt/basalt/data
 COPY --from=builder /opt/basalt/requirements.txt \
                   /opt/basalt/requirements.txt
 COPY --from=builder /opt/basalt/LICENSE \
+                  /opt/basalt/LICENSE-BASALT \
+                  /opt/basalt/NOTICE \
                   /opt/basalt/THIRD_PARTY_LICENSES \
                   /opt/basalt/
 

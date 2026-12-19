@@ -77,5 +77,6 @@ graphite's own C++ calibrator is not in this release yet.
 
 ## License
 
-Basalt is MIT-licensed, © 2026 Jesús Gulfo; its license is kept in [LICENSE](LICENSE), and [NOTICE](NOTICE) says what
-graphite takes from it. Third-party code keeps its own terms ([THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)).
+graphite is licensed under the [Apache License 2.0](LICENSE). Basalt, which it is a fork of, is MIT-licensed, © 2026 Jesús
+Gulfo: its license is kept in [LICENSE-BASALT](LICENSE-BASALT) and stays with every file graphite takes from Basalt, and
+[NOTICE](NOTICE) says what graphite takes. Third-party code keeps its own terms ([THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)).

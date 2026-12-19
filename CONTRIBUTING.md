@@ -1,4 +1,7 @@
-# Contributing to Basalt
+# Contributing to graphite
+
+graphite is a fork of Basalt 0.7.0 and keeps Basalt's rules below. The community table and the sponsorship under
+"Other ways to help" are Basalt's.
 
 Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below exists to keep its models fast and correct on that one target.
 
@@ -68,4 +71,4 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
 
 ## License
 
-Basalt is MIT licensed and is based on Strata (MIT, Copyright (c) 2026 Niko1221 and the Strata contributors). By contributing you agree your contribution is licensed under the same terms. See `LICENSE` and `THIRD_PARTY_LICENSES`.
+graphite is licensed under the Apache License 2.0 (`LICENSE`). It is a fork of Basalt (MIT, Copyright (c) 2026 Jesús Gulfo, `LICENSE-BASALT`), which is based on Strata (MIT, Copyright (c) 2026 Niko1221 and the Strata contributors). By contributing you agree your contribution is licensed under the Apache License 2.0. See `NOTICE` and `THIRD_PARTY_LICENSES`.
