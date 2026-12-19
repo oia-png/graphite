@@ -653,6 +653,67 @@ __global__ void q6k_repack_kernel(const uint8_t* __restrict__ raw, int64_t rows,
     }
 }
 
+// q4k_from_tiles on the card: each Q4_K byte gathered from the tiles. A weight byte of column x of blocks 2c and 2c + 1
+// (row rt of its tile) is lane 4 (rt % 8) + (x % 16) / 4's byte (x >= 16 ? 8 : 0) + (rt >= 8 ? 4 : 0) + x % 4 of pair
+// 4 sb + c; the 12 scale bytes are the 6-bit scales and minimums packed back as Q4_K stores them
+__global__ void q4k_unpack_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ sc, int64_t rows, int64_t cols,
+                                  uint8_t* __restrict__ raw) {
+    const int64_t pairs = cols / kPair, supers = cols / kSuper, row_bytes = supers * kQ4KBytes, n = rows * row_bytes;
+    const int64_t step = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += step) {
+        const int64_t row = i / row_bytes, sb = (i % row_bytes) / kQ4KBytes, t = row / kTileRows;
+        const int rt = (int) (row % kTileRows), k = (int) (i % kQ4KBytes);
+        const uint8_t* s = sc + (t * supers + sb) * kScaleTileBytes + rt * kScaleRowBytes;   // d, dmin, 8 scales, 8 minimums
+        uint8_t out;
+        if (k < 4) out = s[k];
+        else if (k < 8) out = (uint8_t) (s[4 + (k - 4)] | ((s[8 + (k - 4)] >> 4) << 6));
+        else if (k < 12) out = (uint8_t) (s[12 + (k - 8)] | ((s[16 + (k - 8)] >> 4) << 6));
+        else if (k < 16) out = (uint8_t) ((s[8 + (k - 12)] & 0xF) | ((s[16 + (k - 12)] & 0xF) << 4));
+        else {
+            const int c = (k - 16) / 32, x = (k - 16) % 32;
+            const int lane = 4 * (rt % 8) + (x % 16) / 4, j = (x >= 16 ? 8 : 0) + (rt >= 8 ? 4 : 0) + x % 4;
+            out = w[(t * pairs + sb * 4 + c) * kPairBytes + lane * 16 + j];
+        }
+        raw[i] = out;
+    }
+}
+
+// value k (0..255, 6 bits) of row rt of a row tile's Q6_K super-block, read from its 3072 tile bytes (q6k_tile_value)
+__device__ __forceinline__ int q6_tile_value(const uint8_t* super, int rt, int k) {
+    const int s = k / 64, kb = (k % 64) / 16, q = (k % 16) / 4, b = k % 4;
+    const int r = 2 * kb + (rt >= 8 ? 1 : 0), l = 4 * (rt % 8) + q;
+    const uint8_t* seg = super + s * kQ6SegBytes;
+    const uint8_t lb = seg[l * 16 + 4 * (r % 4) + b], hb = seg[512 + l * 8 + 4 * (r / 4) + b];
+    return ((r < 4 ? lb : lb >> 4) & 0xF) | (((hb >> (2 * (r % 4))) & 3) << 4);
+}
+
+// q6k_from_tiles on the card: each Q6_K byte (ql: two values' low nibbles, qh: four values' top bits, the int8 scales,
+// d) gathered from the tiles
+__global__ void q6k_unpack_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ sc, int64_t rows, int64_t cols,
+                                  uint8_t* __restrict__ raw) {
+    const int64_t supers = cols / kSuper, row_bytes = supers * kQ6KBytes, n = rows * row_bytes;
+    const int64_t step = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += step) {
+        const int64_t row = i / row_bytes, sb = (i % row_bytes) / kQ6KBytes, t = row / kTileRows;
+        const int rt = (int) (row % kTileRows), k = (int) (i % kQ6KBytes);
+        const uint8_t* super = w + (t * supers + sb) * kQ6SuperBytes;
+        const uint8_t* s = sc + (t * supers + sb) * kQ6ScaleTileBytes + rt * kQ6ScaleRowBytes;   // d, 16 scales
+        uint8_t out;
+        if (k < 128) {   // ql: value 128 n + 32 h + l in the low nibble, 128 n + 32 (h + 2) + l in the high one
+            const int nn = k / 64, h = (k % 64) / 32, l = k % 32;
+            out = (uint8_t) ((q6_tile_value(super, rt, 128 * nn + 32 * h + l) & 0xF) |
+                             ((q6_tile_value(super, rt, 128 * nn + 32 * (h + 2) + l) & 0xF) << 4));
+        } else if (k < 192) {   // qh: the top bits of parts 0..3 at l
+            const int nn = (k - 128) / 32, l = (k - 128) % 32;
+            out = 0;
+            for (int part = 0; part < 4; ++part)
+                out = (uint8_t) (out | (((q6_tile_value(super, rt, 128 * nn + 32 * part + l) >> 4) & 3) << (2 * part)));
+        } else if (k < 208) out = s[2 + (k - 192)];
+        else out = s[k - 208];
+        raw[i] = out;
+    }
+}
+
 }  // namespace
 
 int tile_ksplit(int64_t rows, int64_t cols, int sms) {
@@ -680,6 +741,17 @@ bool tiles_on_device(Format f, const void* raw, int64_t rows, int64_t cols, void
     auto s = static_cast<cudaStream_t>(stream);
     if (f == Format::Q4K) q4k_repack_kernel<<<1024, 256, 0, s>>>(r, rows, cols, w, sc);
     else q6k_repack_kernel<<<1024, 256, 0, s>>>(r, rows, cols, w, sc);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+bool tiles_to_raw(Format f, const void* weights, const void* scales, int64_t rows, int64_t cols, void* raw, void* stream) {
+    if (rows < 1 || cols < kSuper || cols % kSuper != 0) return false;
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const auto* sc = static_cast<const uint8_t*>(scales);
+    auto* r = static_cast<uint8_t*>(raw);
+    auto s = static_cast<cudaStream_t>(stream);
+    if (f == Format::Q4K) q4k_unpack_kernel<<<1024, 256, 0, s>>>(w, sc, rows, cols, r);
+    else q6k_unpack_kernel<<<1024, 256, 0, s>>>(w, sc, rows, cols, r);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 

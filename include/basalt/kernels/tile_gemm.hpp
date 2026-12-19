@@ -45,4 +45,9 @@ bool tile_gemm(Format f, const void* weights, const void* scales, int64_t rows, 
 /// range or a failed launch.
 bool tiles_on_device(Format f, const void* raw, int64_t rows, int64_t cols, void* weights, void* scales, void* stream);
 
+/// The inverse, q4k_from_tiles or q6k_from_tiles on the card, byte for byte: the tile arrays back into the GGUF matrix
+/// `raw` (device, rows x the format's row bytes). A prompt chunk multiplies a tiled matrix on MMQ this way: unpacking is
+/// a byte permutation, a tenth of a millisecond for Qwen3-8B's largest matrix, against tens of milliseconds of the product.
+bool tiles_to_raw(Format f, const void* weights, const void* scales, int64_t rows, int64_t cols, void* raw, void* stream);
+
 }  // namespace basalt::kernels::tiles

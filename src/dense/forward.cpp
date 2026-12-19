@@ -60,6 +60,13 @@ bool on_mmvq(const Model& m, int type, int64_t cols, int T) {
     const bool b32 = type == 2 || type == 6 || type == 7 || type == 8 || type == 20;   // Q4_0 Q5_0 Q5_1 Q8_0 IQ4_NL
     return cols % (b32 ? 32 : type == 42 ? 64 : 256) == 0;
 }
+// A prompt chunk of more rows than a narrow tile window multiplies a tiled matrix on MMQ, the matrix unpacked to its GGUF
+// type into Model::tile_raw first (tiles_to_raw: a byte permutation, ~0.1 ms for Qwen3-8B's largest matrix against
+// tens of milliseconds of the product): MMQ's tensor-core GEMM is faster than the tile kernels at chunk widths. Decode
+// windows (up to 128 rows) stay on the tile kernels.
+constexpr int kTileChunkRows = 16;
+bool tile_chunk_on_mmq(int T) { return T > kTileChunkRows; }
+int tile_gguf_type(int type) { return type == kTypeQ4KT ? 12 : 14; }
 // the activations in q8_1 blocks: MMVQ's, and the tile product's for every window (kTypeQ4KT, kTypeQ6KT)
 bool on_q81(const Model& m, int type, int64_t cols, int T) { return tiled(type) || on_mmvq(m, type, cols, T); }
 // y [T][rows] = W x on the tensor cores from the tile format, T up to kernels::tiles::kMaxTokens (a window, or a slice)
@@ -227,12 +234,18 @@ void prod_swiglu(Model& m, const Linear& gate, const Linear& up, const float* x,
 // the tensor scale applied
 void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t s) {
     const void* xq = m.cs.xq;
-    if (tiled(l.type)) {   // the chunk in slices of the tile product's widest window (chunk_act's q8_1 blocks)
-        constexpr int kSlice = kernels::tiles::kMaxTokens;
-        const size_t row_q = (size_t) (l.cols / 32) * 36;
-        for (int t0 = 0; t0 < T; t0 += kSlice)
-            tile_run(m, l, static_cast<const uint8_t*>(xq) + (size_t) t0 * row_q, y + (size_t) t0 * (size_t) l.rows,
-                     std::min(kSlice, T - t0), s);
+    if (tiled(l.type) && !tile_chunk_on_mmq(T)) {   // a short chunk on the tile product (chunk_act's q8_1 blocks)
+        tile_run(m, l, xq, y, T, s);
+        return;
+    }
+    if (tiled(l.type)) {   // a long one on MMQ, over the matrix unpacked to its GGUF type
+        namespace tl = kernels::tiles;
+        tl::tiles_to_raw(l.type == kTypeQ4KT ? tl::Format::Q4K : tl::Format::Q6K, l.w, l.tile_scales, l.rows, l.cols,
+                         m.tile_raw, s);
+        Linear raw = l;
+        raw.type = tile_gguf_type(l.type);
+        raw.w = m.tile_raw;
+        gemm(m, raw, y, T, s);
         return;
     }
     if (l.type == kTypeF8) {
@@ -266,13 +279,9 @@ void chunk_act(Model& m, const float* x, int type, int64_t cols, int T, cudaStre
     ChunkScratch& b = m.cs;
     if (type == kTypeF8) prefill::fp8::quantize(x, T, cols, cols, b.xq, s);
     else if (type == kTypeNvfp4Planes) prefill::fp4_dense::quantize(x, T, cols, cols, b.a4, b.gs, s);
-    else if (tiled(type)) {   // the tile product's q8_1 blocks, rows one after another (the quantizer takes 320 at most)
-        const size_t row_q = (size_t) (cols / 32) * 36;
-        for (int t0 = 0; t0 < T; t0 += 256)
-            kernels::native_quantize_q8_1(x + (size_t) t0 * (size_t) cols, static_cast<uint8_t*>(b.xq) + (size_t) t0 * row_q, (int) cols,
-                                          std::min(256, T - t0), s);
-    }
-    else prefill::mmq::quantize(x, nullptr, b.xq, type, cols, cols, T, s);
+    else if (tiled(type) && !tile_chunk_on_mmq(T))   // the tile product's q8_1 blocks
+        kernels::native_quantize_q8_1(x, b.xq, (int) cols, T, s);
+    else prefill::mmq::quantize(x, nullptr, b.xq, tiled(type) ? tile_gguf_type(type) : type, cols, cols, T, s);
 }
 
 // rope positions [T][3] of cells pos.. for text rows

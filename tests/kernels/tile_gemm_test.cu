@@ -247,6 +247,16 @@ void correctness(const Fmt& F, int64_t rows, int64_t cols, std::mt19937& rng) {
         check(w2 == wt && s2 == st, "card repacker equals the CPU converter", (double) rows, (double) cols);
         cudaFree(dw);
         cudaFree(ds);
+        // and the unpacker gives the GGUF bytes back (a prompt chunk's MMQ reads them)
+        void* back = nullptr;
+        CK(cudaMalloc(&back, raw.size()));
+        CK(cudaMemsetAsync(back, 0xEE, raw.size(), g_st));
+        check(tf::tiles_to_raw(F.f, d.w, d.s, rows, cols, back, g_st), "unpack launch");
+        CK(cudaStreamSynchronize(g_st));
+        std::vector<uint8_t> r2(raw.size());
+        CK(cudaMemcpy(r2.data(), back, r2.size(), cudaMemcpyDeviceToHost));
+        check(r2 == raw, "card unpacker gives back the GGUF bytes", (double) rows, (double) cols);
+        cudaFree(back);
     }
 
     // 1. against float64 (128 tokens on small matrices, 32 on large ones: the reference runs on the CPU)

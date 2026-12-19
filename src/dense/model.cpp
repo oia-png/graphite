@@ -641,12 +641,14 @@ bool Model::ready_products(std::string& err) {
         for (const Linear* l : {&Lp->qkv, &Lp->z, &Lp->out, &Lp->q, &Lp->k, &Lp->v, &Lp->o, &Lp->gate, &Lp->up, &Lp->down})
             if (l->w) ls.push_back(l);
     for (const Linear* l : ls) {
-        if (l->type == kTypeF8 || l->type == kTypeNvfp4Planes || tiled(l->type)) continue;   // the window gemm's or the tile product's, not MMQ's
-        if (!prefill::mmq::fits(l->type, l->rows)) {
+        if (l->type == kTypeF8 || l->type == kTypeNvfp4Planes) continue;   // the window gemm's, not MMQ's
+        // a tiled matrix: prompt chunks multiply it unpacked, on MMQ in its GGUF type (forward.cpp, gemm)
+        const int type = l->type == kTypeQ4KT ? 12 : l->type == kTypeQ6KT ? 14 : l->type;
+        if (!prefill::mmq::fits(type, l->rows)) {
             err = o.arch + ": the products have no tile for a " + std::to_string(l->rows) + "-row matrix";
             return false;
         }
-        prefill::mmq::load(l->type, l->rows);
+        prefill::mmq::load(type, l->rows);
     }
     return true;
 }
@@ -876,7 +878,7 @@ bool tile_layout(Model& m, std::string& err) {
         err = m.o.arch + ": reading the card's multiprocessors failed";
         return false;
     }
-    size_t ws_bytes = 0, ticket_bytes = 0;
+    size_t ws_bytes = 0, ticket_bytes = 0, raw_bytes = 0;
     int tiled = 0;
     auto conv = [&](Linear& l) {
         const bool q4 = l.type == 12, q6 = l.type == 14;   // GGUF Q4_K, Q6_K
@@ -893,12 +895,22 @@ bool tile_layout(Model& m, std::string& err) {
         });
         l.type = q4 ? kTypeQ4KT : kTypeQ6KT;
         l.tile_scales = slot + wbytes;
+        raw_bytes = std::max<size_t>(raw_bytes, raw + prefill::mmq::read_past_bytes(q4 ? 12 : 14, cols));
         ws_bytes = std::max(ws_bytes, tl::tile_workspace_bytes(rows, cols, m.tile_sms));
         ticket_bytes = std::max(ticket_bytes, tl::tile_ticket_bytes(rows));
         ++tiled;
     };
     for (Layer& L : m.w.layers)
         for (Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) conv(*l);
+    if (raw_bytes > 0) {   // zeros past the matrix: MMQ's read-past bytes
+        void* p = nullptr;
+        if (cudaMalloc(&p, raw_bytes) != cudaSuccess || cudaMemset(p, 0, raw_bytes) != cudaSuccess) {
+            err = m.o.arch + ": out of device memory for the prompt chunks' unpacked matrix";
+            return false;
+        }
+        m.owned.push_back(p);
+        m.tile_raw = p;
+    }
     if (ws_bytes > 0) {
         void* p = nullptr;
         if (cudaMalloc(&p, ws_bytes) != cudaSuccess) {
