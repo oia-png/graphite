@@ -324,17 +324,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                 m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs) ||
                          basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
                                                                m.attn_h, T, m.cs)));
-    // Q4_0 KV (rotated): the block-union kernel on tensor cores, FP32 rows into m.attn (its unions in m.attn_h, free
-    // until gate_attn below), then turned back and gated as the batch kernel's are (FP16 math as the INT8 KV's union
-    // path; --exp qsa_q4_union=0: the per-query batch kernel, FP32-level)
-    static const bool q4_union_on = basalt::core::exp_flag("qsa_q4_union", 1) != 0;
-    const bool q4_union = q4_union_on && !gated && pools.k_q4 != nullptr && !pools.kv_fp4 &&
-                          basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn,
-                                                                 nullptr, nullptr, T, m.attn_h,
-                                                                 (uint64_t) T * ZV * sizeof(uint16_t), m.cs);
     if (!gated) {
         if (fused) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);   // the fallback kernels take rotated q
-        if (!q4_union && !basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs))
+        if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs))
             for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
                 const int64_t nb = std::min(m.attn_batch, T - t0);
                 basalt::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,

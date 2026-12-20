@@ -257,17 +257,11 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
         scratch_bytes < qsa_prompt_union_scratch_bytes(n_q) || (q_codes && (!q_full || !q_scales || s.n_head_kv > 8)))
         return false;
     if (pools.k_q80 || pools.v_q51) return false;
-    // NVFP4 KV: its split-D kernel. Q4_0 KV (rotated, no kv_fp4: the caller turns the FP32 rows back, then gates them):
-    // the INT8 kernels with its decode (p.k_q4 set), ungated FP32 rows only
-    const bool fp4 = pools.k_q4 != nullptr && pools.kv_fp4;
-    const bool q4 = !fp4 && (pools.k_q4 != nullptr || pools.v_q4 != nullptr);
-    if (q4 && (!pools.k_q4 || !pools.v_q4 || pools.k_q || q_full || BF)) return false;
-    const bool q8 = q4 || (!fp4 && pools.k_q != nullptr);
+    const bool fp4 = pools.k_q4 != nullptr;
+    const bool q8 = !fp4 && pools.k_q != nullptr;
     if (fp4) {
-        if (!pools.v_q4 || ((uintptr_t) pools.k_q4 & 15) != 0 || ((uintptr_t) pools.v_q4 & 15) != 0)
+        if (!pools.v_q4 || !pools.kv_fp4 || ((uintptr_t) pools.k_q4 & 15) != 0 || ((uintptr_t) pools.v_q4 & 15) != 0)
             return false;
-    } else if (q4) {
-        // checked above
     } else if (pools.v_q4) {
         return false;
     } else if (q8) {

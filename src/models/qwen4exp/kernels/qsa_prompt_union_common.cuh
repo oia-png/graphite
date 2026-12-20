@@ -84,25 +84,6 @@ __device__ __forceinline__ void cp8(void* dst, const void* src) {
 __device__ __forceinline__ void cp4(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(saddr(dst)), "l"(src));
 }
-// Q4_0 KV (kv_q4.cu: a row of 256 values is eight 18-byte blocks, an fp16 scale and 16 code bytes, element j in the
-// low nibble of byte j and j + 16 in the high one, value (code - 8) * scale) runs in the INT8 kernels' layout: a row's
-// two halves of four blocks (72 bytes) staged at row * 256 + half * 128 of the codes, decoded to FP16 as INT8 is.
-// The FP16 values of columns d .. d + 7 (d a multiple of 8) of a staged row.
-__device__ __forceinline__ uint4 q4_expand8(const uint8_t* row_codes, int d) {
-    const uint8_t* blk = row_codes + (d >> 7) * 128 + ((d & 127) >> 5) * 18;
-    const __half sc = __ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8)));
-    const __half2 sc2 = __halves2half2(sc, sc);
-    const int p = d & 31, sh = p >= 16 ? 4 : 0;
-    const uint8_t* qs = blk + 2 + (p & 15);
-    unsigned out[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int c0 = ((qs[2 * j] >> sh) & 15) - 8, c1 = ((qs[2 * j + 1] >> sh) & 15) - 8;
-        const __half2 v = __hmul2(__floats2half2_rn((float) c0, (float) c1), sc2);
-        out[j] = *reinterpret_cast<const unsigned*>(&v);
-    }
-    return make_uint4(out[0], out[1], out[2], out[3]);
-}
 __device__ __forceinline__ void cp8_zfill(void* dst, const void* src, bool valid) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(saddr(dst)), "l"(src), "r"(valid ? 8 : 0));
 }

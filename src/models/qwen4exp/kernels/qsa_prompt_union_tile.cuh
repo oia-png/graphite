@@ -125,17 +125,6 @@ __global__ void __launch_bounds__(256, 1)
     // Q8: codes and scales into the packed slot; FP16: rows into dec (K first half, V second)
     auto stage = [&](bool key) {
         if constexpr (Q8) {
-            if (p.k_q4 != nullptr) {   // Q4_0: each row's two halves, eight bytes at a time (72 = 9 x 8)
-                const uint8_t* src = key ? p.k_q4 : p.v_q4;
-                for (int i = t; i < N * 18; i += 256) {
-                    const int row = i / 18, j = i % 18, half = j / 9, k = j % 9;
-                    const long long r = s.rows[row];
-                    uint8_t* dst = s.c.codes + row * 256 + half * 128 + k * 8;
-                    if (r >= 0) cp8(dst, src + (size_t) r * 144 + half * 72 + k * 8);
-                    else *reinterpret_cast<uint2*>(dst) = make_uint2(0, 0);
-                }
-                return;
-            }
             const int8_t* codes = key ? kq : vq;
             const uint16_t* sc = key ? ksc : vsc;
             for (int i = t; i < N * 16; i += 256) {
@@ -165,14 +154,6 @@ __global__ void __launch_bounds__(256, 1)
     // Q8: the packed codes times their per-64 scale, as FP16, into dec (exact codes 1024 + (c + 128) - 1152)
     auto expand = [&]() {
         if constexpr (Q8) {
-            if (p.k_q4 != nullptr) {
-                for (int i = t; i < N * 32; i += 256) {
-                    const int row = i / 32, d = (i % 32) * 8;
-                    *reinterpret_cast<uint4*>(s.c.dec + row * 256 + swz(row, d)) = q4_expand8(s.c.codes + row * 256, d);
-                }
-                __syncthreads();
-                return;
-            }
             for (int i = t; i < N * 32; i += 256) {
                 const int row = i / 32, d = (i % 32) * 8;
                 const uint2 packed = *reinterpret_cast<const uint2*>(s.c.codes + row * 256 + d);

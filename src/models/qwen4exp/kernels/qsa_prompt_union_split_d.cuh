@@ -106,20 +106,6 @@ __global__ void __launch_bounds__(256, 2)
     };
     auto stage = [&](bool key, int rows) {
         if constexpr (Q8) {
-            if (p.k_q4 != nullptr) {   // Q4_0: each D warp stages its own half of the pair's 16 rows (9 x 8 bytes a row)
-                const uint8_t* src = key ? p.k_q4 : p.v_q4;
-#pragma unroll
-                for (int it = 0; it < 5; ++it) {
-                    const int i = lane + 32 * it, k = i < 16 * 9 ? i / 9 : 0, piece = i % 9;
-                    const int r = __shfl_sync(0xffffffffu, rows, k);   // every lane takes part: k is a valid lane
-                    if (i < 16 * 9) {
-                        uint8_t* dst = s.c.codes + (first_key + k) * 256 + slice * 128 + piece * 8;
-                        if (r >= 0) cp8(dst, src + (size_t) r * 144 + slice * 72 + piece * 8);
-                        else *reinterpret_cast<uint2*>(dst) = make_uint2(0, 0);
-                    }
-                }
-                return;
-            }
             const int8_t* codes = key ? p.k_q : p.v_q;
             const uint16_t* sc = key ? p.k_scale : p.v_scale;
             // each D warp stages its own half's codes and scales: the half it decodes for K
@@ -152,14 +138,6 @@ __global__ void __launch_bounds__(256, 2)
     // decodes one D half of the pair's 16 rows (the swizzle stays inside the half)
     auto expand = [&](int half) {
         if constexpr (Q8) {
-            if (p.k_q4 != nullptr) {
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const int row = first_key + j * 2 + (lane >> 4), d = half * 128 + (lane & 15) * 8;
-                    *reinterpret_cast<uint4*>(s.c.dec + row * 256 + swz(row, d)) = q4_expand8(s.c.codes + row * 256, d);
-                }
-                return;
-            }
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int row = first_key + j * 2 + (lane >> 4), d = half * 128 + (lane & 15) * 8;
