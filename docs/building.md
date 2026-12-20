@@ -22,7 +22,8 @@ needs 3.24.
 
 ## The server's Python environment
 
-The `python_env` target, part of every build, runs `uv sync --locked --inexact` in the source tree: `.venv` there gets the
+In graphite the environment is off by default: the native front serves with no Python. With `-DBASALT_PYTHON_ENV=ON` (for
+`basalt serve --python`) the `python_env` target, part of every build, runs `uv sync --locked --inexact` in the source tree: `.venv` there gets the
 packages `pyproject.toml` names at the versions `uv.lock` pins, and uv installs a Python 3.12-3.14 when the machine has none.
 `basalt serve` runs the server with that interpreter. Packages added to `.venv` by hand are left in place. The build runs it
 again after `pyproject.toml` or `uv.lock` changes, or when `.venv` is deleted.

@@ -6,9 +6,11 @@
 # uv is the one on PATH, or -DBASALT_UV=/path/to/uv. A machine without it gets the pinned release below, downloaded at
 # configure time into the build folder and checked against its SHA256.
 #
-# -DBASALT_PYTHON_ENV=OFF leaves the environment to the caller (the release archives, which ship none).
+# Off by default in graphite: its native front serves with no Python, so a build needs none. -DBASALT_PYTHON_ENV=ON makes
+# the environment of the Python front (`basalt serve --python`); off leaves it to the caller (the release archives, which
+# ship none).
 
-option(BASALT_PYTHON_ENV "Make the server's Python environment (.venv in the source tree) with uv as part of the build" ON)
+option(BASALT_PYTHON_ENV "Make the server's Python environment (.venv in the source tree) with uv as part of the build" OFF)
 
 set(_basalt_uv_version 0.12.19)
 # SHA256 of each release archive, from the release's own .sha256 files.
