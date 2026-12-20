@@ -227,7 +227,7 @@ public:
     int* tile_tickets = nullptr;                 // and their tickets (zero between products)
     int tile_sms = 0;                            // the card's multiprocessors, the split's input (the same every call)
     void* tile_raw = nullptr;                    // a tiled matrix unpacked to GGUF for a prompt chunk's MMQ (the largest
-                                                 // one's bytes and MMQ's read-past; one product at a time on pre_stream)
+                                                 // one's bytes and MMQ's read-past; one session: forward_ops.hpp)
     std::vector<std::function<bool(void*)>> drafter_steps;   // bd_dec's forms, made once the weights have landed (attach_drafter)
     size_t drafter_tmp = 0;                      // the scratch they go through
     void* enc_arena = nullptr;

@@ -69,9 +69,10 @@ static inline bool on_mmvq(const Model& m, int type, int64_t cols, int T) {
     return cols % (b32 ? 32 : type == 42 ? 64 : 256) == 0;
 }
 // A prompt chunk of more rows than a narrow tile window multiplies a tiled matrix on MMQ, the matrix unpacked to its GGUF
-// type into Model::tile_raw first (tiles_to_raw: a byte permutation, ~0.1 ms for Qwen3-8B's largest matrix against
-// tens of milliseconds of the product): MMQ's tensor-core GEMM is faster than the tile kernels at chunk widths. Decode
-// windows (up to 128 rows) stay on the tile kernels.
+// type into Model::tile_raw first (tiles_to_raw: a byte permutation at the memory's speed): MMQ's tensor-core GEMM is
+// faster than the tile kernels at chunk widths. Decode windows stay on the tile kernels. The tile products share one
+// workspace and the unpacked buffers: the tile format runs with one session (decoder adapter), so a prompt chunk and a
+// decode window never run at once.
 constexpr int kTileChunkRows = 16;
 static inline bool tile_chunk_on_mmq(int T) { return T > kTileChunkRows; }
 static inline int tile_gguf_type(int type) { return type == kTypeQ4KT ? 12 : 14; }

@@ -1,6 +1,8 @@
 # Tile format: GGUF weights laid out for the tensor cores
 
-Status: design (2026-12-17), not built. Idea: the user's; this page writes it down as it will be built.
+Status: in the dense decoder (Llama, Qwen2, Qwen3 GGUF models) for Q4_K and Q6_K matrices. On by default for a model
+with a draft model (`--draft-model`), off otherwise; `--exp tile_gemm=1` or `--exp tile_gemm=0` forces it. It runs
+with one session (`max-running` 1): its products share one workspace.
 
 ## The idea
 
@@ -15,10 +17,9 @@ Status: design (2026-12-17), not built. Idea: the user's; this page writes it do
 5. To make this cheap, convert the GGUF weights once into a format laid out exactly for steps 1-3: graphite's tile
    format.
 
-Today the dense decoder (Llama, Qwen2, Qwen3 GGUF models) multiplies a decode window of up to 8 tokens with llama.cpp's
-MMVQ kernels on the CUDA cores (`src/kernels/cuda/native_mmvq.cu`) and longer ones with MMQ. Qwen4 already has a kernel
-of this shape for NVFP4 (`window_gemm.cuh`: one window of 8 tokens costs 8.3 ms against 7.1 ms for one token); the GGUF
-quantizations have none.
+Without it the dense decoder multiplies a decode window of up to 8 tokens with llama.cpp's MMVQ kernels on the CUDA
+cores (`src/kernels/cuda/native_mmvq.cu`), which read the matrix again for every row of the window, and longer ones
+with MMQ. Qwen4 has a kernel of this shape for NVFP4 (`window_gemm.cuh`).
 
 ## Why it is lossless
 
@@ -63,10 +64,19 @@ minimums as bytes, unpacked from Q4_K's 6-bit packing): 320 bytes.
 **Size.** 4 + 0.5 + 0.125 bits a weight = 4.625, against Q4_K's 4.5: 2.8% more VRAM (about 130 MB for Qwen3-8B
 Q4_K_M), the price of dropping the 6-bit unpacking from every product.
 
+## The format (Q6_K)
+
+Q6_K's scales cover 16 values, so a block is one `mma.m16n8k16` with signed weights: the stored values minus 32
+(-32..31), exact as signed bytes. A row tile's super-block (256 values) takes 3072 bytes in 4 segments of 64 values,
+each 512 bytes of low nibbles (32 lanes x 16) then 256 of the two top bits (32 lanes x 8), laid out so a lane builds
+its A registers with a few word operations (`include/basalt/kernels/tile_format.hpp`). Scales: 16 rows x 18 bytes (the
+row's `d`, then its 16 int8 scales). 6.5625 bits a weight, Q6_K's own size.
+
 ## The kernel
 
-One kernel for 1 to 32 tokens (the window's tokens are the instruction's 8 columns, up to 4 column tiles reusing the
-same A registers, so weights are read once for the whole window):
+Two kernels on the same tiles (`src/kernels/cuda/tile_gemm.cu`, templated on the format): a narrow one for windows of 1
+to 16 tokens (the window's tokens are the instruction's 8 columns, up to 2 column tiles reusing the same A registers,
+so weights are read once for the whole window) and a wide one for 17 to 128 in calls of 64. The narrow one:
 
 - **Work.** A block is 4 warps on 4 row tiles (64 rows) over the same run of super-blocks, so the window's
   activations are staged once per block and shared by its warps; each warp's sums are its rows' whole answers for that
@@ -85,54 +95,63 @@ same A registers, so weights are read once for the whole window):
   verifying exactly against plain decoding. (It is not bit for bit llama.cpp's MMVQ, which adds in another order;
   MMVQ stays as the reference and the fallback.)
 
-## Measured (2026-12-18)
+## Prompt chunks
 
-RTX 5070 Laptop (a read-only kernel streams 360 GB/s), `tile_gemm_test --bench`, each matrix cycling through copies
-larger than the L2, time a product:
-
-| matrix | MMVQ 1 token | MMVQ 8 | tiles 1 | tiles 8 | tiles 16 | tiles 32 |
-| --- | --- | --- | --- | --- | --- | --- |
-| Qwen3-8B q, o 4096 x 4096 | 30.8 us | 66.6 | 35.0 | 35.3 | 39.8 | 90.3 |
-| Qwen3-8B gate, up 12288 x 4096 | 80.6 | 193.7 | 87.1 | 86.9 | 93.3 | 207.5 |
-| Qwen3-8B down 4096 x 12288 | 82.5 | 201.3 | 94.2 | 92.8 | 104.1 | 232.3 |
-| Llama-3.2-3B gate, up 8192 x 3072 | 43.1 | 110.0 | 47.6 | 49.3 | 55.6 | 125.9 |
-| Llama-3.2-3B down 3072 x 8192 | 42.8 | 86.0 | 48.0 | 48.7 | 51.2 | 115.7 |
-
-A window of 8 tokens costs what one does (MMVQ: 2.2-2.4 times one), 16 tokens 5-14% more. One token alone is 6-15%
-slower than MMVQ, which already streams 85-98% of the ceiling on the large matrices: the plain one-token decode keeps
-MMVQ. 32 tokens take 55 KiB of shared memory for the ring and fit fewer blocks on a multiprocessor: a smaller ring for
-wide windows is the next step. Small matrices (K/V projections, 1024 rows) reach 30-56% of the ceiling on either
-kernel.
-
-## Prompt reads
-
-A prompt chunk (hundreds of tokens) runs on MMQ today, which reads the weights in Q4_K's own layout. Once a tensor is
-rewritten into tiles, MMQ cannot read it, and keeping both copies does not fit: Qwen3-8B Q4_K_M takes 4.7 GB of an 8 GB
-card. So the tile format needs a second kernel for wide windows: the same tiles and pairs, a block of warps on 4-8 row
-tiles against 64-128 tokens with the activations in shared memory (a plain tiled GEMM on the same m16n8k32). Until it
-exists, a model keeps its tensors in Q4_K, and the decode kernel is measured on its own (tile_gemm_test --bench).
+A prompt chunk (hundreds to thousands of tokens) is a wide GEMM, where llama.cpp's MMQ is faster than the tile kernels.
+MMQ reads Q4_K and Q6_K in their own layout, and keeping both copies of the weights does not fit an 8 GB card, so a
+chunk of more than 16 tokens unpacks each tiled matrix back to its GGUF bytes (`tiles_to_raw`, byte for byte the
+inverse of the conversion) into a buffer of the largest matrix and runs MMQ on it. Unpacking streams memory at
+310-335 GB/s (one warp per row tile and super-block through shared memory), about 26 ms for all of Qwen3-8B's
+matrices a chunk. Chunks of up to 16 tokens and every decode window stay on the tile kernels. Unpacking on a side
+stream beside the previous product, into two buffers by turns, measured slower: the second buffer shrinks the chunk
+and the two kernels compete for the card. With a draft model on an 8 GB card the tiles' extra 2.8% leave room for
+chunks of 512 tokens instead of 1024, so a prompt unpacks the weights twice as often: that read is about 12% slower.
 
 ## The conversion
 
-At model load, on the CPU: each Q4_K tensor is rewritten into the three arrays (all threads of the pool, in chunks
-through the pinned staging buffer) and uploaded; the GGUF file is untouched and nothing is written to disk. About a
-second per few GB. The tensors of types the format does not cover yet stay on MMVQ / MMQ. `--exp tile_gemm=0` turns the
-whole path off (the current kernels).
+At model load, on the card: each Q4_K and Q6_K matrix of the layers is copied to a scratch buffer and rewritten into
+its slot as the tile arrays (`tiles_on_device`, byte for byte the CPU converter `q4k_to_tiles` / `q6k_to_tiles`); the
+GGUF file is untouched and nothing is written to disk. Matrices of other types (Q5_K, Q8_0, the embedding and the
+output head) stay on MMVQ / MMQ.
 
-## Order of work and the measurements that decide it
+## Measured
 
-1. **Baseline.** A copy kernel's GB/s on this card (the ceiling); MMVQ's GB/s on every matrix shape of Qwen3-8B and
-   Llama-3.2-3B for 1 and 8 tokens; plain and drafted decode tok/s. The gap to the ceiling is what this can win.
-2. **The instruction.** A micro-benchmark of `m16n8k32` u8 x s8 on sm_120 (the engine has no 8-bit integer `mma` yet;
-   its tensor-core kernels use bf16).
-3. **Q4_K tiles.** The repacker with a round-trip test (tiles back to Q4_K, byte equal); the kernel with tests against
-   a float64 dequantized reference and bitwise equality of a column alone and in windows of 2..32; the kernel alone
-   against MMVQ, per shape, for 1, 8, 16, 32 tokens.
-4. **The prompt kernel** (above), against MMQ on the same matrices for 128 and 512 tokens.
-5. **In the decoder.** Qwen3-8B, Llama-3B, Qwen2.5-1.5B: plain decode, drafted decode, answers with drafts identical to
-   answers without.
-6. **Q6_K** (Q4_K_M models keep some tensors in Q6_K), then Q5_K and Q8_0.
-7. **Wide windows.** Windows of 16-32 tokens for tree drafts (several continuations checked in one window).
+RTX 5070 Laptop on mains power (a read-only kernel streamed 339 GB/s in this run), `tile_gemm_test --bench`, each matrix
+cycling through copies larger than the L2, microseconds a product:
 
-Targets, to be checked against step 1: one-token decode near 85-90% of the memory ceiling (Qwen3-8B Q4_K_M runs 58-61
-tok/s today, about 70-75% of its ceiling of about 82), and a window of 32 tokens for little more than one.
+| matrix | MMVQ 1 token | MMVQ 8 | tiles 1 | tiles 8 | tiles 16 | unpack |
+| --- | --- | --- | --- | --- | --- | --- |
+| Qwen3-8B q, o Q4_K 4096 x 4096 | 32.1 | 69.5 | 36.5 | 36.7 | 40.2 | 65.6 |
+| Qwen3-8B gate, up Q4_K 12288 x 4096 | 86.2 | 194.8 | 92.3 | 92.6 | 93.7 | 189.6 |
+| Qwen3-8B down Q4_K 4096 x 12288 | 87.7 | 198.9 | 96.9 | 95.3 | 101.8 | 188.3 |
+| Qwen3-8B down Q6_K 4096 x 12288 | 125.4 | 266.6 | 134.8 | 135.9 | 144.3 | 270.2 |
+| Llama-3.2-3B gate, up Q4_K 8192 x 3072 | 41.7 | 112.8 | 47.4 | 49.0 | 53.2 | 94.1 |
+
+A window of 8 tokens costs what one does (MMVQ: 2.1-2.7 times one), 16 tokens 2-12% more. One token alone is 7-14%
+slower than MMVQ, which already streams most of the ceiling on the large matrices. Small matrices (K/V projections,
+1024 rows) reach a third to a half of the ceiling on either kernel. Unpacking runs at 300-335 GB/s of a 370 GB/s
+ceiling when the card is cool.
+
+In the decoder, 40 prompts of mixed tasks (greedy, up to 300 new tokens each), tok/s, the two paths alternating in one
+session:
+
+| | tiles | MMVQ / MMQ |
+| --- | --- | --- |
+| Qwen3-8B Q4_K_M, plain decode | 61.5-61.6 | 64.0-65.0 |
+| Qwen3-8B with Qwen3-0.6B drafting | 98.6-102.2 | 88.3-92.6 |
+| Qwen3-8B prompt read, plain (3.8K tokens) | 2416-2419 | 2381-2489 |
+| Qwen3-8B prompt read, drafted (chunks of 512 / 1024) | 2214-2418 | 2580-2695 |
+| Llama-3.2-3B Q4_K_M, plain decode | 125.8 | 136.7 |
+| Llama-3.2-3B with Llama-3.2-1B drafting | 136.1 | 128.4 |
+
+Plain decode is single rows, where MMVQ is a few percent faster: so the tiles are on by default only with a draft
+model, whose verify windows are where they win. Answers with tiles are not bit for bit those of MMVQ (another order of
+the sums), so greedy answers can differ in a few places between the two paths; within the tile path a token's output
+is the same bits alone and in any window, so drafted answers equal plain ones.
+
+## What is left
+
+1. MMQ reading the tiles directly (a load stage for the tile layout), so prompt chunks skip unpacking.
+2. Q5_K and Q8_0 in the format (Q8_0 draft models, Q5_K_M models).
+3. More than one session: a workspace per stream.
+4. Wider windows for tree drafts (several continuations checked in one window).
