@@ -399,6 +399,11 @@ void bench(const Fmt& F, const char* name, int64_t rows, int64_t cols, double ce
         const double gbs = (double) tile_bytes / (us * 1e-6) / 1e9;
         std::printf(" tile%-2d %6.1f us %5.0f GB/s %3.0f%% |", T, us, gbs, 100 * gbs / ceil_gbs);
     }
+    {   // a prompt chunk's unpacking (the bytes read and written)
+        const double us = time_us([&](int c) { tf::tiles_to_raw(F.f, cw[c], cs[c], rows, cols, craw[c], g_st); });
+        const double gbs = (double) (tile_bytes + raw.size()) / (us * 1e-6) / 1e9;
+        std::printf(" unpack %6.1f us %5.0f GB/s", us, gbs);
+    }
     std::printf("\n");
     CK(cudaGetLastError());
     for (int c = 0; c < copies; ++c) {
@@ -455,7 +460,7 @@ static int run_main(int argc, char** argv) {
     }
     if (!bench_mode) {
         std::printf("tile_gemm_test: correctness\n");
-        const int64_t shapes[][2] = {{16, 256}, {17, 512}, {100, 1024}, {1024, 4096}, {4096, 4096}, {300, 12288}};
+        const int64_t shapes[][2] = {{16, 256}, {17, 512}, {100, 1024}, {1024, 3072}, {1024, 4096}, {4096, 4096}, {300, 12288}, {200, 8192}};
         for (const Fmt* F : {&kQ4K, &kQ6K})
             for (const auto& s : shapes) correctness(*F, s[0], s[1], rng);
         if (failures) {

@@ -882,7 +882,8 @@ bool tile_layout(Model& m, std::string& err) {
     int tiled = 0;
     auto conv = [&](Linear& l) {
         const bool q4 = l.type == 12, q6 = l.type == 14;   // GGUF Q4_K, Q6_K
-        if (!l.w || !(q4 || q6) || l.rows <= 0 || l.cols % 256 != 0) return;
+        // the tile kernels and the prompt chunks' unpacker read the arrays in aligned words
+        if (!l.w || !(q4 || q6) || l.rows <= 0 || l.cols % 256 != 0 || reinterpret_cast<uintptr_t>(l.w) % 16 != 0) return;
         const size_t raw = (size_t) l.rows * (size_t) (l.cols / 256) * (q4 ? tl::kQ4KBytes : tl::kQ6KBytes);
         const size_t wbytes = q4 ? tl::q4k_tile_sizes(l.rows, l.cols).weight_bytes : tl::q6k_tile_sizes(l.rows, l.cols).weight_bytes;
         const tl::Format f = q4 ? tl::Format::Q4K : tl::Format::Q6K;

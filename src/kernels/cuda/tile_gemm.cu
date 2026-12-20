@@ -653,64 +653,105 @@ __global__ void q6k_repack_kernel(const uint8_t* __restrict__ raw, int64_t rows,
     }
 }
 
-// q4k_from_tiles on the card: each Q4_K byte gathered from the tiles. A weight byte of column x of blocks 2c and 2c + 1
-// (row rt of its tile) is lane 4 (rt % 8) + (x % 16) / 4's byte (x >= 16 ? 8 : 0) + (rt >= 8 ? 4 : 0) + x % 4 of pair
-// 4 sb + c; the 12 scale bytes are the 6-bit scales and minimums packed back as Q4_K stores them
-__global__ void q4k_unpack_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ sc, int64_t rows, int64_t cols,
-                                  uint8_t* __restrict__ raw) {
-    const int64_t pairs = cols / kPair, supers = cols / kSuper, row_bytes = supers * kQ4KBytes, n = rows * row_bytes;
-    const int64_t step = (int64_t) gridDim.x * blockDim.x;
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += step) {
-        const int64_t row = i / row_bytes, sb = (i % row_bytes) / kQ4KBytes, t = row / kTileRows;
-        const int rt = (int) (row % kTileRows), k = (int) (i % kQ4KBytes);
-        const uint8_t* s = sc + (t * supers + sb) * kScaleTileBytes + rt * kScaleRowBytes;   // d, dmin, 8 scales, 8 minimums
-        uint8_t out;
-        if (k < 4) out = s[k];
-        else if (k < 8) out = (uint8_t) (s[4 + (k - 4)] | ((s[8 + (k - 4)] >> 4) << 6));
-        else if (k < 12) out = (uint8_t) (s[12 + (k - 8)] | ((s[16 + (k - 8)] >> 4) << 6));
-        else if (k < 16) out = (uint8_t) ((s[8 + (k - 12)] & 0xF) | ((s[16 + (k - 12)] & 0xF) << 4));
-        else {
-            const int c = (k - 16) / 32, x = (k - 16) % 32;
-            const int lane = 4 * (rt % 8) + (x % 16) / 4, j = (x >= 16 ? 8 : 0) + (rt >= 8 ? 4 : 0) + x % 4;
-            out = w[(t * pairs + sb * 4 + c) * kPairBytes + lane * 16 + j];
+// The unpackers: one warp per (row tile, super-block). Its tile bytes (weights and scales, contiguous in the tile
+// arrays) are read whole into shared memory in 4-byte words, then the 16 rows' GGUF blocks are written from there.
+constexpr int kUnpackWarps = 4;
+
+// q4k_from_tiles: a weight byte of column x of blocks 2c and 2c + 1 (row rt of its tile) is lane 4 (rt % 8) + (x % 16) / 4's
+// byte (x >= 16 ? 8 : 0) + (rt >= 8 ? 4 : 0) + x % 4 of pair 4 sb + c, so four columns are one aligned word of a lane and
+// a row block's 144 bytes go out as 9 16-byte words (the block starts 16-byte aligned: 144 = 9 x 16); the 12 scale
+// bytes are the 6-bit scales and minimums packed back as Q4_K stores them
+__global__ void __launch_bounds__(32 * kUnpackWarps) q4k_unpack_kernel(const uint32_t* __restrict__ w, const uint32_t* __restrict__ sc,
+                                                                       int64_t rows, int supers, int64_t units,
+                                                                       uint8_t* __restrict__ raw) {
+    constexpr int kWords = 4 * kPairBytes / 4, kScaleWords = kScaleTileBytes / 4;
+    __shared__ uint32_t sw[kUnpackWarps][kWords];
+    __shared__ uint32_t ss[kUnpackWarps][kScaleWords];
+    const int wi = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int64_t u = (int64_t) blockIdx.x * kUnpackWarps + wi;   // t * supers + sb: pairs 4u .. 4u + 3, scale tile u
+    if (u >= units) return;
+    for (int i = lane; i < kWords; i += 32) sw[wi][i] = __ldg(w + u * kWords + i);
+    for (int i = lane; i < kScaleWords; i += 32) ss[wi][i] = __ldg(sc + u * kScaleWords + i);
+    __syncwarp();
+    const int64_t t = u / supers, sb = u % supers, row_bytes = (int64_t) supers * kQ4KBytes;
+    const uint8_t* sbytes = reinterpret_cast<const uint8_t*>(ss[wi]);
+    for (int i = lane; i < kTileRows * 9; i += 32) {
+        const int rt = i / 9, q = i % 9;
+        const int64_t row = t * kTileRows + rt;
+        if (row >= rows) continue;
+        uint32_t o[4];
+        if (q == 0) {   // d, dmin, then the scales: from the row's d, dmin, 8 scales, 8 minimums
+            const uint8_t* sr = sbytes + rt * kScaleRowBytes;
+            uint8_t hb[16];
+            for (int k = 0; k < 4; ++k) {
+                hb[k] = sr[k];
+                hb[4 + k] = (uint8_t) (sr[4 + k] | ((sr[8 + k] >> 4) << 6));
+                hb[8 + k] = (uint8_t) (sr[12 + k] | ((sr[16 + k] >> 4) << 6));
+                hb[12 + k] = (uint8_t) ((sr[8 + k] & 0xF) | ((sr[16 + k] & 0xF) << 4));
+            }
+            for (int k = 0; k < 4; ++k)
+                o[k] = (uint32_t) hb[4 * k] | ((uint32_t) hb[4 * k + 1] << 8) | ((uint32_t) hb[4 * k + 2] << 16) | ((uint32_t) hb[4 * k + 3] << 24);
+        } else {   // weight bytes 16 (q - 1) .. + 15: pair c, columns x0 .. x0 + 15
+            const int c = (q - 1) / 2, x0 = ((q - 1) % 2) * 16;
+            const int base = c * kPairBytes + 4 * (rt % 8) * 16 + (x0 >= 16 ? 8 : 0) + (rt >= 8 ? 4 : 0);
+            for (int k = 0; k < 4; ++k) o[k] = sw[wi][(base + 16 * k) / 4];
         }
-        raw[i] = out;
+        *reinterpret_cast<uint4*>(raw + row * row_bytes + sb * kQ4KBytes + 16 * q) = make_uint4(o[0], o[1], o[2], o[3]);
     }
 }
 
-// value k (0..255, 6 bits) of row rt of a row tile's Q6_K super-block, read from its 3072 tile bytes (q6k_tile_value)
-__device__ __forceinline__ int q6_tile_value(const uint8_t* super, int rt, int k) {
-    const int s = k / 64, kb = (k % 64) / 16, q = (k % 16) / 4, b = k % 4;
+// values v0 .. v0 + 3 (v0 % 4 == 0, 6 bits each, one a byte) of row rt of a row tile's Q6_K super-block, from its 3072
+// tile bytes as words (q6k_tile_value): one word of low nibbles and one of top bits, as the product builds its registers
+__device__ __forceinline__ uint32_t q6_tile_values4(const uint32_t* super, int rt, int v0) {
+    const int s = v0 / 64, kb = (v0 % 64) / 16, q = (v0 % 16) / 4;
     const int r = 2 * kb + (rt >= 8 ? 1 : 0), l = 4 * (rt % 8) + q;
-    const uint8_t* seg = super + s * kQ6SegBytes;
-    const uint8_t lb = seg[l * 16 + 4 * (r % 4) + b], hb = seg[512 + l * 8 + 4 * (r / 4) + b];
-    return ((r < 4 ? lb : lb >> 4) & 0xF) | (((hb >> (2 * (r % 4))) & 3) << 4);
+    const uint32_t* seg = super + s * (kQ6SegBytes / 4);
+    const uint32_t lo = seg[l * 4 + r % 4], hi = seg[128 + l * 2 + r / 4];
+    return ((r < 4 ? lo : lo >> 4) & 0x0F0F0F0Fu) | (((hi >> (2 * (r % 4))) & 0x03030303u) << 4);
 }
 
-// q6k_from_tiles on the card: each Q6_K byte (ql: two values' low nibbles, qh: four values' top bits, the int8 scales,
-// d) gathered from the tiles
-__global__ void q6k_unpack_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ sc, int64_t rows, int64_t cols,
-                                  uint8_t* __restrict__ raw) {
-    const int64_t supers = cols / kSuper, row_bytes = supers * kQ6KBytes, n = rows * row_bytes;
-    const int64_t step = (int64_t) gridDim.x * blockDim.x;
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += step) {
-        const int64_t row = i / row_bytes, sb = (i % row_bytes) / kQ6KBytes, t = row / kTileRows;
-        const int rt = (int) (row % kTileRows), k = (int) (i % kQ6KBytes);
-        const uint8_t* super = w + (t * supers + sb) * kQ6SuperBytes;
-        const uint8_t* s = sc + (t * supers + sb) * kQ6ScaleTileBytes + rt * kQ6ScaleRowBytes;   // d, 16 scales
-        uint8_t out;
-        if (k < 128) {   // ql: value 128 n + 32 h + l in the low nibble, 128 n + 32 (h + 2) + l in the high one
-            const int nn = k / 64, h = (k % 64) / 32, l = k % 32;
-            out = (uint8_t) ((q6_tile_value(super, rt, 128 * nn + 32 * h + l) & 0xF) |
-                             ((q6_tile_value(super, rt, 128 * nn + 32 * (h + 2) + l) & 0xF) << 4));
-        } else if (k < 192) {   // qh: the top bits of parts 0..3 at l
-            const int nn = (k - 128) / 32, l = (k - 128) % 32;
-            out = 0;
+// q6k_from_tiles: a row block's 210 bytes are 32 words of ql (two values' low nibbles a byte), 16 of qh (four values'
+// top bits a byte), 4 of int8 scales and d; each word goes out as two 2-byte words (the block starts 2-byte aligned)
+__global__ void __launch_bounds__(32 * kUnpackWarps) q6k_unpack_kernel(const uint32_t* __restrict__ w, const uint32_t* __restrict__ sc,
+                                                                       int64_t rows, int supers, int64_t units,
+                                                                       uint8_t* __restrict__ raw) {
+    constexpr int kWords = kQ6SuperBytes / 4, kScaleWords = kQ6ScaleTileBytes / 4, kItems = 32 + 16 + 4 + 1;
+    __shared__ uint32_t sw[kUnpackWarps][kWords];
+    __shared__ uint32_t ss[kUnpackWarps][kScaleWords];
+    const int wi = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int64_t u = (int64_t) blockIdx.x * kUnpackWarps + wi;   // t * supers + sb: super-block u, scale tile u
+    if (u >= units) return;
+    for (int i = lane; i < kWords; i += 32) sw[wi][i] = __ldg(w + u * kWords + i);
+    for (int i = lane; i < kScaleWords; i += 32) ss[wi][i] = __ldg(sc + u * kScaleWords + i);
+    __syncwarp();
+    const int64_t t = u / supers, sb = u % supers, row_bytes = (int64_t) supers * kQ6KBytes;
+    const uint8_t* sbytes = reinterpret_cast<const uint8_t*>(ss[wi]);
+    for (int i = lane; i < kTileRows * kItems; i += 32) {
+        const int rt = i / kItems, j = i % kItems;
+        const int64_t row = t * kTileRows + rt;
+        if (row >= rows) continue;
+        const uint8_t* sr = sbytes + rt * kQ6ScaleRowBytes;   // d, then 16 int8 scales
+        uint16_t* dst = reinterpret_cast<uint16_t*>(raw + row * row_bytes + sb * kQ6KBytes);
+        if (j == 52) {   // d, the block's last 2 bytes
+            dst[104] = (uint16_t) (sr[0] | (sr[1] << 8));
+            continue;
+        }
+        uint32_t word;
+        if (j < 32) {   // ql bytes 4j..: values 128 n + 32 h + l (low nibble) and 128 n + 32 (h + 2) + l (high)
+            const int nn = j / 16, h = (j % 16) / 8, l = 4 * (j % 8);
+            word = (q6_tile_values4(sw[wi], rt, 128 * nn + 32 * h + l) & 0x0F0F0F0Fu) |
+                   ((q6_tile_values4(sw[wi], rt, 128 * nn + 32 * (h + 2) + l) & 0x0F0F0F0Fu) << 4);
+        } else if (j < 48) {   // qh bytes 128 + 4 (j - 32)..: the top bits of parts 0..3 at l
+            const int nn = (j - 32) / 8, l = 4 * ((j - 32) % 8);
+            word = 0;
             for (int part = 0; part < 4; ++part)
-                out = (uint8_t) (out | (((q6_tile_value(super, rt, 128 * nn + 32 * part + l) >> 4) & 3) << (2 * part)));
-        } else if (k < 208) out = s[2 + (k - 192)];
-        else out = s[k - 208];
-        raw[i] = out;
+                word |= ((q6_tile_values4(sw[wi], rt, 128 * nn + 32 * part + l) >> 4) & 0x03030303u) << (2 * part);
+        } else {   // scale bytes 4 (j - 48)..
+            const uint8_t* q = sr + 2 + 4 * (j - 48);
+            word = (uint32_t) q[0] | ((uint32_t) q[1] << 8) | ((uint32_t) q[2] << 16) | ((uint32_t) q[3] << 24);
+        }
+        dst[2 * j] = (uint16_t) word;
+        dst[2 * j + 1] = (uint16_t) (word >> 16);
     }
 }
 
@@ -746,12 +787,18 @@ bool tiles_on_device(Format f, const void* raw, int64_t rows, int64_t cols, void
 
 bool tiles_to_raw(Format f, const void* weights, const void* scales, int64_t rows, int64_t cols, void* raw, void* stream) {
     if (rows < 1 || cols < kSuper || cols % kSuper != 0) return false;
-    const auto* w = static_cast<const uint8_t*>(weights);
-    const auto* sc = static_cast<const uint8_t*>(scales);
+    // 4-byte words read, 16-byte (Q4_K) or 2-byte (Q6_K) words written
+    if (reinterpret_cast<uintptr_t>(weights) % 4 || reinterpret_cast<uintptr_t>(scales) % 4 ||
+        reinterpret_cast<uintptr_t>(raw) % (f == Format::Q4K ? 16 : 2))
+        return false;
+    const auto* w = static_cast<const uint32_t*>(weights);
+    const auto* sc = static_cast<const uint32_t*>(scales);
     auto* r = static_cast<uint8_t*>(raw);
     auto s = static_cast<cudaStream_t>(stream);
-    if (f == Format::Q4K) q4k_unpack_kernel<<<1024, 256, 0, s>>>(w, sc, rows, cols, r);
-    else q6k_unpack_kernel<<<1024, 256, 0, s>>>(w, sc, rows, cols, r);
+    const int supers = (int) (cols / kSuper);
+    const int64_t units = (rows + kTileRows - 1) / kTileRows * supers, blocks = (units + kUnpackWarps - 1) / kUnpackWarps;
+    if (f == Format::Q4K) q4k_unpack_kernel<<<(unsigned) blocks, 32 * kUnpackWarps, 0, s>>>(w, sc, rows, supers, units, r);
+    else q6k_unpack_kernel<<<(unsigned) blocks, 32 * kUnpackWarps, 0, s>>>(w, sc, rows, supers, units, r);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 

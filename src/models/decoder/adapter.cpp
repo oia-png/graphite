@@ -369,8 +369,17 @@ private:
             err = "decoder: --kv " + req.kv + ": the fp16 cache only for now";
             return false;
         }
+        // The tile format (docs/design/tile-format.md) by default for a model with a draft model: its verify windows of up
+        // to 8 drafts cost about one token's read on the tile product, where MMVQ reads the matrix again for every row.
+        // Without one, decode is single rows, where MMVQ is faster. --exp tile_gemm=1 or =0 forces it.
+        // One session only: the tile products share one workspace (dense/forward.cpp).
+        const double tile_flag = core::exp_flag("tile_gemm", -1.0);
+        tile_gemm_ = tile_flag < 0 ? draft_ != nullptr : tile_flag > 0;
+        if (tile_gemm_ && o.sessions > 1) {
+            basalt::log::warn("basalt decoder", "%s: the tile format runs with one session; off for %d", arch_.c_str(), o.sessions);
+            tile_gemm_ = false;
+        }
         // one allocation for every tensor the stack reads from the card (a Q4_K matrix in the tile format: room for its tiles)
-        tile_gemm_ = core::exp_flag("tile_gemm", 0.0) > 0;
         o.tile_gemm = tile_gemm_;
         uint64_t bytes = 0;
         for (const auto& [name, t] : tensors_)
