@@ -17,6 +17,7 @@ struct Diag {
     std::string trace_dir;     ///< --trace-dir DIR: where the dumps go (default: basalt-traces)
     double trace_gap_ms = 0;   ///< --trace-gap-ms MS: a decode gap of MS or more dumps the flight recorder (at most once a minute)
     std::string draft_log;     ///< --draft-log FILE: one line per verify window (width, accepted, ms)
+    std::string dump_hidden;   ///< --dump-hidden FILE: the dense stack's prompt chunks' final hidden rows (gru_train's data)
     bool zero_doorbell = false;   ///< --force-zero-doorbell: every window on the zero-doorbell graph (a scheduling test)
     bool main_card_bits = false;   ///< --diag-main-card-bits: a stage on another card computes the main card's bits (its cuBLAS algorithms, the SM count its kernels plan by): the bitwise A/B of a peer or a split against one card
     std::map<std::string, double> exp;   ///< --exp NAME=V: short-lived experiment gates, removed when they resolve

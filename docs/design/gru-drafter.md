@@ -17,7 +17,7 @@ ReDrafter, arXiv 2403.09919): no second model, about 110 MB beside an 8B model, 
 ## Training (src/spec/gru_train.cu)
 
 1. The model writes its own answers (a few hundred prompts, sampled), as for the Markov table.
-2. An engine run with `BASALT_DUMP_HIDDEN=<file>` reads each answer back as a prompt and writes the final hidden rows.
+2. An engine run with `--dump-hidden FILE` reads each answer back as a prompt and writes the final hidden rows.
 3. `gru_train --dump ... --index ... --gguf MODEL.gguf --out MODEL.bgru` takes the head and embedding rows from the GGUF,
    trains with its own backward pass (products on cuBLAS, TF32; all K steps' head product as one GEMM; no gradient for
    the frozen head) and checks the result by simulating the drafting loop on held-out answers.

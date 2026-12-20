@@ -1,6 +1,7 @@
 // src/dense/forward_chunk.cpp - a prompt chunk of the dense stack: its start, its layers, its finish, and the block
 // drafter's context from a chunk and from a window.
 #include "forward_ops.hpp"
+#include "basalt/core/diag.hpp"
 
 namespace basalt::dense {
 
@@ -149,13 +150,13 @@ bool chunk_finish(Model& m, SessionState& st, int T, int64_t pos, std::string& e
                      pos3 != nullptr ? mtp_pos3.data() : nullptr);
 }
 
-// BASALT_DUMP_HIDDEN=<file> (the GRU drafter's training rows, src/spec/gru_train.cu): every prompt chunk's final hidden
-// rows, after the output norm, appended to the file as {int64 first position, int32 rows, int32 width} and rows x width
-// BF16. The prompt's last token runs as a decode window, so its row is not among them.
+// --dump-hidden FILE (the GRU drafter's training rows, src/spec/gru_train.cu): every prompt chunk's final hidden rows,
+// after the output norm, appended to the file as {int64 first position, int32 rows, int32 width} and rows x width BF16.
+// The prompt's last token runs as a decode window, so its row is not among them.
 std::FILE* hidden_dump() {
     static std::FILE* f = [] {
-        const char* p = std::getenv("BASALT_DUMP_HIDDEN");
-        return p && *p ? std::fopen(p, "ab") : nullptr;
+        const std::string& p = core::diagnostics().dump_hidden;
+        return p.empty() ? nullptr : std::fopen(p.c_str(), "ab");
     }();
     return f;
 }

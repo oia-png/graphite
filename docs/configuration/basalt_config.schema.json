@@ -148,6 +148,7 @@
     "greedy": {"type": "boolean", "description": "Argmax decoding."},
     "dump-residual": {"type": ["string", "number"], "description": "Write residual or head inputs as f32, for bisecting."},
     "dump-routing": {"type": ["string", "number"], "description": "Routed expert ids and weights per layer and position."},
+    "dump-hidden": {"type": ["string", "number"], "description": "append every prompt chunk's final hidden rows (after the output norm, BF16) to FILE: the GRU drafter's training data (gru_train)"},
     "no-capture": {"type": "boolean", "description": "Run layers directly, not as graphs. Needs `--no-pool`."},
     "vision-external": {"type": "boolean", "description": "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."},
     "no-prompt-skip": {"type": "boolean", "description": "DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"},

@@ -161,6 +161,8 @@ dump-residual.doc = {binary = "CLI", text = "Write residual or head inputs as f3
 dump-routing.flag = {value = "PATH", type = "string", models = ["qwen4exp"]}
 dump-routing.help = "write the routed expert ids and weights per layer per position"
 dump-routing.doc = {binary = "CLI", text = "Routed expert ids and weights per layer and position."}
+dump-hidden.flag = {value = "FILE", type = "string", models = ["qwen35", "qwen35moe", "llama", "qwen2", "qwen3"]}
+dump-hidden.help = "append every prompt chunk's final hidden rows (after the output norm, BF16) to FILE:\nthe GRU drafter's training data (gru_train)"
 no-capture.flag = {models = ["qwen4exp"]}
 no-capture.help = "run the layers directly instead of replaying graphs"
 no-capture.doc = {binary = "CLI", text = "Run layers directly, not as graphs. Needs `--no-pool`."}

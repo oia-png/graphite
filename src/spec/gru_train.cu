@@ -8,7 +8,7 @@
 //   gru_train --eval MODEL.bgru --dump ... --index ... --gguf ... [--kind K]   (no training: a drafter's held-out
 //             simulation on the index's held-out answers, e.g. answers the engine wrote, to set against its decoding)
 //
-// hidden.bin: what an engine run with BASALT_DUMP_HIDDEN wrote (prompt chunks' rows after the output norm, BF16).
+// hidden.bin: what an engine run with --dump-hidden wrote (prompt chunks' rows after the output norm, BF16).
 // hidden_index.bin: the answers in it, "HIDX" v1: u32 count, then per answer u32 set (0 held out, 1 training),
 // u32 start (where the answer begins in its token ids), u32 n_ids, u32 0, u64 from, u64 to (its byte range of the dump),
 // then n_ids int32 token ids of the whole prompt (template and answer).

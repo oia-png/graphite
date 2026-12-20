@@ -79,6 +79,8 @@
 "  --top-k N --top-p F --temperature F\n"
 "  --dump-residual PATH write the final R (hc x n_embd, f32) for head bisection\n"
 "  --dump-routing PATH  write the routed expert ids and weights per layer per position\n"
+"  --dump-hidden FILE   append every prompt chunk's final hidden rows (after the output norm, BF16) to FILE:\n"
+"                       the GRU drafter's training data (gru_train)\n"
 "  --no-capture         run the layers directly instead of replaying graphs\n"
 "  --vision             --serve takes images and videos, encoded in this process (it reads the model\n"
 "                       file's vision/mmproj in place): ENC and ENCV requests borrow expert-cache slots\n"
