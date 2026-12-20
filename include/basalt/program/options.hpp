@@ -68,8 +68,8 @@ struct CommonOptions {
     int64_t kv_resident = model::flag_default::kv_resident;
     /// --kv-window N: the newest N cells of each attention layer stay in VRAM and older ones go to an archive on disk, from
     /// which the magnifier brings back the blocks a prompt wants (0: off; qwen4exp, one slot)
-    int64_t kv_window = 0;
-    int64_t kv_magnifier = 8192;   ///< --kv-magnifier-cells: cells per layer the magnifier brings back
+    int64_t kv_window = model::flag_default::kv_window;
+    int64_t kv_magnifier = model::flag_default::kv_magnifier_cells;   ///< --kv-magnifier-cells: cells per layer the magnifier brings back
     /// --kv-archive-dir PATH: where --kv-window keeps its archive (empty: the system's temporary folder)
     std::string kv_archive_dir;
     /// --kv-archive-codec FILE: the archive's pages coded with KVTC (a calibration file; empty: q4_0 pages as they are)
@@ -159,7 +159,7 @@ struct CommonOptions {
     /// --draft-gru FILE: a GRU drafter of the model (src/spec/gru_train.cu) whose chain from the model's own state is the
     /// drafts (the decoder family; empty: none). --draft-gru-floor P: its chain stops under this probability (0.2).
     std::string draft_gru;
-    float draft_gru_floor = 0.2f;
+    float draft_gru_floor = (float) model::flag_default::draft_gru_floor;
     /// --reproducible: the decisions that otherwise follow measured times (the draft policy's window costs, the batch
     /// rounds' arms, the adaptive tier's steps, the prompt split's cut, the link speed the expert split plans with) use
     /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.
