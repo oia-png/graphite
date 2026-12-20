@@ -107,12 +107,12 @@ int main() {
         const int64_t active = (c.pos0 + c.nq) / R + 1;
         ck(cudaMemset(d_a, 0, (size_t) c.nq * MAXB * 4), "z");
         ck(cudaMemset(d_b, 0, (size_t) c.nq * MAXB * 4), "z");
-        k::qsa_block_scores_wide(d_pooled, d_dead, d_q, d_steps, c.nq, MAXB, S, d_a, st, active);
-        if (!k::qsa_block_scores_tc_wide(d_pooled, d_dead, d_q, d_steps, c.nq, MAXB, S, d_b, st, active)) {
+        k::qsa_block_scores_wide(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, c.nq, MAXB, S, d_a, st, active);
+        if (!k::qsa_block_scores_tc_wide(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, c.nq, MAXB, S, d_b, st, active)) {
             can_run = false;
             break;
         }
-        const bool h16 = k::qsa_block_scores_h16_wide(d_pooled, d_dead, d_q, d_steps, c.nq, MAXB, S, d_c, st, active);
+        const bool h16 = k::qsa_block_scores_h16_wide(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, c.nq, MAXB, S, d_c, st, active);
         ck(cudaStreamSynchronize(st), "scores");
         const std::vector<float> a = down(d_a, (size_t) c.nq * MAXB);
         k::qsa_block_topk(d_a, d_steps, c.nq, MAXB, cap, S, d_ia, st, active);
@@ -174,9 +174,9 @@ int main() {
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);
     const auto run = [&](int which) {
-        if (which == 1) k::qsa_block_scores_tc_wide(d_pooled, d_dead, d_q, d_steps, c.nq, MAXB, S, d_b, st, active);
-        else if (which == 2) k::qsa_block_scores_h16_wide(d_pooled, d_dead, d_q, d_steps, c.nq, MAXB, S, d_c, st, active);
-        else k::qsa_block_scores_wide(d_pooled, d_dead, d_q, d_steps, c.nq, MAXB, S, d_a, st, active);
+        if (which == 1) k::qsa_block_scores_tc_wide(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, c.nq, MAXB, S, d_b, st, active);
+        else if (which == 2) k::qsa_block_scores_h16_wide(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, c.nq, MAXB, S, d_c, st, active);
+        else k::qsa_block_scores_wide(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, c.nq, MAXB, S, d_a, st, active);
     };
     const auto time_ms = [&](int which) {
         for (int w = 0; w < 2; ++w) run(which);   // warm-up

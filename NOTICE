@@ -3,9 +3,9 @@ Copyright 2026 oia-png
 
 Licensed under the Apache License, Version 2.0 (the full text is in LICENSE).
 
-graphite is a fork of Basalt (https://github.com/jesdga95/basalt), version 0.7.0:
+graphite is a fork of Basalt (https://github.com/jesdga95/basalt), version 0.10.0:
 Basalt - Copyright (c) 2026 Jesus Gulfo - MIT License (the full text is in LICENSE-BASALT).
-Basalt is based on Strata (https://github.com/Niko1221/Strata) - Copyright (c) 2026 Niko1221 and the Strata
+Basalt includes code from Strata (https://github.com/Niko1221/Strata) - Copyright (c) 2026 Niko1221 and the Strata
 contributors - MIT License (the full text is in THIRD_PARTY_LICENSES).
 
 graphite keeps Basalt's engine, models, kernels, server and documentation and changes or adds to them. Every file it

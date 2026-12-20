@@ -16,6 +16,7 @@
 #include "basalt/kernels/tile_format.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -227,7 +228,7 @@ private:
         dreq.spec = 0;
         dreq.draft = false;
         dreq.draft_model.clear();
-        dreq.kv_pool = false;
+        dreq.kv_floor = 0;   // its sessions keep their own cells (as_draft_): no pool, no floor
         dreq.vram_reserve_mib = 0;
         draft_ = std::make_unique<Loaded>();
         draft_->as_draft_ = true;
@@ -364,7 +365,9 @@ private:
         }
         if (draft_) o.sessions = 1;
         o.arch = arch_;
-        o.kv_pool = req.kv_pool && !as_draft_;   // a draft model's sessions keep their own cells
+        // one card: every cell from the KV pool, its floor (--kv-pool full|N) as asked; a draft model's sessions keep their own cells
+        o.kv_pool = !as_draft_;
+        o.kv_floor = o.kv_pool ? req.kv_floor : 0;
         if (!req.kv.empty() && req.kv != "fp16") {
             err = "decoder: --kv " + req.kv + ": the fp16 cache only for now";
             return false;
@@ -469,7 +472,7 @@ private:
                           (double) free_b / 1073741824.0);
         o.host_embedding_bytes = embd_bf16;
         o.gpu_weight_bytes = used_;
-        const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.kv_format(), o.kv_resident, o.sessions) +
+        const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
                                 dense::session_bytes(g, dense::exact_positions(o), false, o.kv_format(), o.kv_resident, 0, 0) +
                                 dense::far_bytes(g, o);
         // the load's own check: what the session and its scratch take, the reserve, and one spare of 256 MiB (not the
@@ -707,43 +710,45 @@ public:
     }
     int max_slots() const override { return kMaxRunning; }
     int quality_window() const override { return 0; }
-    // the slots cost their buffers alone while every cell backs from the KV pool
-    int pool_slots(const program::CommonOptions& o) const override { return o.kv_pool && o.kv_window <= 0 ? kMaxRunning : 1; }
+    // every cell backs from the KV pool, so the slots cost their buffers alone (one slot with the far tier, which keeps
+    // one conversation's pages)
+    bool pooled_slots(const program::CommonOptions& o) const override { return o.kv_window <= 0; }
     program::GpuModes gpu_modes() const override { return {}; }
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
-        (void) code;
-        if (model::parse_rope_flag(a, args, o.rope)) {}
-        else if (a == "--kv") o.kv = args.next("--kv");
-        else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
-        else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
-        else if (a == "--draft-model") o.draft_model = args.next("--draft-model");
-        else if (a == "--draft-table") o.draft_table = args.next("--draft-table");
-        else if (a == "--draft-gru") o.draft_gru = args.next("--draft-gru");
-        else if (a == "--kv-window") o.kv_window = std::max(0LL, std::atoll(args.next("--kv-window")));
-        else if (a == "--kv-magnifier-cells") o.kv_magnifier = std::max(0LL, std::atoll(args.next("--kv-magnifier-cells")));
-        else if (a == "--kv-archive-dir") o.kv_archive_dir = args.next("--kv-archive-dir");
-        else if (a == "--draft-gru-floor") o.draft_gru_floor = (float) std::atof(args.next("--draft-gru-floor"));
-        else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");   // a line per verify window
-        else if (a == "--exp") {   // experiment gates NAME=VALUE[,...] (basalt::core::exp_flag), as the qwen4exp family takes them
-            const std::string list = args.next("--exp");
+    model::KvFormats kv_formats() const override { return {{"fp16"}}; }
+    // the program stores the flags the common options hold (--kv, --spec, --suffix-draft, --draft-log, the rope flags,
+    // --kv-window and the archive flags); these are the decoder family's own
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args, program::CommonOptions& o,
+                    int& code) const override {
+        using model::Flag;
+        const std::string text = value.text ? value.text : "";
+        switch (row.id) {
+        case Flag::draft_model: o.draft_model = text; break;
+        case Flag::draft_table: o.draft_table = text; break;
+        case Flag::draft_gru: o.draft_gru = text; break;
+        case Flag::draft_gru_floor: o.draft_gru_floor = (float) value.real; break;
+        case Flag::exp: {   // experiment gates NAME=VALUE[,...] (basalt::core::exp_flag), as the qwen4exp family takes them
+            const std::string list = args.next(row.name);
             for (size_t at = 0; at < list.size();) {
                 size_t end = list.find(',', at);
                 if (end == std::string::npos) end = list.size();
                 const std::string kv = list.substr(at, end - at);
                 at = end + 1;
                 const size_t eq = kv.find('=');
-                if (eq == std::string::npos || eq == 0) return false;
+                if (eq == std::string::npos || eq == 0) {
+                    basalt::log::error("basalt decoder", "--exp needs NAME=VALUE");
+                    code = 2;
+                    return true;
+                }
                 basalt::core::diagnostics().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
             }
+            break;
         }
-        else return false;
+        default: return false;
+        }
         return true;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (!o.kv.empty() && o.kv != "fp16") {
-            basalt::log::error("basalt decoder", "--kv %s: the fp16 cache only for now", o.kv.c_str());
-            return 2;
-        }
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt decoder")) return code;
         if (const auto code = model::check_rope_flags(o.rope, "basalt decoder")) return code;
         if (o.spec_given && (o.spec < 0 || o.spec > kMaxWindow)) {
             basalt::log::error("basalt decoder", "--spec %d: 0 (off) to %d", o.spec, kMaxWindow);

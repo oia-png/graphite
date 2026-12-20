@@ -21,15 +21,15 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
         const core::WeightRef *wg = need(v, "ffn_gate.weight", err), *wu = need(v, "ffn_up.weight", err),
                               *wd = need(v, "ffn_down.weight", err);
         if (!wg || !wu || !wd) return false;
-        if (!i8_proj(m.gemm, v, m.mixed_h, T, {{"ffn_gate.weight", wg, m.sgate}, {"ffn_up.weight", wu, m.sup}}, err,
-                 i8::Epilogue::StoreBF16))
+        if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"ffn_gate.weight", wg, m.sgate}, {"ffn_up.weight", wu, m.sup}},
+                        err, i8::Epilogue::StoreBF16))
             return false;
-        if (wd->i8 != nullptr) {
+        if (!g.native_dense) {
             swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs, g.n_ff);
-            return i8_proj(m.gemm, v, nullptr, T, {{"ffn_down.weight", wd, m.bo}}, err, i8::Epilogue::StoreBF16);
+            return dense_proj(m.gemm, false, v, nullptr, T, {{"ffn_down.weight", wd, m.bo}}, err, i8::Epilogue::StoreBF16);
         }
         swiglu_pair_f16(m.sgate, m.sup, m.sgate, T, g.n_ff, m.cs);   // native GGUF blocks: the FP16 rows of the product
-        return i8_proj(m.gemm, v, m.sgate, T, {{"ffn_down.weight", wd, m.bo}}, err, i8::Epilogue::StoreBF16);
+        return dense_proj(m.gemm, true, v, m.sgate, T, {{"ffn_down.weight", wd, m.bo}}, err, i8::Epilogue::StoreBF16);
     }
     // ======================= MoE =======================
     const core::WeightRef *wr = need(v, "ffn_gate_inp.weight", err),
@@ -71,15 +71,20 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     // (the sync below also orders this layer's writes of slot/src/bounds after the previous
     // layer's kernels that read them)
     if (grp_mapped) copy_i32(m.grp_dev, m.ids, T * K, m.cs);
-    else cudaMemcpyAsync(m.ids_host.data(), m.ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost, m.cs);
-    // CPU share (small chunks, experts with a host copy): the layer's activations go to the host on
-    // their own stream while the routing is read
-    if (!cpu_download()) return false;
+    else if (cudaMemcpyAsync(m.ids_host.data(), m.ids, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, m.cs) != cudaSuccess) {
+        err = "prefill: cannot read expert IDs";
+        return false;
+    }
+    // Widen before the routing sync so both the CPU copy and the GPU products see the same FP32 rows.
+    if (cpu_maybe) m.mixed32(T, m.cs);
     // a stall here is the GPU (this layer's attention and router, or the previous layer's
     // work), not the host: the watchdog's report says so (only its text changes)
     core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
                       l, p0);
-    cudaStreamSynchronize(m.cs);
+    if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+        err = "prefill: waiting for expert routing failed";
+        return false;
+    }
     core::progress_at("reading the prompt (batched): layer", l, p0);
     if (guess_for == l + 1) {   // the guessed rows per expert of the next layer
         m.guess_rows.assign((size_t) m.g->n_expert, 0);
@@ -135,14 +140,17 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);
         copy_i32(m.src_dev, m.grp_dev + 2 * m.grp_tk, T * K, m.cs);
     } else {
-        cudaMemcpyAsync(m.slot_dev, m.slot_host.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice, m.cs);
-        cudaMemcpyAsync(m.src_dev, m.src_host.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice, m.cs);
+        const size_t bytes = (size_t) T * K * sizeof(int32_t);
+        if (cudaMemcpyAsync(m.slot_dev, slot_h, bytes, cudaMemcpyHostToDevice, m.cs) != cudaSuccess ||
+            cudaMemcpyAsync(m.src_dev, src_h, bytes, cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+            err = "prefill: cannot submit expert row indexes";
+            return false;
+        }
     }
     // the experts, in id order: resident ones from VRAM, the others through the staging ring
     for (int32_t e = 0; e < m.g->n_expert; ++e)
         if (m.cnt[(size_t) e] > 0 && (on_cpu.empty() || !on_cpu[(size_t) e]))
             (!on_peer.empty() && on_peer[(size_t) e] ? order_peer : order).push_back(e);
-    // CPU share: the pool runs the CPU's experts while this thread stages and runs the GPU's; their
     return true;
 }
 

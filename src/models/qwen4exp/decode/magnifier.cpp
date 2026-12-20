@@ -178,7 +178,7 @@ bool probe(const QsaState& st, int qsa_index, int64_t pos0, int64_t end, int64_t
     const auto mt0 = std::chrono::steady_clock::now();
     const int64_t last_bid = steps_host[(size_t) ((T - 1) * k::kStepCount + k::kStepNBid)];
     const int64_t active = std::min(nb, last_bid + 1);
-    k::qsa_block_scores(st.idx_pooled, st.idx_dead, P.q, P.steps, R, max_blocks, s, scratch, stream, active);
+    k::qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, P.q, P.steps, R, max_blocks, s, scratch, stream, active);
     k::qsa_block_topk(scratch, P.steps, R, max_blocks, cap, s, P.ids, stream, active);
     P.h_ids.resize((size_t) (R * cap));
     if (cudaMemcpyAsync(P.h_ids.data(), P.ids, P.h_ids.size() * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||

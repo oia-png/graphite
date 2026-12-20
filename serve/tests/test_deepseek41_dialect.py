@@ -204,6 +204,25 @@ class Parse(unittest.TestCase):
         text = CALLS + invoke("write", body=value) + CALLS_END
         self.all_splits(text, False, ("", "", [("write", {"body": value})]))
 
+    def test_union_string_and_escaped_close_tag_in_json_object(self):
+        # String branch via string="true" and object branch via string="false" with \u003c-escaped close tag
+        plain = CALLS + invoke("SendMessage", to="alice", message="line1\nline2") + CALLS_END
+        self.all_splits(plain, False, ("", "", [("SendMessage", {"to": "alice", "message": "line1\nline2"})]))
+        escaped_obj = (
+            '{"type":"shutdown_response","request_id":"r1","approve":true,'
+            '"reason":"keep \\u003c/｜DSML｜ parameter> intact"}'
+        )
+        structured = CALLS + invoke("SendMessage", to="alice", message=(escaped_obj, False)) + CALLS_END
+        self.all_splits(structured, False, ("", "", [("SendMessage", {
+            "to": "alice",
+            "message": {
+                "type": "shutdown_response",
+                "request_id": "r1",
+                "approve": True,
+                "reason": "keep </｜DSML｜ parameter> intact",
+            },
+        })]))
+
     def test_unicode_value(self):
         text = CALLS + invoke("f", s="你好 😀") + CALLS_END
         self.all_splits(text, False, ("", "", [("f", {"s": "你好 😀"})]))
@@ -262,6 +281,14 @@ class Parse(unittest.TestCase):
         self.assertEqual((reasoning, content), (ref["reasoning_content"], ref["content"]))
         self.assertEqual([(c.name, c.arguments) for c in calls],
                          [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in ref["tool_calls"]])
+
+    def test_parameter_without_invoke_is_neither_a_call_nor_answer_text(self):
+        broken = CALLS + '<｜DSML｜ parameter name="code">private</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
+        for text, expected in ((broken, ""), (broken + CALLS_END + "After.", "After.")):
+            for cuts in ([], list(range(1, len(text)))):
+                result = parse(text, False, cuts, tools=[{"name": "run"}])
+                self.assertEqual(result, ("", expected, [], []))
+        self.assertEqual(parse(broken, False)[1], broken)
 
     def test_malformed_invoke_does_not_stall_or_drop_tail(self):
         # malformed parameter tag inside invoke recovers cleanly and preserves trailing text

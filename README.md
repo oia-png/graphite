@@ -1,6 +1,6 @@
 # graphite
 
-graphite is a fork of [Basalt](https://github.com/jesdga95/basalt) 0.7.0, the local inference engine for NVIDIA Blackwell
+graphite is a fork of [Basalt](https://github.com/jesdga95/basalt) 0.10.0, the local inference engine for NVIDIA Blackwell
 GPUs by Jesús Gulfo. It keeps Basalt's engine, models and API, and aims it at an ordinary machine: everything here is
 tuned and measured on one laptop with an 8 GB RTX 5070 Laptop GPU (sm_120), an i7-14650HX and 32 GB of single-channel
 DDR5. The server speaks the OpenAI and Anthropic APIs, as Basalt's does. Basalt's own README is kept in

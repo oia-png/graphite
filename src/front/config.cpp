@@ -79,7 +79,7 @@ std::string cyrillic_draft_vocab(const std::string& pack, std::string& err) {
     if (fs::is_regular_file(out, ec)) return out.string();
     core::ModelFile m;
     std::vector<uint8_t> raw;
-    if (!m.open(pack, err) || !m.read("mtp/draft_vocab", raw, err)) {
+    if (!m.open(pack, err, true) || !m.read("mtp/draft_vocab", raw, err)) {
         err = "draft-vocab cyrillic: " + pack + ": " + (err.empty() ? "no draft vocabulary (mtp/draft_vocab)" : err);
         return {};
     }
@@ -188,7 +188,12 @@ bool config_from_json(const Json& c, const std::string& path, const fs::path& he
                 cfg.engine_args.insert(cfg.engine_args.end(), {"--max-running", std::to_string(v.as_int())});
                 cfg.max_running = (int) v.as_int();
             }
-            else if (n == "kv-pool" && v.is_bool() && !v.as_bool()) cfg.engine_args.insert(cfg.engine_args.end(), {"--kv-pool", "off"});
+            else if (n == "kv-pool") {   // true, "full" or a count of tokens (serve/config.py); the pool is always on
+                if (v.is_string() || v.is_number()) cfg.engine_args.insert(cfg.engine_args.end(), {"--kv-pool", value_text(v)});
+                else if (v.is_bool() && !v.as_bool())
+                    std::fprintf(stderr, "[server] note: \"kv-pool\": false is not an engine setting any more (the pool is "
+                                         "always on); true, \"full\" or a count of tokens\n");
+            }
             else if (n == "temperature" || n == "top-p" || n == "top-k" || n == "min-p" || n == "presence-penalty" || n == "frequency-penalty" ||
                      n == "repetition-penalty" || n == "penalty-last-n" || n == "seed")
                 cfg.sampling_defaults[n == "top-p" ? "top_p" : n == "top-k" ? "top_k" : n == "min-p" ? "min_p" : n == "presence-penalty" ? "presence_penalty"

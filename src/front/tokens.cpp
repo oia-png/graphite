@@ -81,7 +81,7 @@ std::string utf8_clean(std::string_view s, std::string* tail) {
 
 bool Vocab::load_pack(const std::string& pack, std::string& err) {
     core::ModelFile m;
-    if (!m.open(pack, err)) return false;
+    if (!m.open(pack, err, true)) return false;   // a pack in parts: each section is read from its own part
     std::vector<uint8_t> vj, mj, tj, cj;
     if (!m.read("tokenizer/vocab.json", vj, err) || !m.read("tokenizer/merges.txt", mj, err) ||
         !m.read("tokenizer/token_type.json", tj, err) || !m.read("tokenizer/tokenizer.json", cj, err)) {
@@ -112,7 +112,7 @@ bool Vocab::load_pack(const std::string& pack, std::string& err) {
 
 bool Vocab::encode(std::string_view text, bool parse_special, std::vector<int32_t>& out, std::string& err) {
     out.clear();
-    return tok_.encode(text, parse_special, {}, out, err);
+    return tok_.encode(text, parse_special, {}, {}, out, err);
 }
 
 bool Vocab::encode_spans(std::string_view text, const std::vector<std::pair<size_t, size_t>>& plain, std::vector<int32_t>& out,
@@ -120,7 +120,7 @@ bool Vocab::encode_spans(std::string_view text, const std::vector<std::pair<size
     out.clear();
     std::vector<program::Tokenizer::Span> spans;
     for (const auto& [a, b] : plain) spans.push_back({a, b});
-    return tok_.encode(text, true, spans, out, err);
+    return tok_.encode(text, true, spans, {}, out, err);
 }
 
 std::string Vocab::decode(const std::vector<int32_t>& ids) const {

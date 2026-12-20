@@ -1330,7 +1330,7 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
     if (!vocab_.load_pack(cfg.pack, err)) return false;
     core::ModelFile m;
     std::vector<uint8_t> tbytes;
-    if (!m.open(cfg.pack, err)) return false;
+    if (!m.open(cfg.pack, err, true)) return false;   // a pack in parts: each section is read from its own part
     std::string terr;
     const bool has_template = m.read("tokenizer/chat_template.jinja", tbytes, terr);
     if (has_template && !tmpl_.parse(std::string((const char*) tbytes.data(), tbytes.size()), err)) {

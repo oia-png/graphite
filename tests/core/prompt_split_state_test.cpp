@@ -79,10 +79,10 @@ std::vector<Arr> arrays(const QsaState& st, const ModelGeometry& g) {
              {h ? st.host.k_scale : st.k_scale, scale, 0, 0}, {h ? st.host.v_scale : st.v_scale, scale, 0, 0}};
     else v = {{h ? st.host.k_pool : st.k_pool, code * 2, 0, 0}, {h ? st.host.v_pool : st.v_pool, code * 2, 0, 0}};
     for (Arr& a : v) { a.bytes = a.page * n; a.stride = a.page * mul; }
-    const uint64_t row = (uint64_t) g.idx_key_dim * 4;
-    v.push_back({st.idx_pooled, row, row * (uint64_t) st.idx_pooled_rows, row});   // "page": one pooled row
+    const uint64_t row = (uint64_t) g.idx_key_dim * 4, row16 = (uint64_t) g.idx_key_dim * 2;   // the float tail, FP16 keys
+    v.push_back({st.idx_pooled, row16, row16 * (uint64_t) st.idx_pooled_rows, (uint64_t) st.idx_pooled_stride * 2});   // "page": one pooled row
     v.push_back({st.idx_tail, 0, (uint64_t) (s.idx_block - 1) * row, 0});
-    v.push_back({st.idx_dead, 0, row, 0});
+    v.push_back({st.idx_dead, 0, row16, 0});
     v.push_back({st.idx_block_pos, 0, 4, 0});
     return v;
 }
@@ -104,7 +104,7 @@ bool range_is(const std::vector<uint8_t>& got, const std::vector<uint8_t>& want,
 void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, bool streamed = false,
                 bool elastic = false, bool k8v5 = false, bool use_2d = true) {
     qsa_set_kv_int8(int8);
-    qsa_set_kv_q4(q4);
+    qsa_set_kv_fp4(q4);
     qsa_set_kv_hybrid(hybrid);
     qsa_set_kv_k8v5(k8v5);
     const ModelGeometry g;
@@ -263,15 +263,15 @@ int main() {
     for (int dev : {0, n > 1 ? 1 : 0}) {
         run_format("fp16", false, false, false, dev);
         run_format("int8", true, false, false, dev);
-        run_format("q4", false, true, false, dev);
+        run_format("nvfp4", false, true, false, dev);
         run_format("hybrid K8V4", false, false, true, dev);
         run_format("fp16", false, false, false, dev, true);
         run_format("int8", true, false, false, dev, true);
-        run_format("q4", false, true, false, dev, true);
+        run_format("nvfp4", false, true, false, dev, true);
         // Elastic grouped KV (QsaKvGroup, page_mul > 1): both StagedCopy::copy_2d and per-page DeviceCopy fallback.
         run_format("fp16", false, false, false, dev, false, true);
         run_format("int8", true, false, false, dev, false, true);
-        run_format("q4", false, true, false, dev, false, true);
+        run_format("nvfp4", false, true, false, dev, false, true);
         run_format("hybrid K8V4", false, false, true, dev, false, true);
         run_format("K8V5", false, false, false, dev, false, true, true);
         run_format("int8", true, false, false, dev, false, true, false, false);

@@ -488,9 +488,14 @@ bool add_layer(const QsaState& st, const std::vector<std::pair<uint8_t*, uint64_
         err = "K/V archive: unexpected pool arrays";
         return false;
     }
+    if (st.idx_pooled_stride != idx_dim) {   // the parts and the zone read and write a layer's pooled rows contiguously
+        err = "K/V archive: the layer's pooled keys are interleaved with other layers'";
+        return false;
+    }
     if (!a.codec_path.empty() && !a.coded) {
         // the codec reads q4_0 pages (two arrays, K and V, of 2 heads x 4 cells x 144 bytes)
-        if (arrays.size() != 2 || arrays[0].second != 1152 || arrays[1].second != 1152) {
+        // (NVFP4 pages have the same size and another code: the codec would read them as q4_0)
+        if (arrays.size() != 2 || arrays[0].second != 1152 || arrays[1].second != 1152 || st.kv_fp4) {
             err = "K/V archive: --kv-archive-codec needs --kv q4_0";
             return false;
         }
@@ -818,7 +823,7 @@ bool zone_probe(const QsaState& st, const float* q, int64_t R, const basalt::ker
             cudaMemsetAsync(a.d_pooled + n * dim, 0, (size_t) (2 * dim) * sizeof(__half), a.stream) != cudaSuccess)
             break;
         basalt::kernels::kvtc_pooled_rope(a.d_half, n, dim, a.n_rot, L->cos_tab, L->sin_tab, nominal, 0, a.d_pooled, a.stream);
-        basalt::kernels::qsa_block_scores(a.d_pooled, a.d_pooled + (n + 1) * dim, q, a.d_steps, R, stride, s, a.d_scores,
+        basalt::kernels::qsa_block_scores(a.d_pooled, dim, a.d_pooled + (n + 1) * dim, q, a.d_steps, R, stride, s, a.d_scores,
                                           a.stream, n + 1);
         a.h_scores.resize((size_t) (R * stride));
         if (cudaMemcpyAsync(a.h_scores.data(), a.d_scores, a.h_scores.size() * 4, cudaMemcpyDeviceToHost, a.stream) !=
