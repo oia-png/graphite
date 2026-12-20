@@ -1,7 +1,8 @@
 # K/V archive, magnifier and conversation memory: design
 
-Status: design of the end state, partly done. The parts folder (`PartStore`) and the page bookkeeping (`BlockRing`) are
-engine components under `src/core/kv_archive/`; the rest lives in the Qwen4 model (`src/models/qwen4exp/decode/kv_archive.*`,
+Status: design of the end state, partly done; superseded by [kv-tiers.md](kv-tiers.md) (one implementation in core and
+the shared kernels for every model). The parts folder (`PartStore`) and the page bookkeeping (`BlockRing`) are engine
+components under `src/core/kv_archive/`; the rest lives in the Qwen4 model (`src/models/qwen4exp/decode/kv_archive.*`,
 `kvtc_codec.*`, `magnifier.*`). This page says what it becomes so that every model family can use it.
 
 ## What it does
