@@ -78,6 +78,8 @@ public:
     /// Once the window is launched: the window before's choices through the tier's lookups and promotions, then each
     /// layer's queued copies go out behind its event.
     void issue_copies();
+    /// With the route tap (--diag-route-tap): layer l's router input `x` [rows][n_embd], kept for the tap at end_window.
+    void tap(int l, int rows, const float* x, cudaStream_t stream);
     /// At the window's end (before its sync): the choices' log to the host, for the next window's issue_copies.
     void end_window(int rows, cudaStream_t stream);
     /// A session settled at a position: of the last window's rows, the `kept` from `row0` are tokens it kept. Only kept rows are learned (the tier's recency is a function of the accepted tokens, not of the window shapes);

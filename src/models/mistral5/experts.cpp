@@ -2,6 +2,7 @@
 #include "models/mistral5/experts.hpp"
 
 #include "basalt/core/diag.hpp"
+#include "basalt/core/route_tap.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -63,6 +64,14 @@ struct TierExperts::Impl {
     // kept row u8 window rows and i16 ids [layers][k]), for the copy cache's hit ceiling (docs/design/expert-executor.md)
     std::FILE* trace = nullptr;
     std::vector<int16_t> trace_row;
+    // ... and the route tap (core::RouteTap): every MoE layer's router input of a window's rows ([layer][rows_cap][n_in] on
+    // the card, read back with the choices' log), with the routers, for the lookahead's predictions
+    // (docs/design/expert-lookahead.md)
+    core::RouteTap* rtap = nullptr;
+    int tap_in = 0;
+    float* tap_x_dev = nullptr;
+    float* tap_x_h = nullptr;
+    std::vector<int32_t> tap_tokens;
     std::vector<cudaEvent_t> done_ev;    // [layer] behind the layer's merge
     // mapped: the bell, the experts' inputs [rows_cap][width], the choices [pairs], the host's rows [pairs][width]
     MoeBell* bell = nullptr;
@@ -150,6 +159,10 @@ struct TierExperts::Impl {
 
     ~Impl() {
         if (trace) std::fclose(trace);
+        if (rtap) {
+            rtap->close();
+            rtap->release();
+        }
         if (server.joinable()) {
             std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
             stop.store(true, std::memory_order_seq_cst);
@@ -173,8 +186,9 @@ struct TierExperts::Impl {
         if (d_tab) cudaFree(d_tab);
         if (log_done) cudaEventDestroy(log_done);
         if (d_log) cudaFree(d_log);
-        for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) h_tab, (void*) h_log})
+        for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) h_tab, (void*) h_log, (void*) tap_x_h})
             if (p) cudaFreeHost(p);
+        if (tap_x_dev) cudaFree(tap_x_dev);
         if (acts) platform::free_aligned(acts);
     }
 
@@ -711,6 +725,12 @@ struct TierExperts::Impl {
             }
             std::fflush(trace);
         }
+        if (rtap) {   // the window's router inputs and choices; its kept rows are the ones its sessions settled from row 0
+            rtap->window(log_rows, tap_tokens.data(), 0, tap_x_h, h_log, rows_cap, nullptr);
+            int kept = 0;
+            while (kept < log_rows && row_kept[(size_t) kept]) ++kept;
+            rtap->keep(kept);
+        }
         {
             std::lock_guard<std::mutex> lk(tier_mu);
             tier->begin_token(log_rows);
@@ -865,6 +885,45 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
             }
             basalt::log::info("basalt mistral5", "route trace: the kept rows' choices to %s", path.c_str());
         }
+        if (!(p.rtap = core::RouteTap::claim())) {
+            basalt::log::warn("basalt mistral5", "route tap: held elsewhere");
+        } else {   // the routers (BF16 [n_expert][n_embd]) and their selection biases, read back once
+            core::RouteTap::Spec spec;
+            spec.dir = dir;
+            spec.model = "mistral5";
+            spec.visits = p.learn_layers;
+            spec.n_in = p.tap_in = g.n_embd;
+            spec.n_expert = g.n_expert;
+            spec.top_k = g.n_used;
+            spec.gate = core::RouteGate::Sigmoid;
+            spec.has_bias = true;
+            std::vector<uint16_t> routers;
+            std::vector<float> bias;
+            for (const BlockWeights& b : m.blocks()) {
+                if (b.moe.layer < 0 || b.moe.layer >= p.learn_layers) continue;
+                const size_t w = (size_t) g.n_expert * (size_t) g.n_embd;
+                routers.resize((size_t) (b.moe.layer + 1) * w);
+                bias.resize((size_t) (b.moe.layer + 1) * (size_t) g.n_expert);
+                cudaMemcpy(routers.data() + (size_t) b.moe.layer * w, b.moe.router.w, w * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+                cudaMemcpy(bias.data() + (size_t) b.moe.layer * g.n_expert, b.moe.bias, (size_t) g.n_expert * sizeof(float),
+                           cudaMemcpyDeviceToHost);
+            }
+            for (const ExpertLayer& el : m.pack().experts) spec.blob_bytes.push_back(el.blob_bytes);
+            spec.blob_bytes.resize((size_t) p.learn_layers);
+            const size_t xb = (size_t) p.learn_layers * (size_t) p.rows_cap * (size_t) p.tap_in * sizeof(float);
+            std::string why;
+            if (routers.size() != (size_t) p.learn_layers * g.n_expert * g.n_embd || cudaGetLastError() != cudaSuccess ||
+                cudaMalloc(&p.tap_x_dev, xb) != cudaSuccess || cudaHostAlloc((void**) &p.tap_x_h, xb, cudaHostAllocDefault) != cudaSuccess ||
+                !p.rtap->open(spec, routers.data(), bias.data(), why)) {
+                (void) cudaGetLastError();
+                basalt::log::warn("basalt mistral5", "route tap off: %s", why.empty() ? "cannot set it up" : why.c_str());
+                p.rtap->release();
+                p.rtap = nullptr;
+            } else {
+                p.tap_tokens.assign((size_t) p.rows_cap, 0);
+                basalt::log::info("basalt mistral5", "route tap: the router inputs and choices of every window to %s", dir.c_str());
+            }
+        }
     }
     if (p.off) {
         p.server = std::thread([&p] { p.serve(); });
@@ -952,10 +1011,20 @@ void TierExperts::issue_copies() {
     for (int l = 0; l < p.n_layers; ++l) p.tier->issue_after(l, p.done_ev[(size_t) l]);
 }
 
+void TierExperts::tap(int l, int rows, const float* x, cudaStream_t stream) {
+    Impl& p = *impl_;
+    if (!p.rtap || l < 0 || l >= p.learn_layers || rows > p.rows_cap) return;
+    cudaMemcpyAsync(p.tap_x_dev + (size_t) l * p.rows_cap * p.tap_in, x, (size_t) rows * p.tap_in * sizeof(float),
+                    cudaMemcpyDeviceToDevice, stream);
+}
+
 void TierExperts::end_window(int rows, cudaStream_t stream) {
     Impl& p = *impl_;
     if (!p.off) return;
     p.log_rows = rows;
+    if (p.rtap)
+        cudaMemcpyAsync(p.tap_x_h, p.tap_x_dev, (size_t) p.learn_layers * p.rows_cap * p.tap_in * sizeof(float),
+                        cudaMemcpyDeviceToHost, stream);
     if (p.direct_on) {
         if (std::string e; !p.pd->settle(e)) p.fail(e);
         p.pd->end(stream);
