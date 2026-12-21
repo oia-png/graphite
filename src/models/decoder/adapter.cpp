@@ -735,23 +735,12 @@ public:
         case Flag::draft_table: o.draft_table = text; break;
         case Flag::draft_gru: o.draft_gru = text; break;
         case Flag::draft_gru_floor: o.draft_gru_floor = (float) value.real; break;
-        case Flag::exp: {   // experiment gates NAME=VALUE[,...] (basalt::core::exp_flag), as the qwen4exp family takes them
-            const std::string list = args.next(row.name);
-            for (size_t at = 0; at < list.size();) {
-                size_t end = list.find(',', at);
-                if (end == std::string::npos) end = list.size();
-                const std::string kv = list.substr(at, end - at);
-                at = end + 1;
-                const size_t eq = kv.find('=');
-                if (eq == std::string::npos || eq == 0) {
-                    basalt::log::error("basalt decoder", "--exp needs NAME=VALUE");
-                    code = 2;
-                    return true;
-                }
-                basalt::core::diagnostics().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
+        case Flag::exp:   // experiment gates NAME=VALUE[,...] (basalt::core::exp_flag), as the qwen4exp family takes them
+            if (std::string err; !basalt::core::parse_exp(args.next(row.name), err)) {
+                basalt::log::error("basalt decoder", "%s", err.c_str());
+                code = 2;
             }
             break;
-        }
         default: return false;
         }
         return true;
