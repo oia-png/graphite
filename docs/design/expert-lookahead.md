@@ -1,8 +1,9 @@
 # Expert lookahead and the SSD + GPU tier: design
 
-Status: design only, nothing built. Step 1 adds a measuring tap and an offline evaluator; steps 3 and later depend on
-the numbers step 2 decides with ([go / no-go](#go--no-go)). It works for every MoE model the engine runs: a model gives
-data and one call in its forward pass; core owns the predictor, the reads, the ring, the card slots and the fallback.
+Status: step 1 built (the tap, the evaluator, the drive bench); step 2 measured on Qwen4-35B-A3B
+([measured](#measured-qwen4-35b-a3b)), which says no lookahead engine work for it yet. It works for every MoE model the
+engine runs: a model gives data and one call in its forward pass; core owns the predictor, the reads, the ring, the card
+slots and the fallback.
 Upstream keeps expert placement in core (`core::ExpertTier`, `ExpertCache`, `FileReads`, `PeerExperts`); lookahead
 extends that code and adds no per-model path.
 
@@ -40,9 +41,9 @@ whether its reads overlap the compute.
 qwen4exp guesses layer l+1 from layer l's FFN input three times: the prompt's `copy_ahead` (`prefill/routing.cpp`,
 `prefill/ahead.cpp`), the peer card's L2 warm-up `dm_warm` with int8 routers (`kernels/dec_moe_ring.cuh`), the CPU pool's
 `CpuWarm` with 4-bit routers (`decode/verify/cpu_warm.*`). inkling2 runs the next visit's router on this visit's input
-and prefetches 8 experts into L2 on cards with 64 MiB of L2 or more (`session_forward.cpp`). ernie55 predicts DSpark stage
-s+1's routing from stage s and warms the CPU pool (`dspark_internal.hpp`). Prompts already stream every expert ahead
-(hy4flash's ring, deepseek41's read-ahead, gemma4 and mistral5 staging two layers ahead) and need no prediction.
+and prefetches 8 experts into L2 on cards with 64 MiB of L2 or more (`session_forward.cpp`). ernie55 predicts DSpark
+stage s+1's routing from stage s and warms the CPU pool (`dspark_internal.hpp`). Prompts already stream every expert
+ahead (hy4flash's ring, deepseek41's read-ahead, gemma4 and mistral5 staging two layers ahead) and need no prediction.
 `ExpertSource::prefetch` exists and nothing calls it. No doc reports how often any of these guesses is right.
 
 ## Inventory
@@ -178,7 +179,7 @@ multi-stream models. Sizes: Qwen4-35B-A3B 160 KiB a token (3.2 GB for 20k tokens
 400 KiB. Corpus: the 139 agent dialogs, a code task and a Russian text, about 20k decode tokens per model, greedy and at
 T = 0.7.
 
-**The evaluator, `basalt route-eval DIR`**: C++, CPU only, part of the build, no Python, using the same `RouteRule`
+**The evaluator, `basalt-route-eval DIR`**: C++, CPU only, part of the build, no Python, using the same `RouteRule`
 selection as the kernel's CPU reference. Per model, visit and distance d = 1, 2, 3 it reports:
 
 - recall@k and recall@(k + slack), for slack 0, k/2 and k;
@@ -190,7 +191,7 @@ selection as the kernel's CPU reference. Per model, visit and distance d = 1, 2,
 - a replay: a discrete-event model of a token from the layer time, the drive's measured throughput and latency at depth
   and the bus rate, giving the stall per token and tok/s on demand and at D = 1, 2, 3.
 
-**The drive bench, `basalt io-bench FILE`**: random blob-sized reads over the experts section through `DirectFile` at
+**The drive bench, `basalt-io-bench FILE`**: random blob-sized reads over the experts section through `DirectFile` at
 depths 8, 16, 32 and 64 for 10 minutes: MB/s each second, p50/p99 latency, latency after 5 s idle (power states), and
 the SMART temperature before and after. It needs no GPU, but it needs the drive to itself.
 
@@ -218,11 +219,46 @@ lookahead bus prefetch; E C with the engine held to 12 GB of RAM; each at short 
 the main stream's stall per token, SSD MB/s and the wrong-read share (the stream's counters), card and lookahead hit
 rates, drive temperature and throttling, CPU and GPU power.
 
+## Measured: Qwen4-35B-A3B
+
+The tap took 14,409 decode rows, 10,540 of them kept. They came from 56 prompts (Russian and English, 60 domains, code
+among them), 150 tokens each, with the 128K config (`--kv nvfp4`, `--resident-budget-gib 10`, drafting on). The card held
+61.4% of the chosen experts, 124 misses a row. Distance 0 gives back every recorded choice (the check).
+
+| d | recall, slack 0 | miss recall, slack 0 / k/2 / k | MB a row useful / wrong, slack 0 | the same, slack k/2 |
+| --- | --- | --- | --- | --- |
+| 1 | 63.1% | 54.5% / 67.3% / 74.5% | 115 / 131 | 143 / 277 |
+| 2 | 53.3% | 44.3% / 55.6% / 63.0% | 91 / 169 | 114 / 318 |
+| 3 | 50.9% | 41.5% / 52.3% / 59.5% | 83 / 171 | 104 / 317 |
+
+At d = 1, layers 28-34 guess best (75-80%) and layers 1-2, 14, 18-19, 22 and 26 worst (22-49%). In the first layers a
+token id table beats d = 1: layer 0 gets 67.6% recall (59% of misses) at slack k/2, layer 1 58.8% against 27.7%. The
+previous token's set gets 42-55% recall and 26-40% of the misses, worse than d = 1 from layer 3 on.
+
+The replay uses a per-layer LRU card of C experts and the design's queue (nearest layer first, refuted guesses dropped
+before they start), a 460 us layer, a 5 GB/s drive with 100 us latency and a 20 GB/s bus. GPU alone: 54.3 tok/s.
+
+| C | card hits | SSD MB a token | tok/s on demand | D = 1 | D = 3 | RAM tier to bus: on demand / D = 1 (slack 0) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1000 | 68.8% | 177 | 16.6 | 19.5 | 19.2 | 36.4 / 42.0 |
+| 1500 | 76.0% | 136 | 19.5 | 22.6 | 22.2 | 39.4 / 44.3 |
+| 2000 | 81.4% | 105 | 22.4 | 25.6 | 25.3 | 41.9 / 46.2 |
+| 3000 | 87.7% | 69 | 27.6 | 30.8 | 30.5 | 45.4 / 48.6 |
+
+D = 1 against on demand: +10-19% at 5-7 GB/s, +3% at 3 GB/s. D = 2-3 add nothing on the drive and hurt on the bus.
+Slack 0 runs as fast as k/2 with half the wrong reads.
+
+**Decisions:** G1 fails narrowly (d = 1 reaches 67.3% < 70% at k/2; d = 2 passes at 55.6%). G2 fails (wrong reads
+outweigh useful ones at every slack). G3 fails at 54 tok/s from the drive alone (136 MB × 54 = 7.3 GB/s at C = 1500).
+G4 fails (at most 1.19x). So: no SSD lookahead for Qwen4 on this laptop now; its RAM tier stays faster than any SSD +
+GPU mode. Next candidates: the phase-2 read (the next layer's own hyper-connection read of the current streams), the
+bus prefetch of RAM-held misses measured in the engine against today's CPU path, and Mistral 5 Nano (its router input
+comes before the mixer).
+
 ## Order of work
 
-1. The tap, in core plus Qwen4's hook (its `mixed` input and its router's ids), `route-eval` and `io-bench`. The runtime
-   does not change.
-2. Measure Qwen4-35B-A3B (and the other packs on disk); decide G1-G5. Stop here if they say so.
+1. The tap, in core plus Qwen4's hook, `basalt-route-eval` and `basalt-io-bench`; the runtime does not change. Built.
+2. Measure Qwen4-35B-A3B (and the other packs on disk); decide G1-G5. Stop here if they say so. Qwen4 measured.
 3. `RoutePredictor`, `ExpertStream`, the ring and the lookahead slots in core, on qwen4exp's decode path first (the
    device plan's blob table, the ring as its `ExpertSource`): that is what the 8 GB laptop runs. Then core `ExpertTier`
    (`Lookup.dev` for host-planned models, the `TierExperts` table).
@@ -253,7 +289,7 @@ read delay (like `ple-delay-us`) exercises every fallback case.
 - **The drive.** Most client QLC drives have no DRAM of their own (a host memory buffer holds the mapping table), so
   random 1.8-19 MB reads spread over 17-270 GB may miss that table. Long reads heat an M.2 drive in a laptop until it
   throttles; power states add latency after idle (the first token after a pause); other readers share the drive (K/V
-  archive parts, the n-gram table, the pagefile). `io-bench` measures all of it before any engine work.
+  archive parts, the n-gram table, the pagefile). `basalt-io-bench` measures all of it before any engine work.
 - **Laptop power.** SSD reads and bus copies use the CPU package's memory controller, and the laptop shares its power
   budget between CPU and GPU; GPU clocks may drop.
 - **Windows I/O.** The no-mapping rule must hold for every reader of the pack, or NTFS serializes the reads or the file
