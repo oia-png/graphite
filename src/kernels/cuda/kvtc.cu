@@ -1,7 +1,6 @@
-// src/models/qwen4exp/kernels/kvtc.cu - see include/basalt/models/qwen4exp/kernels/kvtc.hpp.
-#include "basalt/models/qwen4exp/kernels/kvtc.hpp"
-#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
-#include "basalt/kernels/f16_bits.hpp"
+// src/kernels/cuda/kvtc.cu - see include/basalt/kernels/kvtc.hpp.
+#include "basalt/kernels/kvtc.hpp"
+#include "basalt/kernels/kv_fp4.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -10,6 +9,28 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int HD = 256, NKV = 2, CELLS = 4, ROW = 144, HALF_ROT = 32;
+constexpr int SLOT = 18;   // a row's 32-value slot: two E4M3 scale bytes (values 0..15, 16..31), then 16 code bytes
+
+// Value `lane` of an NVFP4 slot in fp32: E2M1 code x E4M3 scale, exact (value j is byte j's low nibble, j + 16 its high).
+__device__ __forceinline__ float load_fp4(const uint8_t* slot, int lane) {
+    const uint32_t scale = slot[lane < 16 ? 0 : 1];
+    const uint32_t byte = slot[2 + (lane & 15)];
+    const uint32_t code = lane < 16 ? (byte & 15u) : (byte >> 4);
+    return kv4_e2m1_value14(code) * (kv4_e4m3_value(scale) * 16384.0f);
+}
+
+// The slot of the 32 values x the lanes hold, as the NVFP4 writer packs it (kv_q4.cu's fp4_group, q4_store).
+__device__ __forceinline__ void store_fp4(float x, int lane, uint8_t* slot) {
+    const uint32_t sc = kv4_group_scale(kv4_amax16(x));
+    const uint32_t qc = kv4_group_code(x, kv4_e4m3_value(sc));
+    const uint32_t qhi = __shfl_down_sync(0xffffffffu, qc, 16);
+    const uint32_t sc_hi = __shfl_down_sync(0xffffffffu, sc, 16);
+    if (lane == 0) {
+        slot[0] = (uint8_t) sc;
+        slot[1] = (uint8_t) sc_hi;
+    }
+    if (lane < 16) slot[2 + lane] = (uint8_t) (qc | (qhi << 4));
+}
 
 // one 256-value row in one warp, 8 values a lane (element i * 32 + lane): the orthonormal Hadamard (its own inverse)
 __device__ __forceinline__ void fwht_regs(float (&reg)[8], int lane) {
@@ -58,41 +79,17 @@ __global__ void gather_kernel(KvtcPools pools, const int32_t* __restrict__ block
     const int cell = (int) (row % CELLS);
     const long long page = (long long) phys[i * pools.layers + l] * (long long) pools.mul[l];
     const uint8_t* src = pools.base[l] + ((page * NKV + h) * CELLS + cell) * (long long) ROW;
-    const block_q4_0* q = reinterpret_cast<const block_q4_0*>(src);
     float reg[8];
 #pragma unroll
-    for (int g = 0; g < 8; ++g) {
-        const float d = f32_from_f16(q[g].d);
-        const uint8_t byte = q[g].qs[lane & 15];
-        const int code = lane < 16 ? (byte & 15) : (byte >> 4);
-        reg[g] = (float) (code - 8) * d;
-    }
+    for (int g = 0; g < 8; ++g) reg[g] = load_fp4(src + g * SLOT, lane);
     fwht_regs(reg, lane);
     if (keys) rope_regs(reg, lane, (long long) blocks[i] * CELLS + cell, cos_tab, sin_tab, -1.0f);
     const int64_t width = (int64_t) pools.layers * NKV * HD, off = (int64_t) lh * HD;
 #pragma unroll
     for (int g = 0; g < 8; ++g) {
         const int64_t c = off + g * 32 + lane;
-        X[row * width + c] = reg[g] - mean[c];
+        X[row * width + c] = reg[g] - (mean != nullptr ? mean[c] : 0.0f);
     }
-}
-
-// one 32-value group of `reg` (register g) as q4_0, in the lane layout of q4_group (kv_q4.cu)
-__device__ __forceinline__ void store_q4(float x, int lane, block_q4_0* blk) {
-    float amax = fabsf(x), mval = x;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        const float a = __shfl_xor_sync(0xffffffffu, amax, o);
-        const float v = __shfl_xor_sync(0xffffffffu, mval, o);
-        if (a > amax || (a == amax && v > mval)) { amax = a; mval = v; }
-    }
-    const float d = mval / -8.0f;
-    const float id = d != 0.0f ? 1.0f / d : 0.0f;
-    const int q = __float2int_rz(x * id + 8.5f);
-    const uint8_t qc = (uint8_t) (q < 0 ? 0 : (q > 15 ? 15 : q));
-    const uint8_t qhi = __shfl_down_sync(0xffffffffu, qc, 16);
-    if (lane == 0) blk->d = f16_from_f32(d);
-    if (lane < 16) blk->qs[lane] = (uint8_t) (qc | (qhi << 4));
 }
 
 __global__ void scatter_kernel(KvtcPools pools, int layer, const int32_t* __restrict__ blocks,
@@ -108,9 +105,9 @@ __global__ void scatter_kernel(KvtcPools pools, int layer, const int32_t* __rest
     if (keys) rope_regs(reg, lane, (long long) blocks[i] * CELLS + cell, cos_tab, sin_tab, 1.0f);
     fwht_regs(reg, lane);
     const long long page = (long long) phys[i] * (long long) pools.mul[layer];
-    block_q4_0* dst = reinterpret_cast<block_q4_0*>(pools.base[layer] + ((page * NKV + h) * CELLS + cell) * (long long) ROW);
+    uint8_t* dst = pools.base[layer] + ((page * NKV + h) * CELLS + cell) * (long long) ROW;
 #pragma unroll
-    for (int g = 0; g < 8; ++g) store_q4(reg[g], lane, dst + g);
+    for (int g = 0; g < 8; ++g) store_fp4(reg[g], lane, dst + g * SLOT);
 }
 
 // 64 x 64 tiles, 256 threads of 4 x 4 outputs, k-steps of 16

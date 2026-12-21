@@ -4,7 +4,7 @@
 // of fixed size per indexer block. Decoding a block for one layer rebuilds that layer's q4_0 pages.
 #pragma once
 
-#include "basalt/models/qwen4exp/kernels/kvtc.hpp"
+#include "basalt/kernels/kvtc.hpp"
 
 #include <cstdint>
 #include <string>

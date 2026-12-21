@@ -7,7 +7,7 @@
 #include "basalt/models/qwen4exp/decode/magnifier.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/kv_pages.hpp"
-#include "basalt/models/qwen4exp/kernels/kvtc.hpp"
+#include "basalt/kernels/kvtc.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -465,7 +465,7 @@ void configure(int64_t window_cells, int64_t magnifier_cells, int64_t page_cells
     basalt::log::info("basalt", "K/V archive: %lld cells per layer in VRAM (ring of %lld pages: window %lld, magnifier "
                       "%lld blocks), the rest in %s%s", (long long) (a.ring * a.page), (long long) a.ring,
                       (long long) a.window, (long long) a.magnifier, a.dir.c_str(),
-                      codec.empty() ? " as q4_0 pages" : (", coded with " + codec).c_str());
+                      codec.empty() ? " as exact pages" : (", coded with " + codec).c_str());
 }
 
 bool on() { return A().window > 0; }
@@ -486,10 +486,9 @@ bool add_layer(const QsaState& st, const std::vector<std::pair<uint8_t*, uint64_
         return false;
     }
     if (!a.codec_path.empty() && !a.coded) {
-        // the codec reads q4_0 pages (two arrays, K and V, of 2 heads x 4 cells x 144 bytes)
-        // (NVFP4 pages have the same size and another code: the codec would read them as q4_0)
-        if (arrays.size() != 2 || arrays[0].second != 1152 || arrays[1].second != 1152 || st.kv_fp4) {
-            err = "K/V archive: --kv-archive-codec needs --kv q4_0";
+        // the codec reads NVFP4 pages (two arrays, K and V, of 2 heads x 4 cells x 144 bytes)
+        if (arrays.size() != 2 || arrays[0].second != 1152 || arrays[1].second != 1152 || !st.kv_fp4) {
+            err = "K/V archive: --kv-archive-codec needs --kv nvfp4";
             return false;
         }
         // the codec takes the rotation off a stored key and puts it back through the rope table: right for a plain
@@ -517,7 +516,7 @@ bool add_layer(const QsaState& st, const std::vector<std::pair<uint8_t*, uint64_
             err = "K/V archive: cannot create " + a.cpath;
             return false;
         }
-        basalt::log::info("basalt", "K/V archive: KVTC records of %lld bytes a block (q4_0 pages: 23040 for 10 layers)",
+        basalt::log::info("basalt", "K/V archive: KVTC records of %lld bytes a block",
                           (long long) a.codec.record_bytes());
     }
     Layer L;
