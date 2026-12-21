@@ -152,7 +152,7 @@ target_link_libraries(kvtc_fit PUBLIC Threads::Threads PRIVATE warnings)
 # register their attention layers (kernels: the page copies and the KVTC codec)
 add_library(kv_tiers STATIC src/core/kv_tiers/block_ring.cpp src/core/kv_tiers/tier_table.cpp src/core/kv_tiers/magnifier.cpp
                             src/core/kv_tiers/part_store.cpp src/core/kv_tiers/kvtc_codec.cpp src/core/kv_tiers/kvtc_tap.cpp
-                            src/core/kv_tiers/tiers.cpp)
+                            src/core/kv_tiers/packed_ring.cpp src/core/kv_tiers/tiers.cpp)
 target_include_directories(kv_tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(kv_tiers PUBLIC kernels core platform kvtc_fit warnings ${_gpu_runtime_target})
 # the session core: what every model's session answers the same way (a head row's requests)
@@ -332,6 +332,12 @@ if(BUILD_TESTING)
   target_include_directories(kv_tiers_magnifier_test PRIVATE include)
   target_link_libraries(kv_tiers_magnifier_test PRIVATE warnings)
   basalt_cpu_test(NAME kv_tiers_magnifier_test COMMAND kv_tiers_magnifier_test)
+  # the MEMORY mode's packed pool and the block table's view of it: slots in turn, eviction, rewinds, views (CPU)
+  add_executable(kv_tiers_packed_ring_test tests/core/kv_tiers/packed_ring_test.cpp src/core/kv_tiers/packed_ring.cpp
+                 src/core/kv_tiers/tier_table.cpp src/core/kv_tiers/block_ring.cpp)
+  target_include_directories(kv_tiers_packed_ring_test PRIVATE include)
+  target_link_libraries(kv_tiers_packed_ring_test PRIVATE warnings)
+  basalt_cpu_test(NAME kv_tiers_packed_ring_test COMMAND kv_tiers_packed_ring_test)
   # the KVTC fit's eigen solver: residual, orthonormality and order on random, repeated, rank-deficient and clustered
   # spectra; one and many threads (CPU)
   add_executable(kv_tiers_sym_eigen_test tests/core/kv_tiers/sym_eigen_test.cpp)

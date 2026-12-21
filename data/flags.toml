@@ -84,6 +84,8 @@ kv-archive-codec.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
 kv-archive-codec.help = "a KVTC calibration: blocks are coded smaller (lossy) and conversations\nare kept as parts; without it blocks go to disk as they are"
 kv-archive-memory.flag = {value = "on|off", type = "string", models = ["qwen4exp"]}
 kv-archive-memory.help = "with a codec: ended conversations stay on disk as parts and each new one starts\nwith a memory zone of their blocks its prompts want (on, default); off keeps the\narchive for the conversation's own far cells only"
+memory.flag = {value = "N", type = "i64", default = 0, models = ["qwen4exp"]}
+memory.help = "MEMORY mode, with --kv-window, --kv nvfp4 and --kv-archive-codec: up to N cells\npast the window stay on the card as KVTC records that decode attention reads in\nplace, each also the archive's record. 0 (default): off"
 exp.flag = {value = "NAME=VALUE[,...]", type = "custom", models = ["qwen4exp", "llama", "qwen2", "qwen3"]}
 exp.help = "diagnostics; concur9_logit_hash=1 prints a hash of each accepted row's\nlogits on stderr; beside_loan=1 makes a prompt read beside decoding slots\nlend cache slots even when the card has room for its buffers"
 gpu.flag = {value = "A,B,..|all", type = "string"}

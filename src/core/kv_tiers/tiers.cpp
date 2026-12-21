@@ -120,6 +120,12 @@ struct Tiers::State {
     float* d_scores = nullptr;
     std::vector<float> h_scores;
     std::vector<uint8_t> zrecs;                // records of the blocks a zone takes
+    // --memory: the coded blocks' second copy, in a pool of records on the card that decode attention reads
+    int64_t memory_cells = 0;
+    uint8_t* d_pool = nullptr;   // [packed.slots()][record]
+    PackedRing packed;
+    bool readers = true;   // every layer's decode attention reads packed blocks
+    bool shown = false;    // the tables show the packed blocks (decode) or hide them (prompts)
     // --exp kvtc_moments=1: the calibration's tap over the blocks the archive takes (kvtc_tap.hpp)
     kvtc::Tap tap;
     bool tapping = false;
@@ -141,6 +147,13 @@ struct Tiers::State {
     bool archive_to(int64_t b1, std::string& err);
     bool tap_blocks(int64_t b0, int64_t b1, std::string& err);
     void tap_write(bool always);
+    PackedView pview() const { return {d_pool != nullptr ? &packed : nullptr, shown}; }
+    void refresh_all(int64_t b) {
+        for (Layer* L : order) L->table.refresh(b, L->ring, pview());
+    }
+    bool pack_copies(int64_t at, int64_t n, std::string& err);
+    void drop_packed_from(int64_t b0);
+    bool show_packed(bool on, const Drain& drain, std::string& err);
     bool read_blocks(Layer& L, const std::vector<int32_t>& blocks, const std::vector<int32_t>& slots, std::string& err);
     int64_t count_clean(const Layer& L) const { return L.ring.resident_in(std::max<int64_t>(1, zone), arch_hi); }
     std::vector<int32_t> clean_candidates(const Layer& L, const std::vector<uint8_t>* keep, int64_t k) const {
@@ -167,7 +180,10 @@ void Tiers::State::close_live() {
     if (!dir.empty()) remove_own_live_files(dir);
 }
 
-Tiers::State::~State() { close_live(); }
+Tiers::State::~State() {
+    close_live();
+    cudaFree(d_pool);
+}
 
 // Every buffer is allocated while the layers are built: an allocation later (a device or page-locked one) may wait for
 // the whole device, and a verify window's stream can be waiting for the host then.
@@ -211,7 +227,7 @@ bool Tiers::State::staging(uint64_t rec, int64_t blocks, std::string& err) {
 
 // the block table's changed entries, from the ring's view, to the card
 bool Tiers::State::upload(Layer& L, std::string& err) {
-    L.table.sync(L.ring);
+    L.table.sync(L.ring, pview());
     if (!L.table.changed()) return true;
     const int64_t lo = L.table.changed_lo(), n = L.table.changed_hi() - lo + 1;
     if (stream == nullptr || h_cap < n) {
@@ -300,6 +316,61 @@ void Tiers::State::tap_write(bool always) {
                       (long long) tap.positions(), (long long) tap.held_rows(), path.c_str());
 }
 
+// the batch just coded, blocks [at, at + n), into the packed pool as well: the same record bytes, copied on the card in
+// runs of consecutive slots; a block whose copy leaves the card for the newest is hidden again
+bool Tiers::State::pack_copies(int64_t at, int64_t n, std::string& err) {
+    const int64_t rec = codec.record_bytes();
+    const uint8_t* src = codec.device_records();
+    std::vector<int32_t> slots((size_t) n), evicted;
+    for (int64_t i = 0; i < n; ++i) {
+        int32_t ev = -1;
+        slots[(size_t) i] = packed.put(at + i, ev);
+        if (ev >= 0) evicted.push_back(ev);
+    }
+    for (int64_t i = 0; i < n;) {
+        int64_t j = i + 1;
+        while (j < n && slots[(size_t) j] == slots[(size_t) (j - 1)] + 1) ++j;
+        if (slots[(size_t) i] >= 0 &&
+            cudaMemcpyAsync(d_pool + (int64_t) slots[(size_t) i] * rec, src + i * rec, (size_t) ((j - i) * rec),
+                            cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+            err = std::string("K/V memory: copying records to the pool failed: ") +
+                  cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        i = j;
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = std::string("K/V memory: copying records to the pool failed: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    for (int64_t i = 0; i < n; ++i) refresh_all(at + i);   // still resident now: their entries stay exact
+    for (int32_t b : evicted) refresh_all(b);
+    return true;
+}
+
+// the pool's copies of blocks from b0 on are stale (a rewind): they leave it
+void Tiers::State::drop_packed_from(int64_t b0) {
+    if (d_pool == nullptr) return;
+    std::vector<int32_t> dropped;
+    packed.drop_from(b0, dropped);
+    for (int32_t b : dropped) refresh_all(b);
+}
+
+// The packed blocks shown in the tables (decode reads them) or hidden (the prompt path does not); the changed entries
+// go to the card after the queued work that reads them.
+bool Tiers::State::show_packed(bool on, const Drain& drain, std::string& err) {
+    on = on && d_pool != nullptr && readers;
+    if (on == shown) return true;
+    if (!drain(err)) return false;
+    shown = on;
+    for (Layer* L : order) {
+        for (int64_t s = 0; s < packed.slots(); ++s)
+            if (const int32_t b = packed.block_on(s); b >= 0) L->table.refresh(b, L->ring, pview());
+        if (!upload(*L, err)) return false;
+    }
+    return true;
+}
+
 // blocks [arch_hi, b1) of every layer to the archive (they stay resident, now clean copies); arch_hi moves to b1.
 // Blocks whose records are valid already (below disk_hi, after a deep rewind) are not coded again: a lossy codec would
 // code its own output a second time.
@@ -335,6 +406,7 @@ bool Tiers::State::archive_to(int64_t b1, std::string& err) {
             if (!codec.compress(kp, vp, blocks.data(), slots.data(), n, order[0]->cos_tab, order[0]->sin_tab,
                                 recs.data(), stream, err))
                 return false;
+            if (d_pool != nullptr && !pack_copies(at, n, err)) return false;
             const size_t bytes = (size_t) (n * rec);
             if (seek(cf, (at - zone) * rec) != 0 || std::fwrite(recs.data(), 1, bytes, cf) != bytes) {
                 err = "K/V archive: writing " + cpath + " failed";
@@ -583,6 +655,7 @@ void Tiers::configure(const Config& c) {
     a.page = std::max<int64_t>(c.block_cells, 1);
     a.magnifier = std::max<int64_t>(c.magnifier_cells, 0) / a.page;
     a.codec_path = c.codec == "none" ? std::string() : c.codec;
+    a.memory_cells = a.codec_path.empty() ? 0 : std::max<int64_t>(c.memory_cells, 0);
     a.ring = (a.window + kMarginCells) / a.page + a.magnifier + (a.codec_path.empty() ? 0 : kZoneCells / a.page);
     std::error_code ec;
     std::filesystem::path d = c.dir.empty() ? std::filesystem::temp_directory_path(ec) / "basalt-kv-archive"
@@ -619,6 +692,22 @@ int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
         if (!a.codec.load(a.codec_path, 0, err)) return -1;
         a.coded = true;
         a.recs.assign((size_t) (kvtc::Codec::kBatch * a.codec.record_bytes()), 0);
+        if (a.memory_cells > 0) {
+            // the MEMORY mode's pool: a record for each block of up to --memory cells, on the card
+            const int64_t slots = std::min((a.memory_cells + a.page - 1) / a.page, spec.blocks);
+            const uint64_t bytes = (uint64_t) slots * (uint64_t) a.codec.record_bytes();
+            if (cudaMalloc((void**) &a.d_pool, (size_t) bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                a.d_pool = nullptr;
+                err = "K/V memory: no room on the card for " + std::to_string(bytes >> 20) + " MiB of records (" +
+                      std::to_string(slots * a.page) + " cells): a smaller --memory";
+                return -1;
+            }
+            a.packed.init(spec.blocks, slots);
+            basalt::log::info("basalt", "K/V memory: %lld cells past the window coded on the card, %lld records of %lld "
+                              "bytes (%.0f MiB)", (long long) (slots * a.page), (long long) slots,
+                              (long long) a.codec.record_bytes(), (double) bytes / 1048576.0);
+        }
         a.zrecs.assign((size_t) (kvtc::Codec::kBatch * a.codec.record_bytes()), 0);
         // the parts' scoring scratch (allocated while the layers are built)
         if (cudaMalloc((void**) &a.d_half, (size_t) (kScoreRows * spec.key_dim) * 2) != cudaSuccess ||
@@ -671,6 +760,7 @@ int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
     L->n_rot = spec.n_rot;
     L->rope_base = spec.rope_base;
     L->ring.init(spec.blocks, a.ring);
+    a.readers = a.readers && spec.packed;
     L->table.init(spec.table, spec.blocks, spec.slot_mul, L->ring);   // the card's table starts as this
     L->heat.init(spec.blocks, kDecay, kHold);
     if (!a.coded) {
@@ -721,8 +811,10 @@ bool Tiers::prepare(const std::vector<int>& layers, int64_t lo, int64_t hi, cons
         for (Layer* L : Ls)
             for (int64_t b = std::max(top_r, a.arch_hi); b < old_hi; ++b) L->ring.give_up(b);
     }
+    if (!a.show_packed(false, drain, err)) return false;   // the prompt path reads no packed block
     if (lo == 0) {
         for (Layer* L : Ls) L->ring.reset();
+        a.packed.reset();
         a.zone = 0;
         a.arch_hi = 0;
         a.disk_hi = 0;
@@ -757,7 +849,10 @@ bool Tiers::prepare(const std::vector<int>& layers, int64_t lo, int64_t hi, cons
     }
     // a sequence that goes on from lo (a rewind): the records from lo's block on are stale (that block's first cells
     // came back above, its later ones change)
-    if (lo != 0 && lo < a.end) a.disk_hi = std::max(a.arch_hi, std::min(a.disk_hi, b_lo));
+    if (lo != 0 && lo < a.end) {
+        a.disk_hi = std::max(a.arch_hi, std::min(a.disk_hi, b_lo));
+        a.drop_packed_from(a.disk_hi);
+    }
     if (!a.place(Ls, lo, b_lo, b_hi, drain, synced, err)) return false;
     for (Layer* L : Ls)
         if (!a.upload(*L, err)) return false;
@@ -778,9 +873,11 @@ bool Tiers::prepare(const std::vector<int>& layers, int64_t lo, int64_t hi, cons
 
 bool Tiers::ensure(const std::vector<int>& layers, int64_t hi, const Drain& drain, std::string& err) {
     State& a = *s_;
-    if (!on() || hi <= a.end || hi > a.end + 4096) return true;
+    if (!on() || hi > a.end + 4096) return true;
     const std::vector<Layer*> Ls = a.of(layers);
     if (Ls.empty()) return true;
+    if (!a.show_packed(true, drain, err)) return false;   // decode reads the packed blocks
+    if (hi <= a.end) return true;
     const int64_t n_blocks = Ls[0]->blocks, lo = a.end, to = hi + kAheadCells;
     const int64_t b_lo = std::min(lo / a.page, n_blocks), b_hi = std::min((to + a.page - 1) / a.page, n_blocks);
     bool synced = false;
@@ -870,6 +967,7 @@ int64_t Tiers::begin_conversation(const std::vector<int>& layers, int64_t cells,
     a.end = 0;
     a.zone = a.coded && a.parts_on ? std::min<int64_t>(kZoneCells / a.page, (int64_t) a.src_part.size()) : 0;
     a.arch_hi = a.zone;
+    a.packed.reset();
     a.disk_hi = a.zone;
     for (Layer* L : Ls) {
         L->ring.reset();

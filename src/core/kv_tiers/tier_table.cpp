@@ -26,13 +26,21 @@ void TierTable::set_exact(int64_t b, int64_t slot) { set(b, (int32_t) (slot * mu
 
 void TierTable::set_hidden(int64_t b) { set(b, basalt::kernels::kKvBlockHidden); }
 
-void TierTable::sync(BlockRing& ring) {
+void TierTable::refresh(int64_t b, const BlockRing& ring, const PackedView& packed) {
+    if (b < 0 || b >= blocks()) return;
+    if (b < ring.blocks() && ring.resident(b)) {
+        set_exact(b, ring.page_of(b));
+        return;
+    }
+    const int32_t s = packed.shown && packed.ring != nullptr ? packed.ring->slot_of(b) : -1;
+    if (s >= 0) set(b, basalt::kernels::kv_block_packed_entry(s));
+    else set_hidden(b);
+}
+
+void TierTable::sync(BlockRing& ring, const PackedView& packed) {
     if (!ring.dirty()) return;
     const int64_t hi = std::min(ring.dirty_hi(), blocks() - 1);
-    for (int64_t b = ring.dirty_lo(); b <= hi; ++b) {
-        if (ring.resident(b)) set_exact(b, ring.page_of(b));
-        else set_hidden(b);
-    }
+    for (int64_t b = ring.dirty_lo(); b <= hi; ++b) refresh(b, ring, packed);
     ring.mark_clean();
 }
 

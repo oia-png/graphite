@@ -304,8 +304,16 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                                (long long) basalt::kernels::qsa_selection_width(INT64_MAX, qs), (long long) min_window);
             return 2;
         }
+        const bool coded = !o.kv_archive_codec.empty() && o.kv_archive_codec != "none";
+        if (o.memory > 0 && (!coded || o.kv != "nvfp4")) {
+            basalt::log::error("basalt generate", "--memory needs --kv nvfp4 and --kv-archive-codec FILE");
+            return 2;
+        }
         basalt::core::qsa_tiers::configure(o.kv_window, o.kv_magnifier, qs.page_size, o.kv_archive_dir,
-                                            o.kv_archive_codec);
+                                            o.kv_archive_codec, o.memory);
+    } else if (o.memory > 0) {
+        basalt::log::error("basalt generate", "--memory needs --kv-window");
+        return 2;
     }
     const bool no_spec = cli::normalize_speculation_options(o);
     basalt::core::layer_set_shared_early(true);

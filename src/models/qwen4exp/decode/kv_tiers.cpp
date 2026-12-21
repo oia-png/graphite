@@ -71,13 +71,14 @@ kv_tiers::Tiers& tiers() {
 }
 
 void configure(int64_t window_cells, int64_t magnifier_cells, int64_t page_cells, const std::string& dir,
-               const std::string& codec) {
+               const std::string& codec, int64_t memory_cells) {
     kv_tiers::Config c;
     c.window_cells = window_cells;
     c.magnifier_cells = magnifier_cells;
     c.block_cells = page_cells;
     c.dir = dir;
     c.codec = codec;
+    c.memory_cells = memory_cells;
     tiers().configure(c);
 }
 

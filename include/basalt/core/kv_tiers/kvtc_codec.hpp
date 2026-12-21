@@ -39,6 +39,9 @@ public:
     bool compress(const basalt::kernels::KvtcPools& kp, const basalt::kernels::KvtcPools& vp, const int32_t* blocks,
                   const int32_t* phys, int64_t n, const float* cos_tab, const float* sin_tab, uint8_t* out, void* stream,
                   std::string& err);
+    /// The records of the last compress() of at most kBatch blocks, on the card ([n][record_bytes]), until the next call
+    /// on the same stream.
+    const uint8_t* device_records() const { return d_rec_; }
     /// Layer `layer`'s pages phys[i] (K and V) <- the records in[i] of blocks[i] (host).
     bool decompress(const basalt::kernels::KvtcPools& kp, const basalt::kernels::KvtcPools& vp, int layer,
                     const int32_t* blocks, const int32_t* phys, int64_t n, const float* cos_tab, const float* sin_tab,

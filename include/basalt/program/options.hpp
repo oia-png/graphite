@@ -79,6 +79,9 @@ struct CommonOptions {
     /// The zone's choice costs prompt reads time, and blocks of an earlier conversation can stand in for the current one's
     /// (a model asked about this document's facts answered with an earlier, similar document's)
     bool kv_archive_memory = true;
+    /// --memory N: with --kv-window, --kv nvfp4 and a codec, up to N cells past the window kept as KVTC records on the
+    /// card, which decode attention reads in place (0: off)
+    int64_t memory = model::flag_default::memory;
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
     std::string ple_io = model::flag_default::ple_io;
