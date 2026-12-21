@@ -1,5 +1,6 @@
 // src/core/kv_tiers/tiers.cpp - see include/basalt/core/kv_tiers/tiers.hpp.
 #include "basalt/core/kv_tiers/tiers.hpp"
+#include "basalt/core/kv_tiers/kvtc_tap.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/kvtc.hpp"
@@ -119,6 +120,10 @@ struct Tiers::State {
     float* d_scores = nullptr;
     std::vector<float> h_scores;
     std::vector<uint8_t> zrecs;                // records of the blocks a zone takes
+    // --exp kvtc_moments=1: the calibration's tap over the blocks the archive takes (kvtc_tap.hpp)
+    kvtc::Tap tap;
+    bool tapping = false;
+    int64_t tap_saved = 0;   // positions in the moments file last written
 
     ~State();
     void close_live();
@@ -134,6 +139,8 @@ struct Tiers::State {
     basalt::kernels::KvtcPools pools_of(int array) const;
     bool write_exact(Layer& L, int64_t b0, int64_t b1, std::string& err);
     bool archive_to(int64_t b1, std::string& err);
+    bool tap_blocks(int64_t b0, int64_t b1, std::string& err);
+    void tap_write(bool always);
     bool read_blocks(Layer& L, const std::vector<int32_t>& blocks, const std::vector<int32_t>& slots, std::string& err);
     int64_t count_clean(const Layer& L) const { return L.ring.resident_in(std::max<int64_t>(1, zone), arch_hi); }
     std::vector<int32_t> clean_candidates(const Layer& L, const std::vector<uint8_t>* keep, int64_t k) const {
@@ -257,6 +264,42 @@ bool Tiers::State::write_exact(Layer& L, int64_t b0, int64_t b1, std::string& er
     return true;
 }
 
+// the calibration's tap over resident blocks [b0, b1): the attention sinks (block 0) and the zone are left out
+bool Tiers::State::tap_blocks(int64_t b0, int64_t b1, std::string& err) {
+    b0 = std::max<int64_t>(b0, std::max<int64_t>(1, zone));
+    if (!tapping || b1 <= b0 || order.empty()) return true;
+    const int64_t nl = (int64_t) order.size();
+    const basalt::kernels::KvtcPools kp = pools_of(0), vp = pools_of(1);
+    std::vector<int32_t> blocks, slots;
+    for (int64_t at = b0; at < b1; at += kvtc::Tap::kBatch) {
+        const int64_t n = std::min(kvtc::Tap::kBatch, b1 - at);
+        blocks.resize((size_t) n);
+        slots.resize((size_t) (n * nl));
+        for (int64_t i = 0; i < n; ++i) {
+            blocks[(size_t) i] = (int32_t) (at + i);
+            for (int64_t l = 0; l < nl; ++l) slots[(size_t) (i * nl + l)] = order[(size_t) l]->ring.page_of(at + i);
+        }
+        if (!tap.add(kp, vp, blocks.data(), slots.data(), n, order[0]->cos_tab, order[0]->sin_tab, stream, err))
+            return false;
+    }
+    tap_write(false);
+    return true;
+}
+
+// the tap's moments to the archive folder, every 64K positions (always: now)
+void Tiers::State::tap_write(bool always) {
+    if (!tapping || tap.positions() < 2 || (!always && tap.positions() - tap_saved < 65536)) return;
+    const std::string path = (std::filesystem::path(dir) / "kvtc-moments.bin").string();
+    std::string err;
+    if (!tap.write(path, stream, err)) {
+        basalt::log::warn("basalt", "K/V archive: %s", err.c_str());
+        return;
+    }
+    tap_saved = tap.positions();
+    basalt::log::info("basalt", "K/V archive: KVTC moments of %lld positions (%lld held out) written to %s",
+                      (long long) tap.positions(), (long long) tap.held_rows(), path.c_str());
+}
+
 // blocks [arch_hi, b1) of every layer to the archive (they stay resident, now clean copies); arch_hi moves to b1.
 // Blocks whose records are valid already (below disk_hi, after a deep rewind) are not coded again: a lossy codec would
 // code its own output a second time.
@@ -271,6 +314,7 @@ bool Tiers::State::archive_to(int64_t b1, std::string& err) {
                       std::to_string(b) + ")";
                 return false;
             }
+    if (c0 < b1 && !tap_blocks(c0, b1, err)) return false;
     if (c0 >= b1) {
         // all of them in the archive already
     } else if (!coded) {
@@ -527,6 +571,7 @@ Tiers::Tiers() : s_(std::make_unique<State>()) {}
 Tiers::~Tiers() = default;
 
 void Tiers::close() {
+    s_->tap_write(true);
     s_->close_live();
     s_->window = 0;   // off from here on
 }
@@ -591,6 +636,18 @@ int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
         }
         basalt::log::info("basalt", "K/V archive: KVTC records of %lld bytes a block (codec %016llx)",
                           (long long) a.codec.record_bytes(), (unsigned long long) a.codec.id());
+    }
+    if (basalt::core::exp_flag("kvtc_moments", 0) != 0) {
+        // the calibration's tap reads the pages as the codec does
+        if (spec.arrays.size() != 2 || spec.arrays[0].second != 1152 || spec.arrays[1].second != 1152 || !spec.nvfp4) {
+            err = "K/V archive: --exp kvtc_moments=1 needs --kv nvfp4";
+            return -1;
+        }
+        if (!a.tap.reserve((int) a.order.size() + 1, spec.n_rot, spec.rope_base, err)) return -1;
+        if (!a.tapping)
+            basalt::log::info("basalt", "K/V archive: the KVTC tap sums the blocks the archive takes into %s",
+                              (std::filesystem::path(a.dir) / "kvtc-moments.bin").string().c_str());
+        a.tapping = true;
     }
     auto L = std::make_unique<Layer>();
     L->index = (int) a.order.size();

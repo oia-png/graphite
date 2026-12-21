@@ -151,9 +151,10 @@ target_link_libraries(kvtc_fit PUBLIC Threads::Threads PRIVATE warnings)
 # the K/V tiers (docs/design/kv-tiers.md): the window, the archive, the magnifier and the parts of the models that
 # register their attention layers (kernels: the page copies and the KVTC codec)
 add_library(kv_tiers STATIC src/core/kv_tiers/block_ring.cpp src/core/kv_tiers/tier_table.cpp src/core/kv_tiers/magnifier.cpp
-                            src/core/kv_tiers/part_store.cpp src/core/kv_tiers/kvtc_codec.cpp src/core/kv_tiers/tiers.cpp)
+                            src/core/kv_tiers/part_store.cpp src/core/kv_tiers/kvtc_codec.cpp src/core/kv_tiers/kvtc_tap.cpp
+                            src/core/kv_tiers/tiers.cpp)
 target_include_directories(kv_tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(kv_tiers PUBLIC kernels core platform warnings ${_gpu_runtime_target})
+target_link_libraries(kv_tiers PUBLIC kernels core platform kvtc_fit warnings ${_gpu_runtime_target})
 # the session core: what every model's session answers the same way (a head row's requests)
 add_library(session_core STATIC src/core/head_draws.cpp)
 target_include_directories(session_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
