@@ -839,8 +839,19 @@ uint64_t ExpertTier::blob_off_at(int layer, int e) const {
 uint8_t* ExpertTier::ram_ptr(int layer, int e) const {
     if (!ram_compact_.empty() && ram_compact_[(size_t) layer])
         return ram_[(size_t) layer] + (size_t) ram_compact_off_[(size_t) layer * n_expert_ + (size_t) e];
-    const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
-    return ram_[(size_t) layer] + (size_t) r * (size_t) s_.layers[(size_t) layer].blob_bytes;
+    return place_ptr(ram_idx_[(size_t) layer * n_expert_ + e]);
+}
+
+uint8_t* ExpertTier::place_ptr(int32_t p) const {
+    const int span = p / span_places_;
+    return ram_[(size_t) span] + (size_t) (p % span_places_) * (size_t) s_.layers[(size_t) span].blob_bytes;
+}
+
+bool ExpertTier::ram_registered(int layer, int e) const {
+    const int32_t p = ram_idx_[(size_t) layer * n_expert_ + e];
+    if (p < 0) return false;
+    if (!ram_compact_.empty() && ram_compact_[(size_t) layer]) return cuda_pinned(layer);
+    return cuda_pinned(p / span_places_);
 }
 
 }  // namespace basalt::core

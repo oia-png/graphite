@@ -243,6 +243,7 @@ struct TierExperts::Impl {
             std::lock_guard<std::mutex> lk(tier_mu);
             read_t0 = std::chrono::steady_clock::now();
             n_read += tier->read_visit(layer, want.data(), nw, in_use.data(), nv, want_host.data());
+            drop_evicted();
         }
         const bool pooled = nj > 0 && tier->pool()->start_split_multi_native(f, jobs.data(), nj);
         if (pooled) tier->pool()->finish_split_multi_native();
@@ -267,6 +268,15 @@ struct TierExperts::Impl {
         if (peer_on && !peer->finish(out_m, err)) fail("the second card: " + err);
     }
 
+    // The experts whose places the last read_visit took, of any layer: a later visit of this window reads them again
+    // (under tier_mu).
+    void drop_evicted() {
+        for (const int32_t o : tier->visit_evicted()) {
+            blob[(size_t) o] = nullptr;
+            in_ram[(size_t) o] = 0;
+        }
+    }
+
     // The visit's `nw` file experts (want), from the places read_visit gave them once their reads land; while places run
     // out (the visit's experts hold the others), the ones left get places in another round, after the pool computed the
     // ones before. The jobs it ran.
@@ -282,6 +292,7 @@ struct TierExperts::Impl {
                 std::lock_guard<std::mutex> lk(tier_mu);
                 read_t0 = std::chrono::steady_clock::now();
                 n_read += tier->read_visit(layer, in_use.data(), nl, in_use.data(), nl, want_host.data() + nw);
+                drop_evicted();
                 for (int w = 0, i = 0; w < nw; ++w)
                     if (!want_done[(size_t) w]) want_host[(size_t) w] = want_host[(size_t) (nw + i++)];
                 ++n_rounds;

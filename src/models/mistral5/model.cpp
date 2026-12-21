@@ -488,9 +488,12 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
     // --exp file-path=1: the doorbell's visits read their file experts into RAM places (A/B against the mapped file), with
-    // the file cache's floor still kept; =2 without it
+    // the file cache's floor still kept and each layer's own places; =2 without the floor; =3 the places as one pool; =4
+    // the places of the experts the card holds go first
     s.visit_reads = core::exp_flag("file-path") >= 1;
     s.diag_keep_cache_floor = core::exp_flag("file-path") < 2;
+    s.diag_layer_places = core::exp_flag("file-path") < 3;
+    s.diag_card_places = core::exp_flag("file-path") < 4;
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops

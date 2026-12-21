@@ -106,6 +106,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_compact_.assign((size_t) n_layers_, 0);
     ram_compact_span_.assign((size_t) n_layers_, 0);
     ram_compact_off_.assign((size_t) n_layers_ * n_expert_, 0);
+    span_places_ = cover_ + 1;
+    place_owner_.assign((size_t) n_layers_ * (size_t) span_places_, -1);
     if (cover_ > 0) {
         for (int l = 0; l < n_layers_; ++l) {
             // When all RAM-homed experts of a v8 layer stay pinned in RAM with zero file spill,
@@ -123,8 +125,16 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     }
                 }
                 ram_compact_span_[(size_t) l] = off;
-            } else {
-                spare_[(size_t) l] = cover_;   // one more RAM place per layer takes the experts on the move
+            } else {   // the places as one pool: the layer's span is places [l * span_places_, (l + 1) * span_places_)
+                const size_t base = (size_t) l * n_expert_;
+                const int32_t first = (int32_t) l * span_places_;
+                for (int e = 0; e < n_expert_; ++e)
+                    if (int32_t& r = ram_idx_[base + (size_t) e]; r >= 0) {
+                        r += first;
+                        place_owner_[(size_t) r] = (int32_t) (base + (size_t) e);
+                    }
+                spare_[(size_t) l] = first + cover_;   // one more RAM place per layer takes the experts on the move
+                place_owner_[(size_t) spare_[(size_t) l]] = -2;
             }
         }
     }

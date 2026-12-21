@@ -140,6 +140,10 @@ struct ExpertTierSpec {
     bool visit_reads = false;
     /// A/B: the file cache's floor stays beside a tier whose visits read around the cache.
     bool diag_keep_cache_floor = false;
+    /// A/B: a visit's file experts take the places of its own layer's experts only, not of the one pool of every layer's.
+    bool diag_layer_places = false;
+    /// A/B: the RAM places of experts a card holds give way by recency like the others, not before them.
+    bool diag_card_places = false;
     /// The prompt path's host buffers, which are allocated before the RAM tier is sized beside them. Each is optional.
     struct Host {
         std::function<bool(std::string&)> open;                 ///< before the RAM tier is sized
@@ -299,11 +303,15 @@ public:
     /// The reads the last lookup or read_visit started have landed.
     bool await_reads(std::string& err);
     /// A visit's host bytes, with ExpertTierSpec::visit_reads: of `n` experts of `layer` the visit computes on the host,
-    /// want[i] in a RAM place gets that place in host[i]; one only the file holds takes the place of the layer's least
-    /// recently used RAM expert that is not among `in_use` (the visit's experts) and that no copy reads, and its read goes
-    /// out at once (await_reads waits for them). host[i] is null when no place may be taken (the visit's experts hold the
-    /// rest): a later call, once those are computed, gives one. The reads started.
+    /// want[i] in a RAM place gets that place in host[i]; one only the file holds takes a free place, else the place of an
+    /// expert a card holds, else the least recently used RAM expert's, of any layer (the places are one pool), never one
+    /// among `in_use` (the visit's experts) or one a copy reads; its read goes out at once (await_reads waits for them). host[i] is null when
+    /// no place may be taken (the visit's experts hold the rest): a later call, once those are computed, gives one. The
+    /// reads started; visit_evicted() lists the experts whose places they took.
     int read_visit(int layer, const int32_t* want, int n, const int32_t* in_use, int n_use, const uint8_t** host);
+    /// The experts (layer * n_expert + e) whose RAM places the last read_visit took: a model that keeps a view of the
+    /// places drops theirs (they are in the file again).
+    const std::vector<int32_t>& visit_evicted() const { return evicted_; }
     /// Whether the visits read the file experts (ExpertTierSpec::visit_reads with experts in the file and RAM places).
     bool visit_reads() const { return visit_; }
     /// The CPU's share: the experts of `lk` without a device blob, over the activation `x` (n_embd floats, host).
@@ -367,6 +375,9 @@ public:
     /// Whether `layer`'s RAM places are registered with the driver: a copy from them runs on the copy engine alone (an
     /// unregistered place, pageable, is copied by the host through the driver's staging).
     bool ram_registered(int layer) const { return cuda_pinned(layer); }
+    /// Whether (layer, e)'s RAM place is registered with the driver: with the visits' one pool of places an expert's place
+    /// may be in another layer's span.
+    bool ram_registered(int layer, int e) const;
     /// The absolute file offset of (layer, e)'s blob.
     uint64_t file_offset(int layer, int e) const { return blob_off_at(layer, e); }
     /// Whether the tier maps the experts section: other readers of the file then go through the file cache (NTFS runs the
@@ -734,8 +745,15 @@ private:
     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
     bool visit_ = false;                    ///< ExpertTierSpec::visit_reads in effect
-    std::vector<uint8_t> keep_;             ///< [expert] read_visit: the layer's places that stay
-    std::vector<int32_t> victims_;          ///< read_visit: the layer's places that may give way, least recently used first
+    /// The RAM places as one pool: place p is slot p % span_places_ of layer p / span_places_'s span (each span holds
+    /// cover_ + 1 places, the last one the layer's spare at the start). An expert's ram_idx_ is its place; place_owner_
+    /// the place's expert (layer * n_expert + e), -1 free, -2 a spare. A packed layer (ram_compact_) numbers its own.
+    int32_t span_places_ = 0;
+    std::vector<int32_t> place_owner_;
+    uint8_t* place_ptr(int32_t p) const;
+    std::vector<uint8_t> keep_;             ///< [layer * n_expert + e] read_visit: the places that stay
+    std::vector<int32_t> victims_;          ///< read_visit: the places that may give way, free first, then least recently used
+    std::vector<int32_t> evicted_;          ///< read_visit: the experts whose places it took
 };
 
 // (inline: the models that do not link the tier's other code call it too)
