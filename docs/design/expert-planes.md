@@ -65,6 +65,29 @@ re-indexing is needed. Then:
    can then be 4-16K rows, and each chunk passes over the SSD once. This is exact and probably the biggest single win for
    Mistral's prompt read (64 tok/s now).
 
+## Row fingerprints (the user's idea: keep the scales and the expert's address resident, load only the codes)
+
+An MXFP4 block is 17 bytes, one E8M0 scale and 16 bytes of codes, so the scales are 5.9% of an expert (196,608 of
+3,342,336 bytes). Kept resident for every expert they would take 2.6 GiB and make each load 5.9% lighter. That trade is
+about even: the same 2.6 GiB hold about 830 whole experts in RAM.
+
+The scales themselves, measured on 200 random experts of the Mistral 5 pack (`experiments/basalt/scale_stats.mjs`):
+
+| Blocks | up | down |
+| --- | ---: | ---: |
+| at least 4 times below the expert's largest scale | 56% | 79% |
+| at least 16 times below the expert's largest scale | 2.8% | 27.6% |
+| at least 4 times below their row's largest scale | 0.6% | 3% |
+
+10.8% of the codes are zero. So the scale is nearly constant along a row and varies across rows.
+
+- **The useful form is one byte per row:** the row's largest scale, 4,864 bytes an expert and about 70 MB for the whole
+  model. That fits even on the card.
+- **Use for HOBBIT:** before an expert is loaded, gate weight x row magnitudes x the input's magnitude bounds the
+  expert's contribution, so the policy can choose between base and full precision without loading anything.
+- **Use for partial loading (lossy):** quiet down rows (27.6% of the down blocks are 16 times below the loudest) need not
+  be loaded. That saves up to about 14% of an expert's bytes and ships only behind the same quality gate.
+
 ## Steps and gates
 
 - **S0, measure (no engine change beyond a diagnostic):** the share of decode lookups served by VRAM, RAM and the file;
