@@ -724,6 +724,49 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
 
 bool ExpertTier::await_reads(std::string& err) { return reads_.wait(err); }
 
+int ExpertTier::read_visit(int layer, const int32_t* want, int n, const int32_t* in_use, int n_use, const uint8_t** host) {
+    std::fill(host, host + n, nullptr);
+    if (std::string err; !await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());   // (none left out)
+    const size_t base = (size_t) layer * n_expert_;
+    // the places that stay: the visit's experts' (the pool reads them) and every copy's source (a promotion queued
+    // behind the window, a copy under way, a second card's move); the others give way least recently used first
+    keep_.assign((size_t) n_expert_, 0);
+    for (int i = 0; i < n_use; ++i)
+        if (in_use[i] >= 0 && in_use[i] < n_expert_) keep_[(size_t) in_use[i]] = 1;
+    for (const Pending& p : pending_)
+        if (p.layer == layer) keep_[(size_t) p.expert] = 1;
+    for (const Queued& q : queue_)
+        if (q.p.layer == layer) keep_[(size_t) q.p.expert] = 1;
+    for (const PeerMove& m : peer_moves_)
+        if (m.layer == layer) keep_[(size_t) m.in] = 1;
+    victims_.clear();
+    size_t next = 0;
+    blobs_.clear();
+    for (int i = 0; i < n; ++i) {
+        const int e = want[i];
+        if (e < 0 || e >= n_expert_) continue;
+        if (!pinned(layer, e)) {
+            if (!visit_) continue;
+            if (victims_.empty()) {   // once, when the first expert needs a place
+                for (int v = 0; v < n_expert_; ++v)
+                    if (ram_idx_[base + v] >= 0 && !keep_[(size_t) v]) victims_.push_back(v);
+                std::sort(victims_.begin(), victims_.end(), [&](int a, int b) { return stamp_[base + a] < stamp_[base + b]; });
+            }
+            if (next >= victims_.size()) continue;
+            const int v = victims_[next++];
+            ram_idx_[base + e] = ram_idx_[base + v];
+            ram_idx_[base + v] = -1;
+            stamp_[base + e] = tick_;
+            blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e), ram_ptr(layer, e)});
+        }
+        host[i] = ram_ptr(layer, e);
+    }
+    if (blobs_.empty()) return 0;
+    read_ += (int64_t) blobs_.size();
+    reads_.start(blobs_);
+    return (int) blobs_.size();
+}
+
 uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     uint64_t closed = 0;
     const bool tiered_copies = homes_.main == 0 && any_per_expert();

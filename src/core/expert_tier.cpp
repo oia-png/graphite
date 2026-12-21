@@ -327,10 +327,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             if (cap_per_layer_ >= 0) main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
         }
         // and they read through the OS file cache, which keeps its floor beside the reserve (the ring holds a prompt's
-        // reads, so only the layers count)
+        // reads, so only the layers count); visits that read them into the RAM places read around the cache, which then
+        // keeps nothing of them
         core::FileCache cache;
         for (const auto& e : s_.layers) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) n_expert_ * e.blob_bytes);
-        if (!ram_given) {
+        if (!ram_given && (!s_.visit_reads || s_.diag_keep_cache_floor)) {
             const uint64_t ram_avail = ram_avail_for(avail, main_homes);
             const uint64_t keep = core::pinned_cache_keep(
                 core::file_cache_keep(ram_avail, ram_reserve, true,
@@ -480,8 +481,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         free_events_.push_back((int) i);
     }
 
-    // the CPU side: the file view, the per-layer formats, the pool
-    if (homes_.file > 0) {
+    // the CPU side: the file view (unless the visits read the file experts into RAM places), the per-layer formats, the pool
+    visit_ = s_.visit_reads && homes_.file > 0 && homes_.ram > 0;
+    if (homes_.file > 0 && !visit_) {
         std::optional<platform::MappedFile> mf = platform::MappedFile::open_ro(s_.path, &err);
         if (!mf) return false;
         file_ = std::move(*mf);
@@ -581,7 +583,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         // the RAM guard then holds or stops them), so they go around it. With an explicit budget the room left is the
         // user's to choose, and the reads stay cached and concurrent.
         const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
-        if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
+        if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/file_.data() != nullptr && !refill_around_cache)) return false;
         uses_.assign((size_t) n_layers_ * n_expert_, 0);
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);

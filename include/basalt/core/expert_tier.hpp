@@ -133,6 +133,13 @@ struct ExpertTierSpec {
     /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
     /// without evicting hot resident experts. Callers must call release_fetch(main) after consuming fetched experts.
     int fetch_scratch = 0;
+    /// A model whose lookups run a window late and whose visits compute the experts off the card on the host (a doorbell):
+    /// the visits read their file experts into RAM places themselves (read_visit), the lookups read nothing, and the
+    /// experts section is not mapped, so the reads go around the file cache, which then keeps no floor beside the tier.
+    /// False: the lookups read the file experts they route to, and the section is mapped for the others (host_blob).
+    bool visit_reads = false;
+    /// A/B: the file cache's floor stays beside a tier whose visits read around the cache.
+    bool diag_keep_cache_floor = false;
     /// The prompt path's host buffers, which are allocated before the RAM tier is sized beside them. Each is optional.
     struct Host {
         std::function<bool(std::string&)> open;                 ///< before the RAM tier is sized
@@ -289,8 +296,16 @@ public:
     /// the order of the rows kept and not how they were grouped into windows.
     void stamp_rows(int layer, const int32_t* ids, int rows, int k, const uint8_t* keep, const int32_t* seen, int n_seen,
                     const uint64_t* before);
-    /// The reads the last lookup started have landed.
+    /// The reads the last lookup or read_visit started have landed.
     bool await_reads(std::string& err);
+    /// A visit's host bytes, with ExpertTierSpec::visit_reads: of `n` experts of `layer` the visit computes on the host,
+    /// want[i] in a RAM place gets that place in host[i]; one only the file holds takes the place of the layer's least
+    /// recently used RAM expert that is not among `in_use` (the visit's experts) and that no copy reads, and its read goes
+    /// out at once (await_reads waits for them). host[i] is null when no place may be taken (the visit's experts hold the
+    /// rest): a later call, once those are computed, gives one. The reads started.
+    int read_visit(int layer, const int32_t* want, int n, const int32_t* in_use, int n_use, const uint8_t** host);
+    /// Whether the visits read the file experts (ExpertTierSpec::visit_reads with experts in the file and RAM places).
+    bool visit_reads() const { return visit_; }
     /// The CPU's share: the experts of `lk` without a device blob, over the activation `x` (n_embd floats, host).
     /// Row i of `rows` (n_embd floats each) gets expert i's output. Started here, it runs on the pool's workers while
     /// the caller launches the GPUs' shares; finish_cpu joins it. `lk` and `rows` stay as they are until then.
@@ -718,6 +733,9 @@ private:
 
     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
+    bool visit_ = false;                    ///< ExpertTierSpec::visit_reads in effect
+    std::vector<uint8_t> keep_;             ///< [expert] read_visit: the layer's places that stay
+    std::vector<int32_t> victims_;          ///< read_visit: the layer's places that may give way, least recently used first
 };
 
 // (inline: the models that do not link the tier's other code call it too)

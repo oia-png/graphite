@@ -20,7 +20,7 @@ namespace basalt::core {
 const uint8_t* ExpertTier::blob_of(int layer, int e) const {
     const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
     if (r >= 0) return ram_ptr(layer, e);
-    return file_.data() + blob_off_at(layer, e);
+    return file_.data() ? file_.data() + blob_off_at(layer, e) : nullptr;   // (unmapped: a visit reads it, read_visit)
 }
 
 const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
@@ -130,7 +130,8 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     const uint64_t now = ++tick_;
     lk.k = k;
-    if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    if (reads_.is_open() && !visit_ && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    if (visit_) std::fill(lk.reading, lk.reading + k, false);
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
         lk.experts[i] = e;
@@ -244,8 +245,7 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
 }
 
 const uint8_t* ExpertTier::host_blob(int layer, int e) const {
-    if (pinned(layer, e) || homes_.file > 0) return blob_of(layer, e);
-    return nullptr;
+    return pinned(layer, e) || homes_.file > 0 ? blob_of(layer, e) : nullptr;
 }
 
 const uint8_t* ExpertTier::pinned_blob(int layer, int e) const {
