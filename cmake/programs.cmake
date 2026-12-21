@@ -64,6 +64,7 @@ add_executable(basalt src/program/generate.cpp
                        src/program/cli/arguments.cpp
                        src/program/cli/serve.cpp
                        src/program/cli/startup.cpp
+                       src/program/cli/kvtc.cpp
                        src/program/cli/gpu.cpp)
 basalt_ship_to_bin(basalt)
 # the executable links cuBLAS, whose runtime DLL the hosted Windows runner lacks (only the development files are installed),
@@ -92,7 +93,7 @@ if(BUILD_TESTING AND NOT WIN32)
   endif()
 endif()
 target_include_directories(basalt PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
-target_link_libraries(basalt PRIVATE models serve_shared engine_session front ${_gpu_runtime_target})
+target_link_libraries(basalt PRIVATE models serve_shared engine_session front kvtc_fit ${_gpu_runtime_target})
 basalt_embed_manifest(basalt)
 include(${CMAKE_CURRENT_LIST_DIR}/doctor.cmake)   # `basalt doctor` and its tests
 # `basalt serve` runs the Python server from the directory above bin/; the engine reads its expert profiles from data/profiles
