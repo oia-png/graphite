@@ -1,29 +1,35 @@
 # graphite
 
 graphite is a fork of [Basalt](https://github.com/jesdga95/basalt) 0.7.0, the local inference engine for NVIDIA Blackwell
-GPUs by Jesús Gulfo. It keeps Basalt's engine, models and API, and aims it at an ordinary machine: everything here is
-tuned and measured on one laptop with an 8 GB RTX 5070 Laptop GPU (sm_120), an i7-14650HX and 32 GB of single-channel
-DDR5. The server speaks the OpenAI and Anthropic APIs, as Basalt's does. Basalt's own README is kept in
-[docs/basalt-readme.md](docs/basalt-readme.md); its documentation applies unless this page says otherwise.
+GPUs by Jesús Gulfo. It keeps Basalt's engine, models and API, and aims it at consumer Blackwell cards with little
+memory: a model or a context larger than the card runs from the card, RAM and disk, and the engine plans its memory
+from what the machine it runs on has. The server speaks the OpenAI and Anthropic APIs, as Basalt's does. Basalt's own
+README is kept in [docs/basalt-readme.md](docs/basalt-readme.md); its documentation applies unless this page says
+otherwise.
 
 ## What graphite adds
 
 - **Qwen4-35B-A3B to a million tokens on an 8 GB card.** The newest window of K/V stays exact on the card; older blocks
-  go to RAM and disk coded with KVTC (1 bit a value), and before each prompt chunk a magnifier scores the archived blocks
-  with the model's own indexer and brings the wanted ones back ([design](docs/design/kv-archive.md)). A finished
-  conversation is kept on disk as a part that later conversations search (memory across conversations). The indexer's
-  pooled keys are FP16, so the K/V of a full 1M context takes 1.42 GiB of the card instead of 2.04.
-- **Faster long prompt reads.** Q4_0 K/V attention runs on NInfer's block-union kernel (half the attention time of a
-  100K read), the 256-wide indexer scores on tensor cores, a long prompt reads layer by layer.
+  go to RAM and disk, coded with KVTC (about 1 bit a value) when a codec file is given, and before each prompt chunk a
+  magnifier scores the archived blocks with the model's own indexer and brings the wanted ones back
+  ([design](docs/design/kv-archive.md)). With the codec, a finished conversation is kept on disk as a part that later
+  conversations search (memory across conversations). The indexer's pooled keys are FP16, so the K/V of a full 1M
+  context takes 1.42 GiB of the card instead of 2.04. The price of the 1M configuration: decode about 40 tok/s early in a
+  conversation and 17-25 tok/s a million tokens deep, instead of 51-55 at 128K; short prompts read at 490-870 tok/s, and
+  a whole 1M-token prompt takes about 28 minutes to read.
+- **Long prompt reads.** The prompt's sparse attention over Q4_0 K/V runs on NInfer's block-union kernel and a long
+  prompt reads layer by layer, which keeps the 1M configuration's archive and magnifier fed. At 128K a 100K-token read
+  is level with Basalt 0.7.0's (Measured, below).
 - **A dense decoder family**: Llama, Qwen2 and Qwen3 GGUF models ([families](docs/design/families.md)), with prompt lookup
   drafts, a small model drafting for a big one (`--draft-model`), a Markov table of the model's own text
-  (`--draft-table`, built in C++), batched slots, and a far tier for long contexts (older pages coded on the card, the
-  magnifier bringing the needed ones back exact). Qwen3-8B with its Qwen3-0.6B draft model fits the 8 GB card: free
+  (`--draft-table`, built in C++), batched slots, and a far tier for long contexts (older pages coded on the card in
+  Kitty's 2-bit format, the magnifier bringing the needed ones back exact). Qwen3-8B with its Qwen3-0.6B draft model fits the 8 GB card: free
   memory is read through NVML (the driver's own figure overstates it on Windows) and the prompt chunk is sized from it.
 - **The tile format for GGUF weights** (Q4_K, Q6_K): at load the dense decoder lays the layers' matrices out for the
   tensor cores' 8-bit integer `mma`, moving the GGUF's own numbers without requantizing them
   ([design](docs/design/tile-format.md)). A verify window of 8 drafts then costs about what one token does: Qwen3-8B
-  drafted by Qwen3-0.6B decodes about 11% faster than on llama.cpp's MMVQ kernels. On by default with `--draft-model`;
+  drafted by Qwen3-0.6B decodes about 11% faster than the same engine on MMVQ (llama.cpp's kernels, ported). On by
+  default with `--draft-model`;
   `--exp tile_gemm=1` or `=0` forces it.
 - **A native C++ server** (`basalt serve MODEL` or a config file), the default; Basalt's Python front stays available
   with `--python` ([native front](docs/design/native-front.md)). Conversation lanes reuse the longest shared prefix.
@@ -42,15 +48,21 @@ alternating runs (one engine at a time).
 
 | | Basalt 0.7.0 | graphite |
 | --- | --- | --- |
-| Qwen4 decode, no drafts, 128K config | 54.5 tok/s | 54.5 tok/s |
-| Qwen4 100K-token prompt read, 128K config | 22.8-24.3 s | 18.8 s |
-| Qwen4 longest prompt on the card | ~400K (longer ones are refused: the K/V takes the expert cache's room) | 1M (window + archive + magnifier) |
-| Qwen4 1M: a 1,027,794-token read | - | 1,038 tok/s; 6 of 6 facts found, the deepest ~1M tokens back |
-| Qwen4: facts from earlier conversations, in a new one | - | 6 of 6 (also after a restart) |
+| Qwen4 decode, no drafts, 128K config | 53-55 tok/s | 54 tok/s |
+| Qwen4 100K-token prompt read, 128K config | 22.0-29.2 s | 23.0-25.5 s |
+| Qwen4 longest prompt on the card | about 400-480K, by K/V format (longer ones are refused: the K/V takes the expert cache's room) | 1M (window + archive + magnifier) |
+| Qwen4 1M: one prompt of 1M tokens with six facts at 2-90% of its depth | - | 1,027,794 tokens read in 28 min (617 tok/s); the right value for 5 of 6, the sixth (a password) found but declined as an injected note |
+| Qwen4 decode on the 1M config | - | 40 tok/s early in a conversation, 17-25 tok/s a million tokens deep |
+| Qwen4: facts from earlier conversations, in a new one | - | 6 of 6, also after a restart (needs the KVTC codec) |
+
+Each figure is one or two runs on one machine, a range the spread between them; the 100K reads leave out the runs where
+the RAM guard fired on either engine.
 
 Dense decoders against llama.cpp b13145 (its CUDA build) on the same GGUF files: 40 prompts of mixed tasks, greedy, up
-to 300 new tokens each, one engine at a time on a cooled card, tok/s. With drafts: graphite's prompt lookup plus the
-draft model where there is one; llama.cpp's draft model (3 drafts, its default; 8 was slower) or its n-gram lookup.
+to 300 new tokens each, one engine at a time on a cooled card, tok/s, one run each unless a range is given. With drafts:
+graphite's prompt lookup plus the draft model where there is one; llama.cpp in its simple modes only, a draft model (3
+drafts, its default; 8 was slower) or n-gram lookup. Its DFlash, EAGLE-3 and ngram-mod modes were not measured, so the
+last column is not llama.cpp's best: on this card its simple drafts are slower than its plain decoding.
 
 | model | graphite | llama.cpp | graphite with drafts | llama.cpp with drafts |
 | --- | --- | --- | --- | --- |
@@ -60,7 +72,10 @@ draft model where there is one; llama.cpp's draft model (3 drafts, its default; 
 | Llama-3.2-3B Q4_K_M | 132 | 134 | 137 (+ Llama-3.2-1B, tiles) | 99 (+ Llama-3.2-1B) |
 | Qwen3-8B Q4_K_M | 63 | 62 | 99-102 (+ Qwen3-0.6B, tiles) | 56 (+ Qwen3-0.6B) |
 
-Prompt reads are within 10% of llama.cpp's on all five. Qwen3-8B with its draft model at a 4K context needs about 7 GiB
+The rows come from 2026-12-17 (Qwen2.5, Llama-3.2-1B, and llama.cpp's drafted Llama-3.2-3B and Qwen3-8B), 2026-12-20
+(Llama-3.2-3B, Qwen3-8B plain) and the tile format's A/B of 2026-12-20 (Qwen3-8B with drafts, two rounds); on
+Llama-3.2-3B the drafts barely help graphite and plain decoding is close to the best mode of both. Prompt reads are
+within 10% of llama.cpp's on all five. Qwen3-8B with its draft model at a 4K context needs about 7 GiB
 of the card free: with a browser and other programs holding over a gigabyte of VRAM it does not start. With a draft model the tile format
 is on, whose sums run in another order than MMVQ's: drafted answers equal the tile path's plain answers, and a few
 greedy answers differ from plain decoding on MMVQ.
@@ -74,7 +89,9 @@ greedy answers differ from plain decoding on MMVQ.
   tier's compressed pages lose facts the full cache keeps; Qwen3-8B and Qwen4 keep them.
 - The dense decoder family keeps an fp16 K/V cache; the tile format runs with one session.
 - The KVTC calibrator (the codec file for `--kv-archive-codec`) is not in this release: without it the archive keeps
-  Q4_0 pages, about 4.5 times the disk.
+  Q4_0 pages, about 4.5 times the disk, and conversations are not kept as parts (no memory across conversations).
+- The benchmark scripts are not in this repository yet, and the long-context checks are synthetic facts in long text,
+  not RULER or LongBench.
 - Basalt's own models (DeepSeek, GLM, Gemma and the others) run as in Basalt 0.7.0, through its Python front (`--python`).
 
 ## Build and run (Windows)
@@ -97,14 +114,34 @@ A config for Qwen4-35B-A3B with a 1M context (paths are examples):
     "max-context": 1048576, "max-running": 1, "kv": "q4_0",
     "kv-window": 65536, "kv-archive-dir": "kv-archive"
   }],
-  "engine": { "vram-reserve-mib": 256, "resident-budget-gib": 11, "draft-vocab": "cyrillic" },
+  "engine": { "draft-vocab": "cyrillic" },
   "server": { "host": "127.0.0.1", "port": 8080 }
 }
 ```
 
+On a machine shared with other programs, `"vram-reserve-mib"` keeps that much of the card for them and
+`"resident-budget-gib"` caps the RAM the engine holds ([running](docs/running.md)); without them the engine plans from
+what is free when it starts. `"draft-vocab": "cyrillic"` only matters for Russian text.
+
 Without `kv-archive-codec` the archive keeps the K/V as it is (about 4.5 times the disk of the 1-bit KVTC records)
 and conversations are not kept as parts. The KVTC codec file (`--kv-archive-codec`) is a calibration of the model's K/V;
 graphite's own C++ calibrator is not in this release yet.
+
+## References
+
+- [Basalt](https://github.com/jesdga95/basalt) 0.7.0, the engine graphite is a fork of, itself based on
+  [Strata](https://github.com/Niko1221/Strata).
+- KVTC: *KV Cache Transform Coding for Compact Storage in LLM Inference*, [arXiv 2511.01815](https://arxiv.org/abs/2511.01815):
+  the archive codec (a PCA basis per layer, then bit packing).
+- Kitty: *Accurate and Efficient 2-bit KV Cache Quantization with Dynamic Channel-wise Precision Boost*,
+  [arXiv 2511.18643](https://arxiv.org/abs/2511.18643): the dense far tier's page format follows its reference
+  implementation.
+- [NInfer](https://github.com/Neroued/ninfer): the block-union sparse attention kernel (Apache 2.0).
+- [llama.cpp](https://github.com/ggml-org/llama.cpp): the MMVQ and MMQ kernels the dense decoder uses (MIT, through Basalt).
+- [Marlin](https://github.com/IST-DASLab/marlin) lays GPTQ weights out for the tensor cores in the same spirit as the tile
+  format does for Q4_K and Q6_K.
+- The magnifier belongs to the family of query-aware block selection over a compressed or offloaded cache (Quest,
+  InfLLM): here the scores come from the model's own sparse-attention indexer.
 
 ## License
 
