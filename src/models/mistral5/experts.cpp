@@ -84,7 +84,17 @@ struct TierExperts::Impl {
     // the RAM places: a layer's lock is held around a visit of the layer (the pool reads its places) and around that
     // layer's lookup (whose file reads take places)
     std::unique_ptr<std::mutex[]> layer_mu;
+    std::vector<uint8_t> in_ram;            // [layer * n_expert + e] off the card in a RAM place of the tier
     std::vector<int32_t> ram_before;        // [n_expert] a layer's RAM places before learn's lookup
+    // what the doorbell met, for the log at the end: the pairs (on the card, the pool's, of those from the file) and the
+    // pool's layer batches by window rows (1 to 4, more) and by whether the layer's RAM places are registered with the card
+    struct PoolStat {
+        int64_t visits = 0, jobs = 0, pairs = 0, file_jobs = 0;
+        double bytes = 0, ms = 0;
+    };
+    PoolStat by_rows[5], by_reg[2];
+    int64_t n_pairs = 0, n_card = 0, n_cpu_pairs = 0, n_file_pairs = 0;
+    std::vector<uint64_t> blob_bytes;       // [layer]
     std::thread server;
     std::atomic<bool> stop{false}, napping{false};
     std::atomic<uint32_t> wakes{0};
@@ -104,6 +114,7 @@ struct TierExperts::Impl {
             }
             server.join();
         }
+        report();
         for (cudaEvent_t e : done_ev)
             if (e) cudaEventDestroy(e);
         if (seq) cudaFree(seq);
@@ -113,6 +124,24 @@ struct TierExperts::Impl {
         for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) h_tab, (void*) h_log})
             if (p) cudaFreeHost(p);
         if (acts) platform::free_aligned(acts);
+    }
+
+    void report() const {
+        if (n_pairs <= 0) return;
+        const auto pct = [&](int64_t x) { return 100.0 * (double) x / (double) n_pairs; };
+        basalt::log::info("basalt mistral5", "doorbell: %lld pairs: %.1f%% on the card, %.1f%% the pool's (file %.1f%%)",
+                          (long long) n_pairs, pct(n_card), pct(n_cpu_pairs), pct(n_file_pairs));
+        static const char* kRows[5] = {"1 row", "2 rows", "3 rows", "4 rows", "5+ rows"};
+        for (int i = 0; i < 7; ++i) {
+            const PoolStat& s = i < 5 ? by_rows[i] : by_reg[i - 5];
+            if (s.visits == 0) continue;
+            const double v = (double) s.visits;
+            basalt::log::info("basalt mistral5", "pool, %s: %lld layer batches, %.2f jobs and %.2f pairs a batch (file %.2f), "
+                              "%.3f ms a batch, %.1f GB/s",
+                              i < 5 ? kRows[i] : i == 5 ? "pageable RAM layers" : "registered RAM layers", (long long) s.visits,
+                              (double) s.jobs / v, (double) s.pairs / v, (double) s.file_jobs / v, s.ms / v,
+                              s.ms > 0 ? s.bytes / 1e6 / s.ms : 0.0);
+        }
     }
 
     void fail(const std::string& why) {
@@ -148,27 +177,48 @@ struct TierExperts::Impl {
         }
         std::fill(job_of.begin(), job_of.end(), -1);
         std::fill(quant.begin(), quant.end(), 0);
-        int nj = 0;
+        int nj = 0, all_pairs = 0, card_pairs = 0, cpu_pairs = 0, file_pairs = 0, file_jobs = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
-            if (peer_only || e < 0 || e >= n_expert || on_card[base + e] || on_peer[base + e]) continue;
+            if (e < 0 || e >= n_expert) continue;
+            ++all_pairs;
+            card_pairs += on_card[base + e];
+            if (peer_only || on_card[base + e] || on_peer[base + e]) continue;
             int& j = job_of[(size_t) e];
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
                 j = nj++;
                 jobs[(size_t) j] = cpu::ExpertJobMulti{};
                 jobs[(size_t) j].blob = blob[base + e];
+                file_jobs += !in_ram[base + e];
             }
             cpu::ExpertJobMulti& job = jobs[(size_t) j];
             job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
             job.out[job.nt++] = out_m + (size_t) p * width;
             quant[(size_t) r] = 1;
+            ++cpu_pairs;
+            file_pairs += !in_ram[base + e];
         }
         const cpu::NativeFmt& f = tier->fmt(layer);
         for (int r = 0; r < rows; ++r)
             if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
-        if (nj > 0) {
-            tier->pool()->start_split_multi_native(f, jobs.data(), nj);
-            tier->pool()->finish_split_multi_native();
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool pooled = nj > 0 && tier->pool()->start_split_multi_native(f, jobs.data(), nj);
+        if (pooled) tier->pool()->finish_split_multi_native();
+        if (!peer_only) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            n_pairs += all_pairs;
+            n_card += card_pairs;
+            n_cpu_pairs += cpu_pairs;
+            n_file_pairs += file_pairs;
+            if (nj > 0)
+                for (PoolStat* s : {&by_rows[std::min(rows, 5) - 1], &by_reg[tier->bus_copyable(layer) ? 1 : 0]}) {
+                    ++s->visits;
+                    s->jobs += nj;
+                    s->pairs += cpu_pairs;
+                    s->file_jobs += file_jobs;
+                    s->bytes += (double) nj * (double) blob_bytes[(size_t) layer];
+                    s->ms += ms;
+                }
         }
         std::string err;
         if (peer_on && !peer->finish(out_m, err)) fail("the second card: " + err);
@@ -247,6 +297,7 @@ struct TierExperts::Impl {
                 changed = changed || h_tab[tab_n() + base + e] != r;
                 h_tab[tab_n() + base + e] = r;
                 blob[base + e] = hb;
+                in_ram[base + e] = hb && hb == s.pinned;
             }
         }
         if (pd && !pd->push(stream, stream == nullptr, err)) return false;
@@ -339,9 +390,11 @@ struct TierExperts::Impl {
             tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
             ram = tier->ram_table().data() + base;
             for (int e = 0; e < n_expert; ++e) {
-                if (ram_before[(size_t) e] < 0 || ram[e] >= 0 || on_card[base + (size_t) e] || on_peer[base + (size_t) e]) continue;
+                if (ram_before[(size_t) e] < 0 || ram[e] >= 0) continue;
+                in_ram[base + (size_t) e] = 0;
                 // (a place given up to a home leaving the card is written only behind this window's merge of the layer)
-                if (const uint8_t* hb = tier->host_blob(l, e)) blob[base + (size_t) e] = hb;
+                if (const uint8_t* hb = tier->host_blob(l, e); hb && !on_card[base + (size_t) e] && !on_peer[base + (size_t) e])
+                    blob[base + (size_t) e] = hb;
             }
         }
         log_rows = 0;
@@ -380,8 +433,10 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.layout = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
     kernels::native_expert_gateless(p.layout, g.clamp);
     p.blob.assign(tab_n, nullptr);
+    p.in_ram.assign(tab_n, 0);
     p.layer_mu = std::make_unique<std::mutex[]>((size_t) n_layers);
     p.ram_before.assign((size_t) g.n_expert, -1);
+    for (const ExpertLayer& el : m.pack().experts) p.blob_bytes.push_back(el.blob_bytes);
     p.jobs.resize((size_t) p.pairs);
     p.job_of.assign((size_t) g.n_expert, -1);
     p.acts = (uint8_t*) platform::alloc_aligned((size_t) rows_cap * cpu::kNativeActBytes, 64);
