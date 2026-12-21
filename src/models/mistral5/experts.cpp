@@ -80,6 +80,11 @@ struct TierExperts::Impl {
     std::vector<int> job_of;
     kernels::NativeExpertLayout layout{};   // the card's experts' kernels, which a second card runs too (same bits)
     std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
+    // The doorbell's thread and learn() (the window before's lookups, on the serving thread while this window runs) share
+    // the RAM places: a layer's lock is held around a visit of the layer (the pool reads its places) and around that
+    // layer's lookup (whose file reads take places)
+    std::unique_ptr<std::mutex[]> layer_mu;
+    std::vector<int32_t> ram_before;        // [n_expert] a layer's RAM places before learn's lookup
     std::thread server;
     std::atomic<bool> stop{false}, napping{false};
     std::atomic<uint32_t> wakes{0};
@@ -124,6 +129,8 @@ struct TierExperts::Impl {
     void run(int layer, int rows, bool peer_only) {
         const int n = rows * k;
         const size_t base = (size_t) layer * n_expert;
+        // the layer's RAM places stay as they are while the pool reads them (learn's file reads wait)
+        std::lock_guard<std::mutex> layer_lk(layer_mu[(size_t) layer]);
         // the second card's pairs first: it computes them from the same rows while the pool does the RAM ones
         core::PeerExperts* peer = tier->peer_for(layer);
         bool peer_on = false;
@@ -319,11 +326,23 @@ struct TierExperts::Impl {
                 if (!seen) uniq[nu++] = e;
             }
             if (nu == 0) continue;
+            // the window running now may be computing this layer from its RAM places: the lookup's file reads take places
+            // once that visit is done, and the experts whose places they take are read from the file from then on
+            std::lock_guard<std::mutex> layer_lk(layer_mu[(size_t) l]);
+            const size_t base = (size_t) l * n_expert;
+            const int32_t* ram = tier->ram_table().data() + base;
+            std::copy(ram, ram + n_expert, ram_before.begin());
             tier->stamps_of(l, uniq.data(), nu, before.data());
             core::ExpertTier::Lookup lk;
             if (!tier->lookup(l, uniq.data(), nu, lk, err)) return false;
             tier->promote(l, lk);
             tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
+            ram = tier->ram_table().data() + base;
+            for (int e = 0; e < n_expert; ++e) {
+                if (ram_before[(size_t) e] < 0 || ram[e] >= 0 || on_card[base + (size_t) e] || on_peer[base + (size_t) e]) continue;
+                // (a place given up to a home leaving the card is written only behind this window's merge of the layer)
+                if (const uint8_t* hb = tier->host_blob(l, e)) blob[base + (size_t) e] = hb;
+            }
         }
         log_rows = 0;
         return true;
@@ -361,6 +380,8 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.layout = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
     kernels::native_expert_gateless(p.layout, g.clamp);
     p.blob.assign(tab_n, nullptr);
+    p.layer_mu = std::make_unique<std::mutex[]>((size_t) n_layers);
+    p.ram_before.assign((size_t) g.n_expert, -1);
     p.jobs.resize((size_t) p.pairs);
     p.job_of.assign((size_t) g.n_expert, -1);
     p.acts = (uint8_t*) platform::alloc_aligned((size_t) rows_cap * cpu::kNativeActBytes, 64);
