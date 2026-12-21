@@ -1,9 +1,9 @@
-// src/core/kv_archive/block_ring.cpp - see include/basalt/core/kv_archive/block_ring.hpp.
-#include "basalt/core/kv_archive/block_ring.hpp"
+// src/core/kv_tiers/block_ring.cpp - see include/basalt/core/kv_tiers/block_ring.hpp.
+#include "basalt/core/kv_tiers/block_ring.hpp"
 
 #include <algorithm>
 
-namespace basalt::core::kv_archive {
+namespace basalt::core::kv_tiers {
 
 void BlockRing::init(int64_t blocks, int64_t pages) {
     page_of_.assign((size_t) std::max<int64_t>(blocks, 0), -1);
@@ -119,4 +119,4 @@ bool BlockRing::consistent() const {
     return true;
 }
 
-}  // namespace basalt::core::kv_archive
+}  // namespace basalt::core::kv_tiers

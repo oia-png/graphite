@@ -2,8 +2,7 @@
 // reads and the facts the shared server reports.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
-#include "basalt/models/qwen4exp/decode/magnifier.hpp"
-#include "basalt/models/qwen4exp/decode/kv_archive.hpp"
+#include "basalt/models/qwen4exp/decode/kv_tiers.hpp"
 #include "basalt/models/qwen4exp/serve/kv_line.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "pool_floor_room.hpp"
@@ -56,19 +55,19 @@ void Engine::set_slot_offset(int b, int64_t off) {
 // engine's own end of the window, not the backing's
 Result Engine::archive_ensure(int b, int64_t positions) {
     std::string ae;
-    if (basalt::core::kv_archive::on() &&
-        !basalt::core::kv_archive::ensure(slot_state(b), positions, [this](std::string& e) { return kv_drain(e); }, ae))
+    if (basalt::core::qsa_tiers::on() &&
+        !basalt::core::qsa_tiers::ensure(slot_state(b), positions, [this](std::string& e) { return kv_drain(e); }, ae))
         return {Status::Error, ae};
     return {};
 }
 
 int64_t Engine::archive_begin(int b, int64_t cells, std::string& e) {
-    return basalt::core::kv_archive::begin_conversation(slot_state(b), cells,
+    return basalt::core::qsa_tiers::begin_conversation(slot_state(b), cells,
                                                          [this](std::string& de) { return kv_drain(de); }, e);
 }
 
 bool Engine::archive_keep(int b, int64_t cells, std::string& e) {
-    return basalt::core::kv_archive::keep_conversation(slot_state(b), cells,
+    return basalt::core::qsa_tiers::keep_conversation(slot_state(b), cells,
                                                        [this](std::string& de) { return kv_drain(de); }, e);
 }
 
@@ -741,7 +740,7 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
         make_view(sviews[k][(size_t) b], b, k + 1);
         stages[k]->sp.set_session(sviews[k][(size_t) b]);
     }
-    // the memory zone's positions (kv_archive.hpp) hold no token of this conversation: token 0 stands in for them
+    // the memory zone's positions (kv_tiers.hpp) hold no token of this conversation: token 0 stands in for them
     const int64_t zone = slot_offset(b);
     read_ids_.resize((size_t) last + 1);
     for (size_t i = 0; i < read_ids_.size(); ++i) read_ids_[i] = (int64_t) i < zone ? 0 : ids32[i];
@@ -773,7 +772,7 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
     // (the magnifier probes in the batched path only: every part goes there while it or the K/V archive is on)
     const bool window = self != nullptr && !has_mixed_images && r.n_tokens <= o.short_read &&
-                        read_windows_ok(r.pos, r.pos + r.n_tokens) && !basalt::core::kv_archive::on();
+                        read_windows_ok(r.pos, r.pos + r.n_tokens) && !basalt::core::qsa_tiers::on();
     if (!mrope_host.empty() && vis_slot[(size_t) b].range != 0 &&
         !vis_ensure(b, r.pos + r.n_tokens, window, e)) {
         sp.should_stop = nullptr;

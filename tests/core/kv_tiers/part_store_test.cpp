@@ -2,8 +2,9 @@
 // keys and records (format 2, records from the part's first block), a format 1 part reads its records at their
 // absolute offsets, parts of another layout and cut parts are left out of the search but kept on disk, a part whose
 // pool is cut is left out, ids go above every part file in the folder, the budget drops the unusable parts first and
-// then the oldest, and a fresh store reads the same parts back.
-#include "basalt/core/kv_archive/part_store.hpp"
+// then the oldest, a fresh store reads the same parts back, the codec marks are written, adopted and checked, and the
+// live files of ended processes go while this process's stay until its exit.
+#include "basalt/core/kv_tiers/part_store.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
@@ -13,7 +14,7 @@
 #include <string>
 #include <vector>
 
-using namespace basalt::core::kv_archive;
+using namespace basalt::core::kv_tiers;
 
 namespace {
 int failures = 0;
@@ -135,6 +136,72 @@ int main() {
     CHECK(!basalt::platform::file_size(dir + "/parts/part-7.meta", sz));   // cut: gone
     CHECK(!u.parts().empty() && u.parts().back().id == 10);                // the newest stays
 
+    // codec marks: a kept part is marked, an unmarked part is adopted by the codec that reads it first, a part marked by
+    // another codec stays on disk unsearched, and the budget deletes a part's mark with it
+    {
+        const std::string d2 = dir + "-marks";
+        std::filesystem::remove_all(d2, ec);
+        PartLayout lm = kLayout;
+        lm.codec = 0xabcdef0123456789ull;
+        PartStore m;
+        CHECK(m.open(d2, lm, 1ull << 30, err));
+        CHECK(write_file(m.live_path(), records(0, 4, 0)));
+        CHECK(m.keep(0, 4, keys_of(4, 3), id, err));
+        std::FILE* fm = std::fopen((d2 + "/parts/part-" + std::to_string(id) + ".codec").c_str(), "r");
+        char line[64] = {};
+        CHECK(fm != nullptr && std::fgets(line, sizeof line, fm) != nullptr);
+        if (fm) std::fclose(fm);
+        CHECK(std::string(line) == "abcdef0123456789\n");
+        // an unmarked part (written by a build before marks) and one marked by another codec
+        CHECK(write_file(d2 + "/parts/part-20.kvtc", records(0, 2, 0)));
+        CHECK(write_file(d2 + "/parts/part-20.pool", std::vector<uint8_t>(2 * 2 * 4 * 2, 0)));
+        CHECK(write_text(d2 + "/parts/part-20.meta", "2 0 2 16 2 4 32 32\n"));
+        CHECK(write_file(d2 + "/parts/part-21.kvtc", records(0, 2, 0)));
+        CHECK(write_file(d2 + "/parts/part-21.pool", std::vector<uint8_t>(2 * 2 * 4 * 2, 0)));
+        CHECK(write_text(d2 + "/parts/part-21.codec", "0000000000000001\n"));
+        CHECK(write_text(d2 + "/parts/part-21.meta", "2 0 2 16 2 4 32 32\n"));
+        m.scan();
+        CHECK(m.parts().size() == 2);   // the kept part and the adopted part 20
+        CHECK(!m.parts().empty() && m.parts().back().id == 20);
+        CHECK(basalt::platform::file_size(d2 + "/parts/part-20.codec", sz));   // adopted: marked now
+        CHECK(basalt::platform::file_size(d2 + "/parts/part-21.meta", sz));    // another codec: kept, not searched
+        // a store without a codec reads every part of its layout and writes no mark
+        PartStore n;
+        CHECK(n.open(d2, kLayout, 1ull << 30, err));
+        CHECK(n.parts().size() == 3);
+        // over the budget the unsearchable part goes first, its mark with it
+        PartStore o;
+        CHECK(o.open(d2, lm, 100, err));
+        CHECK(!basalt::platform::file_size(d2 + "/parts/part-21.codec", sz));
+        CHECK(!basalt::platform::file_size(d2 + "/parts/part-21.meta", sz));
+        std::filesystem::remove_all(d2, ec);
+    }
+
+    // live files: those of a process that has ended go at the next start, this process's own stay until its exit, and
+    // an earlier build's unnamed live file stays while it is young
+    {
+        const std::string d3 = dir + "-live";
+        std::filesystem::remove_all(d3, ec);
+        std::filesystem::create_directories(d3, ec);
+        CHECK(write_file(d3 + "/live-999999991.kvtc", std::vector<uint8_t>(8, 0)));
+        CHECK(write_file(d3 + "/live-999999991-L3.bin", std::vector<uint8_t>(8, 0)));
+        CHECK(write_file(live_records_path(d3), std::vector<uint8_t>(8, 0)));
+        CHECK(write_file(live_layer_path(d3, 0), std::vector<uint8_t>(8, 0)));
+        CHECK(write_file(d3 + "/kv-archive-L0.bin", std::vector<uint8_t>(8, 0)));
+        CHECK(write_file(d3 + "/notes.txt", std::vector<uint8_t>(8, 0)));
+        remove_stale_live_files(d3);
+        CHECK(!basalt::platform::file_size(d3 + "/live-999999991.kvtc", sz));
+        CHECK(!basalt::platform::file_size(d3 + "/live-999999991-L3.bin", sz));
+        CHECK(basalt::platform::file_size(live_records_path(d3), sz));
+        CHECK(basalt::platform::file_size(live_layer_path(d3, 0), sz));
+        CHECK(basalt::platform::file_size(d3 + "/kv-archive-L0.bin", sz));   // young: may be a running old build's
+        CHECK(basalt::platform::file_size(d3 + "/notes.txt", sz));           // not an archive file
+        remove_own_live_files(d3);
+        CHECK(!basalt::platform::file_size(live_records_path(d3), sz));
+        CHECK(!basalt::platform::file_size(live_layer_path(d3, 0), sz));
+        CHECK(basalt::platform::file_size(d3 + "/notes.txt", sz));
+        std::filesystem::remove_all(d3, ec);
+    }
     std::filesystem::remove_all(dir, ec);
     if (failures == 0) std::printf("part_store_test: ok\n");
     return failures == 0 ? 0 : 1;

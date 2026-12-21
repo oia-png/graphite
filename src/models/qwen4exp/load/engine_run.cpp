@@ -17,8 +17,7 @@
 #include "context.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
-#include "basalt/models/qwen4exp/decode/kv_archive.hpp"
-#include "basalt/models/qwen4exp/decode/magnifier.hpp"
+#include "basalt/models/qwen4exp/decode/kv_tiers.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "dense_i8.hpp"
 #include "../../../program/generate/run.hpp"
@@ -288,7 +287,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
     basalt::core::qsa_set_kv_resident(o.kv_resident);
     if (o.kv_window > 0) {
-        // --kv-window: one slot on one card with the elastic K/V (kv_archive.hpp)
+        // --kv-window: one slot on one card with the elastic K/V (kv_tiers.hpp)
         if (multi_gpu || split_mode || o.kv_resident > 0 || o.batch > 1 || !o.serve) {
             basalt::log::error("basalt generate", "--kv-window needs --serve with one slot (--max-running 1) on one GPU "
                                "and no --kv-resident");
@@ -305,7 +304,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                                (long long) basalt::kernels::qsa_selection_width(INT64_MAX, qs), (long long) min_window);
             return 2;
         }
-        basalt::core::kv_archive::configure(o.kv_window, o.kv_magnifier, qs.page_size, o.kv_archive_dir,
+        basalt::core::qsa_tiers::configure(o.kv_window, o.kv_magnifier, qs.page_size, o.kv_archive_dir,
                                             o.kv_archive_codec);
     }
     const bool no_spec = cli::normalize_speculation_options(o);

@@ -277,6 +277,7 @@ struct QsaState {
     /// The K/V tiers (core/kv_tiers): the block table the selection reads, a hidden block scoring -inf
     /// (kernels/kv_blocks.cuh). Under --kv-window it is the page table itself; null: no tiers.
     const int32_t* tier_blocks = nullptr;
+    int tier_layer = -1;   ///< its layer of the model's tiers (qsa_tiers), -1: none
 };
 
 /// The state's K/V format as the `kv_mode` codes of the attention kernels (`kernels/qsa_dec_attn_body_verify.inc`'s

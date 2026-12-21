@@ -1,0 +1,67 @@
+// include/basalt/core/kv_tiers/magnifier.hpp - the magnifier's choice for one layer of the K/V tiers: which blocks
+// that are not exact come back exact. Host logic only.
+//
+// A probe gives each block a share: the share of probe rows whose selection named it. The heat of a block is that
+// share added up over the probes with a decay between them, so the blocks a question wanted stay while the turn's later
+// parts add theirs. The hottest blocks are chosen within the magnifier's slots (equal heat: the newer block); a held
+// block may keep its slot against a newcomer within a margin (`hold`).
+//
+// The schedule (when a prompt read probes) is core's too: the memory zone at a conversation's first read, every
+// kZoneEvery tokens read and at a long read's last chunk; the conversation's own archive at a read's first and last
+// chunk and every kOwnEvery tokens between.
+#pragma once
+#include <cstdint>
+#include <vector>
+
+namespace basalt::core::kv_tiers {
+
+class Magnifier {
+public:
+    /// `blocks` blocks; `decay` the share of the earlier heat a probe keeps; `hold` the margin of a held block.
+    void init(int64_t blocks, float decay, float hold);
+    int64_t blocks() const { return (int64_t) heat_.size(); }
+    void clear();
+    /// A probe of `rows` rows: every heat decayed, then votes[b] / rows added for each b of `votes`.
+    void add(const std::vector<int32_t>& votes, int64_t rows);
+    const std::vector<float>& heat() const { return heat_; }
+    /// The `keep` hottest blocks of [lo, hi), hottest first (equal heat: the newer). A block marked in `held` ranks
+    /// with its heat times (1 + hold).
+    std::vector<int32_t> hottest(int64_t lo, int64_t hi, int64_t keep, const std::vector<uint8_t>* held = nullptr) const;
+
+private:
+    std::vector<float> heat_;
+    float decay_ = 0.5f, hold_ = 0.0f;
+};
+
+/// A probe's selections as votes: probe row r names cells ids[r * stride + j], j < width[r] (ascending, `block_cells`
+/// cells a block); a row whose selection is the identity (n_kv[r] <= width[r]) chooses nothing and is skipped. Each
+/// block of [lo, hi) a row names gets one vote from it.
+struct VoteCount {
+    int64_t probed = 0;   ///< rows that chose
+    int64_t picks = 0;    ///< blocks the rows named
+    int64_t wanted = 0;   ///< of them in [lo, hi)
+};
+VoteCount count_votes(const int32_t* ids, int64_t rows, int64_t stride, const int32_t* width, const int32_t* n_kv,
+                      int64_t block_cells, int64_t lo, int64_t hi, std::vector<int32_t>& votes);
+
+/// When a prompt read probes, per layer.
+class ProbeSchedule {
+public:
+    static constexpr int64_t kZoneEvery = 16384;   ///< tokens read between two choices of the memory zone
+    static constexpr int64_t kOwnEvery = 8192;     ///< tokens read between two choices of the own archive
+    static constexpr int64_t kZoneMinRead = 64;    ///< a read shorter than this keeps the zone it has
+
+    struct Due {
+        bool zone = false;
+        bool own = false;
+    };
+    /// The chunk [p0, p0 + T) of a read [pos0, end) in conversation `epoch`, with a memory zone and with blocks of the
+    /// conversation's own archived: what is chosen now (the stamps of what is due move).
+    Due at(int64_t pos0, int64_t end, int64_t p0, int64_t T, int64_t epoch, bool has_zone, bool has_own);
+
+private:
+    int64_t zone_at_ = -1, zone_epoch_ = -1;
+    int64_t own_at_ = -1, own_epoch_ = -1;
+};
+
+}  // namespace basalt::core::kv_tiers

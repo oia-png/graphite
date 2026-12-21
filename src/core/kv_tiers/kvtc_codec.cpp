@@ -1,5 +1,5 @@
-// src/models/qwen4exp/decode/kvtc_codec.cpp - see include/basalt/models/qwen4exp/decode/kvtc_codec.hpp.
-#include "basalt/models/qwen4exp/decode/kvtc_codec.hpp"
+// src/core/kv_tiers/kvtc_codec.cpp - see include/basalt/core/kv_tiers/kvtc_codec.hpp.
+#include "basalt/core/kv_tiers/kvtc_codec.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
@@ -11,15 +11,48 @@
 #include <string>
 #include <vector>
 
-namespace basalt::core::kvtc {
+namespace basalt::core::kv_tiers::kvtc {
 namespace {
 
 constexpr int kCells = 4, kHeads = 2, kHeadDim = 256;
 
-template <class T>
-bool read_vec(std::FILE* f, std::vector<T>& v, size_t n) {
-    v.resize(n);
-    return n == 0 || std::fread(v.data(), sizeof(T), n, f) == n;
+// a cursor over the file's bytes
+struct Reader {
+    const std::vector<uint8_t>& b;
+    size_t at = 0;
+    template <class T>
+    bool get(T* out, size_t n) {
+        const size_t bytes = n * sizeof(T);
+        if (b.size() - at < bytes) return false;
+        if (bytes) std::memcpy(out, b.data() + at, bytes);
+        at += bytes;
+        return true;
+    }
+    template <class T>
+    bool vec(std::vector<T>& v, size_t n) {
+        v.resize(n);
+        return get(v.data(), n);
+    }
+};
+
+bool read_file(const std::string& path, std::vector<uint8_t>& out) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) return false;
+    out.clear();
+    uint8_t buf[1 << 16];
+    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) out.insert(out.end(), buf, buf + n);
+    const bool ok = std::ferror(f) == 0;
+    std::fclose(f);
+    return ok;
+}
+
+uint64_t fnv1a64(const std::vector<uint8_t>& b) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint8_t c : b) {
+        h ^= c;
+        h *= 0x100000001b3ull;
+    }
+    return h;
 }
 
 bool upload(void** dst, const void* src, size_t bytes) {
@@ -53,11 +86,12 @@ void Codec::release() {
     cudaFree(Yk_);
     cudaFree(Yv_);
     cudaFree(Xl_);
+    cudaFree(Xr_);
     cudaFree(d_rec_);
     cudaFree(d_blocks_);
     cudaFree(d_phys_);
     if (h_rec_) cudaFreeHost(h_rec_);
-    X_ = Yk_ = Yv_ = Xl_ = nullptr;
+    X_ = Yk_ = Yv_ = Xl_ = Xr_ = nullptr;
     d_rec_ = h_rec_ = nullptr;
     d_blocks_ = d_phys_ = nullptr;
     ready_ = false;
@@ -65,20 +99,20 @@ void Codec::release() {
 
 bool Codec::load(const std::string& path, int layers, std::string& err) {
     release();
-    std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (f == nullptr) {
-        err = "KVTC: cannot open " + path;
+    std::vector<uint8_t> file;
+    if (!read_file(path, file)) {
+        err = "KVTC: cannot read " + path;
         return false;
     }
+    id_ = fnv1a64(file);
+    Reader in{file};
     char magic[8];
     uint32_t head[7];
     double base = 0;
-    bool ok = std::fread(magic, 1, 8, f) == 8 && std::memcmp(magic, "KVTCQW40", 8) == 0 &&
-              std::fread(head, 4, 7, f) == 7 && std::fread(&base, 8, 1, f) == 1 && head[0] == 1 &&
-              (layers <= 0 || (int) head[1] == layers) && head[1] > 0 && head[1] <= 16 && head[2] == kHeads &&
-              head[3] == kHeadDim && head[4] == kCells;
+    bool ok = in.get(magic, 8) && std::memcmp(magic, "KVTCQW40", 8) == 0 && in.get(head, 7) && in.get(&base, 1) &&
+              head[0] == 1 && (layers <= 0 || (int) head[1] == layers) && head[1] > 0 && head[1] <= 16 &&
+              head[2] == kHeads && head[3] == kHeadDim && head[4] == kCells;
     if (!ok) {
-        std::fclose(f);
         err = "KVTC: " + path + " is not a calibration for " + std::to_string(layers) + " layers of 2 x 256";
         return false;
     }
@@ -89,9 +123,8 @@ bool Codec::load(const std::string& path, int layers, std::string& err) {
         uint32_t dk[2];
         std::vector<float> mean, basis, lo, step;
         std::vector<uint8_t> bits;
-        ok = std::fread(dk, 4, 2, f) == 2 && (int) dk[0] == layers * kHeads * kHeadDim && dk[1] > 0 &&
-             read_vec(f, mean, dk[0]) && read_vec(f, basis, (size_t) dk[0] * dk[1]) && read_vec(f, bits, dk[1]) &&
-             read_vec(f, lo, dk[1]) && read_vec(f, step, dk[1]);
+        ok = in.get(dk, 2) && (int) dk[0] == layers * kHeads * kHeadDim && dk[1] > 0 && in.vec(mean, dk[0]) &&
+             in.vec(basis, (size_t) dk[0] * dk[1]) && in.vec(bits, dk[1]) && in.vec(lo, dk[1]) && in.vec(step, dk[1]);
         if (!ok) break;
         t.dims = (int) dk[0];
         t.kept = (int) dk[1];
@@ -105,7 +138,6 @@ bool Codec::load(const std::string& path, int layers, std::string& err) {
              upload((void**) &t.step, step.data(), step.size() * 4);
         if (!ok) break;
     }
-    std::fclose(f);
     if (!ok) {
         (void) cudaGetLastError();
         release();
@@ -122,6 +154,7 @@ bool Codec::load(const std::string& path, int layers, std::string& err) {
          cudaMalloc((void**) &d_blocks_, (size_t) kBatch * 4) == cudaSuccess &&
          cudaMalloc((void**) &d_phys_, (size_t) (kBatch * layers) * 4) == cudaSuccess &&
          cudaHostAlloc((void**) &h_rec_, (size_t) (kBatch * rec_), cudaHostAllocDefault) == cudaSuccess;
+    if (ok && measure_) ok = cudaMalloc((void**) &Xr_, (size_t) (rows * dims) * 4) == cudaSuccess;
     if (!ok) {
         (void) cudaGetLastError();
         release();
@@ -129,6 +162,36 @@ bool Codec::load(const std::string& path, int layers, std::string& err) {
         return false;
     }
     ready_ = true;
+    return true;
+}
+
+// The batch just packed (d_rec_) decoded again over every layer and compared with its pages read again: the squared
+// error and the energy of each value, K and V.
+bool Codec::measure_batch(const basalt::kernels::KvtcPools& kp, const basalt::kernels::KvtcPools& vp, int64_t m,
+                          const float* cos_tab, const float* sin_tab, void* stream) {
+    namespace k = basalt::kernels;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const int64_t rows = m * kCells, dims = t_[0].dims;
+    k::kvtc_unpack(d_rec_, t_[0].quant(), t_[1].quant(), m, rec_, Yk_, Yv_, cs);
+    for (int t = 0; t < 2; ++t) {
+        k::kvtc_gather(t == 0 ? kp : vp, d_blocks_, d_phys_, m, t == 0, cos_tab, sin_tab, nullptr, X_, cs);
+        k::kvtc_gemm_nn(t == 0 ? Yk_ : Yv_, t_[t].basis, dims, 0, t_[t].mean, Xr_, rows, dims, t_[t].kept, cs);
+        h_x_.resize((size_t) (rows * dims));
+        h_r_.resize(h_x_.size());
+        if (cudaMemcpyAsync(h_x_.data(), X_, h_x_.size() * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+            cudaMemcpyAsync(h_r_.data(), Xr_, h_r_.size() * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+            cudaStreamSynchronize(cs) != cudaSuccess)
+            return false;
+        double e = 0, r = 0;
+        for (size_t i = 0; i < h_x_.size(); ++i) {
+            const double d = (double) h_r_[i] - (double) h_x_[i];
+            e += d * d;
+            r += (double) h_x_[i] * (double) h_x_[i];
+        }
+        (t == 0 ? error_.k_err : error_.v_err) += e;
+        (t == 0 ? error_.k_ref : error_.v_ref) += r;
+    }
+    error_.blocks += m;
     return true;
 }
 
@@ -152,6 +215,7 @@ bool Codec::compress(const basalt::kernels::KvtcPools& kp, const basalt::kernels
             cudaStreamSynchronize(cs) != cudaSuccess)
             break;
         std::memcpy(out + at * rec_, h_rec_, (size_t) (m * rec_));
+        if (measure_ && Xr_ != nullptr && !measure_batch(kp, vp, m, cos_tab, sin_tab, stream)) break;
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
         err = std::string("KVTC: compressing failed: ") + cudaGetErrorString(e);
@@ -188,4 +252,4 @@ bool Codec::decompress(const basalt::kernels::KvtcPools& kp, const basalt::kerne
     return true;
 }
 
-}  // namespace basalt::core::kvtc
+}  // namespace basalt::core::kv_tiers::kvtc

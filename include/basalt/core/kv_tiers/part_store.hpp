@@ -1,33 +1,45 @@
-// include/basalt/core/kv_archive/part_store.hpp - the parts folder of the K/V archive: earlier conversations on disk.
+// include/basalt/core/kv_tiers/part_store.hpp - the parts folder of the K/V tiers' archive: earlier conversations on disk.
 //
-// A part is one finished conversation, three files under <dir>/parts:
+// A part is one finished conversation, files under <dir>/parts:
 //   part-<id>.kvtc   its blocks' coded records (every layer of a block in one record)
 //   part-<id>.pool   its blocks' pooled keys, layer-major (the magnifier's search data)
+//   part-<id>.codec  the codec that wrote the records: its identity (kvtc::Codec::id()) in hex
 //   part-<id>.meta   written last; a part without one is a leftover of a write that did not finish
 // Meta format 2: "2 first end record_bytes layers key_dim records_bytes keys_bytes"; record b sits at
 // (b - first) * record_bytes. Format 1, the first parts: "first end record_bytes layers key_dim"; record b at
-// b * record_bytes. A part of another layout (another codec calibration, another model) stays on disk but is not searched.
+// b * record_bytes. A part of another layout (another codec calibration, another model) stays on disk but is not searched;
+// so does a part whose codec mark names another codec. A part without a mark (written before marks) is adopted: marked
+// with the codec of the first start that reads it.
 //
 // Every part-* file counts against the disk budget; over it the parts this run cannot search go first, then the oldest.
 // One engine per folder is the intended use; a second one is not locked out but cannot clobber the first: each process
-// keeps its records of the conversation in progress in its own live-<pid>.kvtc, and a file no meta claims is only
+// keeps its records of the conversation in progress in its own live-<pid>.kvtc (exact records: live-<pid>-L<layer>.bin),
+// removed at its normal exit and at a later start once that process is gone; a part file no meta claims is only
 // removed once it is older than a minute (it may be another process's write in progress).
 #pragma once
 #include <cstdint>
 #include <string>
 #include <vector>
 
-namespace basalt::core::kv_archive {
+namespace basalt::core::kv_tiers {
 
 /// What a part has to match to be searched.
 struct PartLayout {
     uint64_t record_bytes = 0;   ///< one block's coded record, every layer
     int64_t layers = 0;          ///< attention layers with pooled keys
     int64_t key_dim = 0;         ///< a pooled key's width, fp16 values
+    uint64_t codec = 0;          ///< the codec's identity a part must be marked with (0: marks neither read nor written)
 };
 
 /// The live records file of this process in the archive folder `dir` (the conversation in progress).
 std::string live_records_path(const std::string& dir);
+/// This process's live file of a layer's exact records (no codec) in `dir`.
+std::string live_layer_path(const std::string& dir, int layer);
+/// Removes the live files in `dir` whose process has ended (and the live files of earlier builds, which name no process,
+/// once they are a minute old): a run killed without its exit leaves them. This process's own stay.
+void remove_stale_live_files(const std::string& dir);
+/// Removes this process's live files in `dir` (its normal exit; parts stay).
+void remove_own_live_files(const std::string& dir);
 
 /// One searchable part: the conversation's blocks [first, end).
 struct PartInfo {
@@ -74,4 +86,4 @@ private:
     uint64_t record_offset(const PartInfo& p, int64_t block) const;
 };
 
-}  // namespace basalt::core::kv_archive
+}  // namespace basalt::core::kv_tiers

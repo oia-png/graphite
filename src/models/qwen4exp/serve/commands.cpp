@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/commands.cpp - the protocol commands that reach Flash-Next's tiers.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/decode/kv_tiers.hpp"
 #include "basalt/program/qwen_forms.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -235,6 +236,7 @@ void Engine::at_exit() {
     for (int st = 0; st < std::max(n_stages, 1); ++st)
         for (const std::string& r : stage_ver(st).route_report()) basalt::log::info("basalt serve", "%s", r.c_str());
     save_profile("exit");   // QUIT, or the server closed stdin
+    basalt::core::qsa_tiers::close();   // the K/V archive's live files go (parts stay)
 }
 
 // what the server's Monitor tab shows (the server skips unknown lines until READY): the engine's own INFO words

@@ -7,7 +7,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
-#include "basalt/models/qwen4exp/decode/kv_archive.hpp"
+#include "basalt/models/qwen4exp/decode/kv_tiers.hpp"
 #include <algorithm>
 #include <memory>
 #include <cstdio>
@@ -147,8 +147,8 @@ bool Prefill::Run::execute_layered() {
             m.steps_dev = c.own_steps;
             core::progress_at("reading the prompt (batched): preparing the chunk from token", c.p0);
             ++owner.stats_.chunks;
-            if (core::kv_archive::on() &&
-                !core::kv_archive::prepare(ss, c.p0, c.p0 + c.T, [this](std::string& e) {
+            if (core::qsa_tiers::on() &&
+                !core::qsa_tiers::prepare(ss, c.p0, c.p0 + c.T, [this](std::string& e) {
                     if (cudaStreamSynchronize((cudaStream_t) m.cs) == cudaSuccess) return true;
                     e = std::string("K/V archive: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
@@ -222,8 +222,8 @@ bool Prefill::Run::Chunk::execute() {
     ++owner.stats_.chunks;
     // --kv-window: the chunk's blocks get pages in the ring (older ones go to disk) before any layer writes them
     // (pages move only after this stream's work: the earlier chunks' reads of them)
-    if (core::kv_archive::on() &&
-        !core::kv_archive::prepare(ss, p0, p0 + T, [this](std::string& e) {
+    if (core::qsa_tiers::on() &&
+        !core::qsa_tiers::prepare(ss, p0, p0 + T, [this](std::string& e) {
             if (cudaStreamSynchronize((cudaStream_t) m.cs) == cudaSuccess) return true;
             e = std::string("K/V archive: ") + cudaGetErrorString(cudaGetLastError());
             return false;

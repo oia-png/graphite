@@ -1,5 +1,5 @@
-// include/basalt/core/kv_archive/block_ring.hpp - which blocks of a conversation hold a VRAM page, for one attention
-// layer of the K/V archive.
+// include/basalt/core/kv_tiers/block_ring.hpp - which blocks of a conversation hold a VRAM page, for one attention
+// layer of the K/V tiers (the ring slot strategy: the block table maps a block to its slot).
 //
 // The conversation is cut into blocks of a few cells (the page size); a layer's K/V lives in a ring of `pages` VRAM
 // pages, fewer than the conversation's blocks. A block is resident when it holds a page. The ring keeps the map both
@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace basalt::core::kv_archive {
+namespace basalt::core::kv_tiers {
 
 class BlockRing {
 public:
@@ -29,13 +29,6 @@ public:
     bool resident(int64_t b) const { return page_of_[(size_t) b] >= 0; }
     /// The block page `p` holds, -1 when it is free.
     int32_t block_on(int64_t p) const { return block_on_[(size_t) p]; }
-
-    /// The page the page table names for block `b`: its own page, or for a block without one a page of the ring anyway
-    /// (b mod pages), so that a stray write lands in VRAM that is backed. Its score must be hidden by the caller.
-    int64_t table_page(int64_t b) const {
-        const int32_t p = page_of_[(size_t) b];
-        return p >= 0 ? (int64_t) p : b % pages();
-    }
 
     /// A free page for block `b`, which holds none; the ring must have a free page.
     int32_t take(int64_t b);
@@ -75,4 +68,4 @@ private:
     int64_t dirty_lo_ = INT64_MAX, dirty_hi_ = -1;
 };
 
-}  // namespace basalt::core::kv_archive
+}  // namespace basalt::core::kv_tiers

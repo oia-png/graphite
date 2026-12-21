@@ -12,8 +12,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
-#include "basalt/models/qwen4exp/decode/magnifier.hpp"
-#include "basalt/models/qwen4exp/decode/kv_archive.hpp"
+#include "basalt/models/qwen4exp/decode/kv_tiers.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
@@ -192,15 +191,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     }
     // the K/V tiers (core/kv_tiers): blocks older than the window are archived and hidden in the block table, which the
     // scorers below read; the probe picks which come back
-    std::string magnify_err;
-    if (st.tier_blocks != nullptr)
-        (void) core::magnifier::probe(st, (int) qsa_index, run.pos0, run.pos0 + run.n, p0, T, m.q_idx, IDXQ, m.steps_dev,
-                                      m.steps_host.data(), m.sel_scores, m.sel_batch, m.max_blocks, m.cap, s, m.cs,
-                                      magnify_err);
-    if (!magnify_err.empty()) {
-        err = magnify_err;
+    if (st.tier_layer >= 0 &&
+        !core::qsa_tiers::probe(st, (int) qsa_index, run.pos0, run.pos0 + run.n, p0, T, m.q_idx, IDXQ, m.steps_dev,
+                                m.steps_host.data(), m.sel_scores, m.sel_batch, m.max_blocks, m.cap, s, m.cs, err))
         return false;
-    }
     tick(3);
     for (int64_t t0 = 0; t0 < T; t0 += sel_win) {
         const int64_t nb = std::min(sel_win, T - t0);

@@ -1,0 +1,60 @@
+// include/basalt/models/qwen4exp/decode/kv_tiers.hpp - Qwen4's QSA layers on the K/V tiers (core/kv_tiers/tiers.hpp),
+// behind --kv-window: what the model provides and nothing else. A QSA page is one indexer block (4 cells); the block
+// table is the state's page table; the block keys are the indexer's pooled FP16 keys; the magnifier's scores are the
+// indexer's own selection over every block, taken from a few probe rows of each prompt chunk.
+#pragma once
+
+#include "basalt/core/kv_tiers/tiers.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa.hpp"
+
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace basalt::core {
+
+struct QsaState;
+struct SessionState;
+
+namespace qsa_tiers {
+
+/// The model's tiers (one model instance a process).
+kv_tiers::Tiers& tiers();
+
+/// Before the sessions are built: the window in cells (0: off), the magnifier's cells per layer, the block (page) in
+/// cells, the folder, a KVTC calibration (empty or "none": exact records).
+void configure(int64_t window_cells, int64_t magnifier_cells, int64_t page_cells, const std::string& dir,
+               const std::string& codec);
+bool on();
+/// The VRAM slots of a layer's ring.
+int64_t ring_pages();
+
+/// qsa_state_init, for a layer whose pools live in the ring (the pool arrays: base, bytes a page): the layer joins the
+/// tiers and the selection reads its block table (st.tier_blocks).
+bool attach(QsaState& st, const std::vector<std::pair<uint8_t*, uint64_t>>& arrays, int64_t pages,
+            const basalt::kernels::QsaShapes& s, std::string& err);
+void release(QsaState& st);
+
+/// The prompt chunk [lo, hi) of the session's sequence gets its slots (kv_tiers::Tiers::prepare).
+bool prepare(SessionState& s, int64_t lo, int64_t hi, const kv_tiers::Drain& drain, std::string& err);
+/// A decode window ending at `hi` (kv_tiers::Tiers::ensure).
+bool ensure(SessionState& s, int64_t hi, const kv_tiers::Drain& drain, std::string& err);
+
+int64_t zone_max();
+/// The engine's normal exit: the run's live archive files go (kv_tiers::Tiers::close).
+void close();
+void enable_parts();
+int64_t begin_conversation(SessionState& s, int64_t cells, const kv_tiers::Drain& drain, std::string& err);
+bool keep_conversation(SessionState& s, int64_t cells, const kv_tiers::Drain& drain, std::string& err);
+
+/// The prompt path, before a chunk's selection: the magnifier's probe for the chunk [p0, p0 + T) of a read [pos0, end)
+/// when core's schedule says so. q_idx [T, idxq] are the chunk's indexer queries, steps_dev / steps_host its step
+/// records [T, kStepCount]; `scratch` holds scratch_rows score rows of max_blocks (the caller's selection scores, free
+/// at this point); `cap` the selection's width capacity. False with `err` set on a failure, else true.
+bool probe(const QsaState& st, int qsa_index, int64_t pos0, int64_t end, int64_t p0, int64_t T, const float* q_idx,
+           int64_t idxq, const int32_t* steps_dev, const int32_t* steps_host, float* scratch, int64_t scratch_rows,
+           int64_t max_blocks, int64_t cap, const basalt::kernels::QsaShapes& s, void* stream, std::string& err);
+
+}  // namespace qsa_tiers
+}  // namespace basalt::core

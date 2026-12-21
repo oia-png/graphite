@@ -1,0 +1,132 @@
+// include/basalt/core/kv_tiers/tiers.hpp - the K/V tiers of one model instance (docs/design/kv-tiers.md): the window,
+// the archive, the magnifier and the parts, for the attention layers a model registers.
+//
+// Each layer keeps a ring of VRAM slots (BlockRing): the newest `window` cells, the magnifier's blocks, a margin for the
+// writes ahead and, with a codec, the memory zone. Its block table (TierTable) names each logical block's slot, or says
+// the block is hidden: the cache-reading kernels read it (kernels/kv_blocks.cuh). Blocks that leave the window go to the
+// archive: exact records (the slot's bytes of every pool array, one file per layer) or, with a KVTC codec, one record a
+// block for every layer (kvtc_codec.hpp); they give their slot up when the ring needs it. Before a prompt chunk the
+// magnifier brings back the archived blocks the chunk's probe rows chose most (Magnifier).
+//
+// With the codec a finished conversation stays on disk as a part (PartStore); each new conversation begins after a
+// zone of up to zone_max() cells, its positions shifted by the zone (the model's session translates), which the
+// magnifier fills with the parts' blocks its prompt wants, their keys turned to the zone's positions.
+//
+// Invariants: blocks [0, archived()) of every layer are in the archive (a resident one is a clean copy); blocks from
+// archived() on are resident. One sequence, one GPU. All host state; the copies run on the tiers' own stream.
+#pragma once
+#include "basalt/core/kv_tiers/block_ring.hpp"
+#include "basalt/core/kv_tiers/kvtc_codec.hpp"
+#include "basalt/core/kv_tiers/magnifier.hpp"
+#include "basalt/core/kv_tiers/part_store.hpp"
+#include "basalt/core/kv_tiers/tier_table.hpp"
+#include "basalt/kernels/kv_pages.hpp"
+
+#include <cuda_fp16.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace basalt::core::kv_tiers {
+
+struct Config {
+    int64_t window_cells = 0;      ///< --kv-window (0: no tiers)
+    int64_t magnifier_cells = 0;   ///< --kv-magnifier-cells, per layer
+    int64_t block_cells = 4;       ///< the model's block
+    std::string dir;               ///< --kv-archive-dir (empty: the temporary folder)
+    std::string codec;             ///< --kv-archive-codec (empty: exact records)
+};
+
+/// What a model registers per layer (its hooks as data).
+struct LayerSpec {
+    int32_t* table = nullptr;                              ///< the block table on the card (QSA: the page table)
+    int64_t blocks = 0;                                    ///< logical blocks
+    int64_t slot_mul = 1;                                  ///< an exact entry is slot * slot_mul
+    std::vector<std::pair<uint8_t*, uint64_t>> arrays;     ///< the pool arrays: base, bytes a slot
+    bool nvfp4 = false;                                    ///< the arrays are NVFP4 K and V (the codec's pages)
+    __half* keys = nullptr;      ///< the block keys the selection scores ([block][key_dim] FP16; the zone fills them)
+    int key_dim = 0;
+    const float* cos_tab = nullptr;   ///< the RoPE tables [pos][n_rot / 2] of keys and block keys
+    const float* sin_tab = nullptr;
+    int n_rot = 0;
+    double rope_base = 0;             ///< their base: block keys are stored without RoPE in parts
+};
+
+/// Scores `n` block keys (device, FP16 [n + 2][key_dim], turned to mid-zone positions; rows n and n + 1 zero: the tail
+/// and the spare) for the zone on `stream`: the R probe rows' scores into `scores` [R][stride] (device). False with
+/// `err` on a failure.
+using ScoreKeys = std::function<bool(const __half* keys, int64_t n, float* scores, int64_t stride, void* stream,
+                                     std::string& err)>;
+
+/// Waits until no queued work reads the slots about to move. It must not wait for the whole device: a stream may be
+/// waiting for the host.
+using Drain = std::function<bool(std::string&)>;
+
+class Tiers {
+public:
+    Tiers();
+    ~Tiers();
+    Tiers(const Tiers&) = delete;
+    Tiers& operator=(const Tiers&) = delete;
+
+    /// At the engine's normal exit: the run's live files are closed and removed (parts stay); the tiers are off after.
+    void close();
+
+    /// Before the layers are built.
+    void configure(const Config& c);
+    bool on() const;
+    int64_t ring_slots() const;
+    int64_t magnifier_blocks() const;
+    /// A layer's id, or -1 with `err`. Its table must hold the ring's start (blocks [0, ring_slots()) on their own
+    /// slots, the rest hidden).
+    int add_layer(const LayerSpec& spec, std::string& err);
+    /// Forgets a layer (its memory is going away).
+    void remove_layer(int layer);
+
+    /// A prompt chunk writes positions [lo, hi) of the sequence in `layers`: every block there gets a slot (window
+    /// blocks older than lo - window go to the archive, the coldest archived blocks give their slots up). lo below
+    /// the last end: the sequence was cut back to lo.
+    bool prepare(const std::vector<int>& layers, int64_t lo, int64_t hi, const Drain& drain, std::string& err);
+    /// Before a decode window that ends at `hi`: slots for the blocks up to it (and a little past). Ignored when `hi` is
+    /// far past the last end (a prompt's admission: its chunks prepare their own).
+    bool ensure(const std::vector<int>& layers, int64_t hi, const Drain& drain, std::string& err);
+    /// Blocks [0, archived()) are in the archive.
+    int64_t archived() const;
+
+    /// The magnifier of a prompt chunk [p0, p0 + T) of a read [pos0, end): what to choose now (the zone and the own
+    /// archive), by core's schedule.
+    ProbeSchedule::Due probe_due(int layer, int64_t pos0, int64_t end, int64_t p0, int64_t T);
+    /// The own archive's choice from the probe rows' selections (count_votes's arguments): the hottest archived blocks
+    /// come back exact in place of the least wanted ones. The caller's stream must be idle. `log` writes the chunk's
+    /// line (with the caller's probe time).
+    bool magnify(int layer, const int32_t* ids, int64_t rows, int64_t stride, const int32_t* width, const int32_t* n_kv,
+                 int64_t p0, int64_t T, double probe_ms, bool log, std::string& err);
+    /// The zone's choice: the parts' blocks the R probe rows (scored by `score`) want most come into the zone.
+    bool zone_probe(int layer, int64_t R, const ScoreKeys& score, std::string& err);
+
+    /// The most cells a zone takes: the server's context is max-context less this.
+    int64_t zone_max() const;
+    /// The current conversation's zone, in blocks.
+    int64_t zone_blocks() const;
+    /// After the start's warm-up: conversations become parts from now on.
+    void enable_parts();
+    /// A new conversation in the sequence: the one before (`cells` positions long, zone included) becomes a part when it
+    /// is long enough, the new one gets a zone sized by the parts there are. Returns the zone in cells (the position
+    /// shift), -1 on a failure.
+    int64_t begin_conversation(const std::vector<int>& layers, int64_t cells, const Drain& drain, std::string& err);
+    /// The conversation (`cells` positions, zone included) becomes a part now when it is long enough; the next
+    /// begin_conversation does not keep it again (the server's shutdown). False only when the card's work could not be
+    /// waited for; a part that could not be written is a warning.
+    bool keep_conversation(const std::vector<int>& layers, int64_t cells, const Drain& drain, std::string& err);
+
+private:
+    struct State;
+    std::unique_ptr<State> s_;
+};
+
+}  // namespace basalt::core::kv_tiers

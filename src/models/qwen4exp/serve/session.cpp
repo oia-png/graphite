@@ -1,6 +1,6 @@
 // src/models/qwen4exp/serve/session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
-#include "basalt/models/qwen4exp/decode/kv_archive.hpp"
+#include "basalt/models/qwen4exp/decode/kv_tiers.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -618,7 +618,7 @@ Result Session::set_logit_bias(const float* bias) {
 
 // (backed with room for a memory zone: the server backs a request before its read starts a new conversation and its zone)
 Result Session::kv_back(int64_t positions) {
-    if (Result r = e_.slot_kv_back(b_, positions + std::max(off_, basalt::core::kv_archive::zone_max())); !r.ok()) return r;
+    if (Result r = e_.slot_kv_back(b_, positions + std::max(off_, basalt::core::qsa_tiers::zone_max())); !r.ok()) return r;
     return e_.archive_ensure(b_, positions + off_);
 }
 
@@ -637,7 +637,7 @@ std::vector<Session::CardKv> Session::kv_by_card() const { return e_.slot_kv_by_
 std::vector<Session::CardKv> Session::kv_unmapped_by_card() const { return e_.kv_unmapped_by_card(); }
 
 uint64_t Session::kv_room_wanted(int64_t positions) {
-    return e_.slot_room_wanted(b_, positions + std::max(off_, basalt::core::kv_archive::zone_max()));
+    return e_.slot_room_wanted(b_, positions + std::max(off_, basalt::core::qsa_tiers::zone_max()));
 }
 
 uint64_t Session::prompt_room_wanted(int64_t tokens) { return e_.read_room_wanted(tokens); }
@@ -704,7 +704,7 @@ std::vector<size_t> Session::park_prefault_sizes(int64_t positions) const {
 
 Result Session::save_park_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
                                   basalt::core::ConversationSegmentPool* pool) {
-    if (basalt::core::kv_archive::on()) return {Status::Error, kArchiveKeepsNoSnapshots};
+    if (basalt::core::qsa_tiers::on()) return {Status::Error, kArchiveKeepsNoSnapshots};
     std::string err;
     if (!e_.slot_save_cells(b_, kv, positions, err, pool)) return {Status::Error, err};
     return {};
@@ -712,14 +712,14 @@ Result Session::save_park_cells(std::vector<basalt::core::ConversationKv>& kv, i
 
 Result Session::save_reusing_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
                                      basalt::core::ConversationKvReuse& reuse, size_t* reused_bytes) {
-    if (basalt::core::kv_archive::on()) return {Status::Error, kArchiveKeepsNoSnapshots};
+    if (basalt::core::qsa_tiers::on()) return {Status::Error, kArchiveKeepsNoSnapshots};
     std::string err;
     if (!e_.slot_save_cells(b_, kv, positions, err, nullptr, &reuse, reused_bytes)) return {Status::Error, err};
     return {};
 }
 
 Result Session::restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
-    if (basalt::core::kv_archive::on()) return {Status::Error, kArchiveKeepsNoSnapshots};
+    if (basalt::core::qsa_tiers::on()) return {Status::Error, kArchiveKeepsNoSnapshots};
     clear_drawn();
     std::string err;
     if (!e_.slot_restore_cells(b_, kv, positions, err)) return {Status::Error, err};
@@ -780,10 +780,10 @@ Result Session::copy_idle_end(basalt::model::ModelSession& from, int64_t positio
 }
 
 // a layer split's later stages hold cells these do not reach
-bool Session::streams_cells() const { return e_.n_stages <= 1 && !basalt::core::kv_archive::on(); }
+bool Session::streams_cells() const { return e_.n_stages <= 1 && !basalt::core::qsa_tiers::on(); }
 
 Result Session::cells_source(std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions) {
-    if (basalt::core::kv_archive::on()) return {Status::Error, kArchiveKeepsNoSnapshots};
+    if (basalt::core::qsa_tiers::on()) return {Status::Error, kArchiveKeepsNoSnapshots};
     std::string err;
     if (!streams_cells()) return {Status::NotImplemented, "a layer split's cells are copied"};
     if (!e_.slot_cells_source(b_, kv, positions, err)) return {Status::Error, err};
@@ -792,7 +792,7 @@ Result Session::cells_source(std::vector<basalt::core::ConversationKvSource>& kv
 
 Result Session::restore_cells_read(const std::vector<basalt::core::ConversationKv>& shapes,
                                       basalt::core::ConversationKvRead& kv, int64_t positions) {
-    if (basalt::core::kv_archive::on()) return {Status::Error, kArchiveKeepsNoSnapshots};
+    if (basalt::core::qsa_tiers::on()) return {Status::Error, kArchiveKeepsNoSnapshots};
     clear_drawn();
     std::string err;
     if (!streams_cells()) return {Status::NotImplemented, "a layer split's cells are copied"};
@@ -840,7 +840,7 @@ int Session::prefill_alone_rows() const {
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
 // A conversation from position 0 with the K/V archive: the one before becomes a part, the new one gets its memory zone.
 Result Session::begin_if_new(int64_t pos) {
-    if (pos != 0 || !basalt::core::kv_archive::on()) return {};
+    if (pos != 0 || !basalt::core::qsa_tiers::on()) return {};
     std::string err;
     const int64_t z = e_.archive_begin(b_, seq_end_, err);
     if (z < 0) return {Status::Error, err};
@@ -852,7 +852,7 @@ Result Session::begin_if_new(int64_t pos) {
 
 // The conversation in the slot becomes a part now (at shutdown): the next one in the slot does not keep it again.
 Result Session::keep_conversation() {
-    if (!basalt::core::kv_archive::on()) return {};
+    if (!basalt::core::qsa_tiers::on()) return {};
     std::string err;
     if (!e_.archive_keep(b_, seq_end_, err)) return {Status::Error, err};
     return {};

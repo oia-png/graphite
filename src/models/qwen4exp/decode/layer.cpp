@@ -33,8 +33,7 @@
 #include "basalt/models/qwen4exp/kernels/fused_gdn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/kernels/kv_blocks.cuh"
-#include "basalt/models/qwen4exp/decode/magnifier.hpp"
-#include "basalt/models/qwen4exp/decode/kv_archive.hpp"
+#include "basalt/models/qwen4exp/decode/kv_tiers.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <exception>
@@ -168,7 +167,7 @@ uint64_t qsa_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t s
     bool grouped = !draft;
     for (int64_t n : per) grouped = grouped && n == per[0];
     const uint64_t row = (uint64_t) s.idx_dim * sizeof(__half), rope_row = (uint64_t) (s.n_rot / 2) * 4;   // FP16 keys
-    const bool pooled_grouped = grouped && s.page_size == s.idx_block && !kv_archive::on();   // as qsa_state_init
+    const bool pooled_grouped = grouped && s.page_size == s.idx_block && !qsa_tiers::on();   // as qsa_state_init
     uint64_t b = 0;
     if (grouped) {
         for (uint64_t sz : sizes) b += arr(sz * (uint64_t) (states * per[0]), 0);
@@ -205,7 +204,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (!elastic && !(g_kv_external && p.mode == 0))
         n += kv_pool_bytes(s, p.slots, g_kv_k8v5 && ring_cells <= 0, g_kv_hybrid && ring_cells <= 0,
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
-    if (p.mode != 0 || kv_archive::on()) n += (uint64_t) p.pages * 4;      // page_table (whole: the shared identity; --kv-window: its own)
+    if (p.mode != 0 || qsa_tiers::on()) n += (uint64_t) p.pages * 4;      // page_table (whole: the shared identity; --kv-window: its own)
     if (p.mode == 1) n += basalt::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * sizeof(__half);                                // dead (FP16)
@@ -288,21 +287,21 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                     std::vector<uint64_t> tails(stride.size(), 0);
                     // the layers' pooled indexer keys, a row of each layer every page (two spare rows of each past the last)
                     // (not under --kv-window: the archive keeps a layer's pooled rows contiguous and the ring has fewer pages)
-                    const bool pooled_rows = s.page_size == s.idx_block && !kv_archive::on();
+                    const bool pooled_rows = s.page_size == s.idx_block && !qsa_tiers::on();
                     if (pooled_rows) {
                         const uint64_t prow = (uint64_t) s.idx_dim * sizeof(__half) * (uint64_t) grp->layers;   // FP16 keys
                         stride.push_back(prow);
                         tails.push_back(2 * prow);
                     }
                     KvArena* ga = new KvArena();
-                    // --kv-window: the pools are a ring of physical pages that the page tables map (kv_archive.hpp)
-                    const int64_t gp = kv_archive::on() ? std::min<int64_t>(pages, kv_archive::ring_pages()) : pages;
+                    // --kv-window: the pools are a ring of physical pages that the page tables map (kv_tiers.hpp)
+                    const int64_t gp = qsa_tiers::on() ? std::min<int64_t>(pages, qsa_tiers::ring_pages()) : pages;
                     if (!ga->open(stride, gp, s.page_size, err, tails)) {
                         basalt::log::error("basalt", "elastic KV: %s", err.c_str());
                         delete ga;
                         return 0;
                     }
-                    if (kv_archive::on()) {
+                    if (qsa_tiers::on()) {
                         ga->set_ring(0);
                         ga->set_pinned();
                     }
@@ -395,7 +394,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         };
         st.kv_arena = a;
         // --kv-window: the indexer keys and rope rows stay backed (a part is made from them after the server trims)
-        if (kv_archive::on() && a != nullptr) a->set_pinned();
+        if (qsa_tiers::on() && a != nullptr) a->set_pinned();
         if (pooled_grouped) {
             st.idx_pooled = (__half*) (grp->arena->array((size_t) grp->pooled) + (uint64_t) pooled_tenant * row);
             st.idx_pooled_stride = s.idx_dim * grp->layers;
@@ -419,7 +418,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         } else {
             st.k_pool = (uint16_t*) pool_array(0); st.v_pool = (uint16_t*) pool_array(1);
         }
-        if (grouped && kv_archive::on())
+        if (grouped && qsa_tiers::on())
             for (size_t i = 0; i < n_kv; ++i) arch_arrays.emplace_back(pool_array(i), kv_pb[i]);
     } else if (g_kv_external && p.mode == 0) {
         // the caller's pools: the pointers stay null until it sets them
@@ -443,7 +442,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.v_pool = c.take<uint16_t>(rows * s.head_dim);
     }
     // (--kv-window: each state its own table, which the archive rewrites)
-    st.page_table = p.mode == 0 && !kv_archive::on() ? identity_page_table(pages, st.page_mul) : c.take<int32_t>((uint64_t) pages);
+    st.page_table = p.mode == 0 && !qsa_tiers::on() ? identity_page_table(pages, st.page_mul) : c.take<int32_t>((uint64_t) pages);
     if (st.page_table == nullptr) {
         basalt::log::error("basalt", "QSA state: no device memory for the %lld-page table", (long long) pages);
         qsa_state_release(st);
@@ -544,10 +543,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // a whole state's page table is the shared IDENTITY (identity_page_table), the simplest legal mapping; a streamed
     // state starts with nothing resident, a ring at `block % n_slots`.
     // --kv-window: the state's own table over the ring's pages, the first blocks on their own, the rest hidden
-    // (kv_blocks.cuh; kv_archive.hpp keeps the table from here)
-    if (p.mode == 0 && kv_archive::on()) {
+    // (kv_blocks.cuh)
+    if (p.mode == 0 && qsa_tiers::on()) {
         std::vector<int32_t> tab((size_t) pages);
-        const int64_t ring = arch_arrays.empty() ? pages : kv_archive::ring_pages();
+        const int64_t ring = arch_arrays.empty() ? pages : qsa_tiers::ring_pages();
         for (int64_t i = 0; i < pages; ++i)
             tab[(size_t) i] = i < ring ? (int32_t) (i * st.page_mul) : basalt::kernels::kKvBlockHidden;
         if (!g_kv_lazy) basalt::core::device_copy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
@@ -556,21 +555,14 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     } else if (p.mode == 2) {
         basalt::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
-    // the magnifier's probe buffers (a ring has no indexer)
-    if (p.mode != 2 && !magnifier::attach(st, max_cells / s.idx_block + 2)) {
-        basalt::log::error("basalt", "K/V archive: no room for the magnifier's buffers");
-        qsa_state_release(st);
-        return 0;
-    }
+    // --kv-window: the layer joins the model's K/V tiers (kv_tiers.hpp), which keep its table from here
     if (!arch_arrays.empty()) {
         std::string ae;
-        if (s.page_size != s.idx_block ||
-            !kv_archive::add_layer(st, arch_arrays, st.page_mul, pages, (int) s.idx_dim, (int) s.n_rot, ae)) {
-            basalt::log::error("basalt", "%s", ae.empty() ? "K/V archive: a page is not one indexer block" : ae.c_str());
+        if (!qsa_tiers::attach(st, arch_arrays, pages, s, ae)) {
+            basalt::log::error("basalt", "%s", ae.c_str());
             qsa_state_release(st);
             return 0;
         }
-        st.tier_blocks = st.page_table;   // the selection reads the hidden blocks from the page table
     }
     cudaDeviceSynchronize();
     return c.used;
@@ -584,7 +576,7 @@ bool qsa_kv_external() { return g_kv_external; }
 void qsa_set_kv_group(QsaKvGroup* group) { g_kv_group = group; }
 
 void qsa_state_release(QsaState& st) {
-    magnifier::release(st);
+    qsa_tiers::release(st);
     delete st.kv_arena;
     st.kv_arena = nullptr;
     if (st.host_step != nullptr) { cudaFreeHost(st.host_step); st.host_step = nullptr; }

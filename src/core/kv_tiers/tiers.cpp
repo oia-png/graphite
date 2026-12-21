@@ -1,0 +1,959 @@
+// src/core/kv_tiers/tiers.cpp - see include/basalt/core/kv_tiers/tiers.hpp.
+#include "basalt/core/kv_tiers/tiers.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/kvtc.hpp"
+#include "basalt/log.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <map>
+
+namespace basalt::core::kv_tiers {
+namespace {
+
+constexpr int64_t kBatch = 4096;          // slots a staging pass of exact records
+constexpr int64_t kMarginCells = 16384;   // ring slots past the window and the magnifier: the writes ahead
+constexpr int64_t kAheadCells = 1024;     // a decode window's slots are assigned this far ahead
+constexpr float kDecay = 0.5f;            // the share of the earlier probes' heat a probe keeps
+constexpr float kHold = 0.0f;             // a held block's margin against a newcomer
+
+constexpr int64_t kZoneCells = 16384;          // the most cells a conversation's memory zone takes
+constexpr int64_t kMinPartCells = 4096;        // a conversation shorter than this is not kept as a part
+constexpr int64_t kPartsSearched = 262144;     // the newest parts' blocks the zone searches
+constexpr uint64_t kPartsDiskBytes = 20ull << 30;   // the parts on disk at most (the oldest go first)
+constexpr int64_t kScoreRows = 32768;          // part blocks a scoring pass takes
+constexpr int64_t kProbeRows = 64;
+constexpr int64_t kRowTop = 512;               // blocks a probe row picks among the parts (as its own selection does)
+// the most part blocks a probe brings into the zone (the hottest), in place of the coldest it holds: a few probes
+// converge on the same zone without reading a whole zone from disk at each
+constexpr int64_t kZoneSwapMax = 1024;
+
+int seek(std::FILE* f, int64_t at) {
+#ifdef _WIN32
+    return _fseeki64(f, at, SEEK_SET);
+#else
+    return fseeko(f, (off_t) at, SEEK_SET);
+#endif
+}
+
+double ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+struct Layer {
+    int index = 0;                     // its place among the layers (the codec's layer order)
+    basalt::kernels::KvPages pages;
+    int64_t blocks = 0;
+    BlockRing ring;                    // which blocks hold a VRAM slot
+    TierTable table;                   // what the kernels read
+    Magnifier heat;                    // the archived blocks' heat
+    ProbeSchedule schedule;
+    std::FILE* f = nullptr;            // exact records (no codec)
+    std::string path;
+    int64_t loaded = 0;
+    __half* keys = nullptr;
+    int key_dim = 0;
+    const float* cos_tab = nullptr;
+    const float* sin_tab = nullptr;
+    int n_rot = 0;
+    double rope_base = 0;
+    std::vector<int32_t> zone_src;     // the searched part block each zone slot holds (-1: none)
+    std::vector<uint16_t> zone_half;   // the zone's block keys, RoPE removed [slot][key_dim]
+    Magnifier part_heat;               // per searched part block
+};
+
+// a key's RoPE at `pos` removed, in place (NEOX pairs over the first n_rot dimensions), with the rope table's angles in
+// float64 in the same order, so a key turned back here and turned again through the table comes back as stored
+void unrope_row(float* x, int64_t pos, int n_rot, double base) {
+    const int half = n_rot / 2;
+    for (int i = 0; i < half; ++i) {
+        const double ang = -(double) pos * std::pow(base, -2.0 * (double) i / (double) n_rot);
+        const double c = std::cos(ang), sn = std::sin(ang);
+        const double x0 = x[i], x1 = x[i + half];
+        x[i] = (float) (x0 * c - x1 * sn);
+        x[i + half] = (float) (x0 * sn + x1 * c);
+    }
+}
+
+}  // namespace
+
+// The blocks [0, arch_hi) of every layer are in the archive: one boundary for all layers, since the codec codes a
+// block's layers together.
+struct Tiers::State {
+    int64_t window = 0, magnifier = 0, ring = 0, page = 4;
+    std::string dir, codec_path;
+    int64_t end = 0, arch_hi = 0, written = 0;
+    int64_t disk_hi = 0;   // the records are valid below this block (>= arch_hi): a deep rewind brings blocks back from
+                           // them without making them stale, and they are not coded a second time
+    std::vector<std::unique_ptr<Layer>> layers;   // by id (null: removed)
+    std::vector<Layer*> order;                    // the live layers, in registration order
+    kvtc::Codec codec;
+    bool coded = false, measured = false;
+    std::FILE* cf = nullptr;     // the codec's live records
+    std::string cpath;
+    std::vector<uint8_t> recs;   // host records, kvtc::Codec::kBatch of them
+    uint8_t* d_buf = nullptr;
+    uint8_t* h_buf = nullptr;
+    int32_t* d_phys = nullptr;
+    uint64_t buf_bytes = 0;
+    cudaStream_t stream = nullptr;   // the copies: a stream of their own (a device-wide wait could meet a stream that
+                                     // waits for the host)
+    int32_t* h_table = nullptr;      // page-locked: the block table uploads
+    int64_t h_cap = 0;
+    // parts and the zone
+    int key_dim = 0;
+    bool parts_on = false;
+    bool skip_part = false;                    // the conversation in the sequence is the start's warm-up, not a part
+    int64_t zone = 0;                          // the current conversation's zone, blocks
+    int64_t epoch = 0;                         // conversations begun
+    PartStore store;                           // the parts folder: earlier conversations
+    std::vector<std::vector<uint16_t>> pool;   // searched blocks' keys per layer [n][key_dim] (RoPE removed)
+    std::vector<int32_t> src_part, src_block;  // each searched block's part (index into store.parts()) and block
+    uint16_t* d_half = nullptr;                // the parts' scoring scratch
+    __half* d_keys = nullptr;
+    float* d_scores = nullptr;
+    std::vector<float> h_scores;
+    std::vector<uint8_t> zrecs;                // records of the blocks a zone takes
+
+    ~State();
+    void close_live();
+    Layer* at(int id) { return id >= 0 && id < (int) layers.size() ? layers[(size_t) id].get() : nullptr; }
+    std::vector<Layer*> of(const std::vector<int>& ids) {
+        std::vector<Layer*> out;
+        for (int id : ids)
+            if (Layer* L = at(id)) out.push_back(L);
+        return out;
+    }
+    bool staging(uint64_t rec, int64_t blocks, std::string& err);
+    bool upload(Layer& L, std::string& err);
+    basalt::kernels::KvtcPools pools_of(int array) const;
+    bool write_exact(Layer& L, int64_t b0, int64_t b1, std::string& err);
+    bool archive_to(int64_t b1, std::string& err);
+    bool read_blocks(Layer& L, const std::vector<int32_t>& blocks, const std::vector<int32_t>& slots, std::string& err);
+    int64_t count_clean(const Layer& L) const { return L.ring.resident_in(std::max<int64_t>(1, zone), arch_hi); }
+    std::vector<int32_t> clean_candidates(const Layer& L, const std::vector<uint8_t>* keep, int64_t k) const {
+        return L.ring.coldest(std::max<int64_t>(1, zone), arch_hi, &L.heat.heat(), keep, k);
+    }
+    bool bring_back(Layer& L, std::vector<int32_t>& blocks, std::string& err);
+    bool place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo, int64_t b_hi, const Drain& drain, bool& synced,
+               std::string& err);
+    bool search_parts();
+    bool keep_part(int64_t first, int64_t end_b, int64_t& id, std::string& why);
+    bool keep_current(const std::vector<Layer*>& Ls, int64_t cells, const Drain& drain, std::string& err);
+    bool magnify_blocks(Layer& L, const int32_t* blocks, int64_t n, std::string& err);
+};
+
+// the run's live files closed and removed (its records of the conversation in progress; parts stay)
+void Tiers::State::close_live() {
+    for (auto& L : layers)
+        if (L && L->f) {
+            std::fclose(L->f);
+            L->f = nullptr;
+        }
+    if (cf) std::fclose(cf);
+    cf = nullptr;
+    if (!dir.empty()) remove_own_live_files(dir);
+}
+
+Tiers::State::~State() { close_live(); }
+
+// Every buffer is allocated while the layers are built: an allocation later (a device or page-locked one) may wait for
+// the whole device, and a verify window's stream can be waiting for the host then.
+bool Tiers::State::staging(uint64_t rec, int64_t blocks, std::string& err) {
+    if (h_cap < blocks) {
+        if (h_table) cudaFreeHost(h_table);
+        h_table = nullptr;
+        h_cap = 0;
+        if (cudaHostAlloc((void**) &h_table, (size_t) blocks * 4, cudaHostAllocDefault) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "K/V archive: no page-locked RAM for the block tables";
+            return false;
+        }
+        h_cap = blocks;
+    }
+    if (stream == nullptr && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+        (void) cudaGetLastError();
+        stream = nullptr;
+        err = "K/V archive: no stream for its copies";
+        return false;
+    }
+    const uint64_t need = rec * (uint64_t) kBatch;
+    if (coded || buf_bytes >= need) return true;
+    if (d_buf) cudaFree(d_buf);
+    if (h_buf) cudaFreeHost(h_buf);
+    if (d_phys) cudaFree(d_phys);
+    d_buf = nullptr;
+    h_buf = nullptr;
+    d_phys = nullptr;
+    buf_bytes = 0;
+    if (cudaMalloc((void**) &d_buf, (size_t) need) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_buf, (size_t) need, cudaHostAllocDefault) != cudaSuccess ||
+        cudaMalloc((void**) &d_phys, (size_t) kBatch * sizeof(int32_t)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "K/V archive: no room for the staging buffers";
+        return false;
+    }
+    buf_bytes = need;
+    return true;
+}
+
+// the block table's changed entries, from the ring's view, to the card
+bool Tiers::State::upload(Layer& L, std::string& err) {
+    L.table.sync(L.ring);
+    if (!L.table.changed()) return true;
+    const int64_t lo = L.table.changed_lo(), n = L.table.changed_hi() - lo + 1;
+    if (stream == nullptr || h_cap < n) {
+        err = "K/V archive: its buffers are missing";
+        return false;
+    }
+    std::copy(L.table.host() + lo, L.table.host() + lo + n, h_table);
+    if (cudaMemcpyAsync(L.table.device() + lo, h_table, (size_t) n * 4, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        err = std::string("K/V archive: the block table could not be written: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    L.table.mark_uploaded();
+    return true;
+}
+
+basalt::kernels::KvtcPools Tiers::State::pools_of(int array) const {
+    basalt::kernels::KvtcPools p;
+    for (const Layer* L : order) {
+        p.base[p.layers] = L->pages.base[array];
+        p.mul[p.layers] = L->pages.mul;
+        ++p.layers;
+    }
+    return p;
+}
+
+// exact records: one layer's resident blocks [b0, b1) to its file
+bool Tiers::State::write_exact(Layer& L, int64_t b0, int64_t b1, std::string& err) {
+    std::vector<int32_t> slots;
+    for (int64_t at = b0; at < b1; at += kBatch) {
+        const int64_t n = std::min(kBatch, b1 - at);
+        slots.resize((size_t) n);
+        for (int64_t i = 0; i < n; ++i) slots[(size_t) i] = L.ring.page_of(at + i);
+        const size_t bytes = (size_t) n * (size_t) L.pages.rec;
+        if (cudaMemcpyAsync(d_phys, slots.data(), (size_t) n * 4, cudaMemcpyHostToDevice, stream) != cudaSuccess) break;
+        basalt::kernels::kv_pages_gather(L.pages, d_phys, n, d_buf, stream);
+        if (cudaMemcpyAsync(h_buf, d_buf, bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess)
+            break;
+        if (seek(L.f, at * (int64_t) L.pages.rec) != 0 || std::fwrite(h_buf, 1, bytes, L.f) != bytes) {
+            err = "K/V archive: writing " + L.path + " failed";
+            return false;
+        }
+    }
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        err = std::string("K/V archive: copying slots to the host failed: ") + cudaGetErrorString(e);
+        return false;
+    }
+    std::fflush(L.f);
+    return true;
+}
+
+// blocks [arch_hi, b1) of every layer to the archive (they stay resident, now clean copies); arch_hi moves to b1.
+// Blocks whose records are valid already (below disk_hi, after a deep rewind) are not coded again: a lossy codec would
+// code its own output a second time.
+bool Tiers::State::archive_to(int64_t b1, std::string& err) {
+    const int64_t b0 = arch_hi;
+    if (b1 <= b0) return true;
+    const int64_t c0 = std::max(b0, std::min(disk_hi, b1));   // [b0, c0) are in the archive
+    for (Layer* L : order)
+        for (int64_t b = b0; b < b1; ++b)
+            if (!L->ring.resident(b)) {
+                err = "K/V archive: a window block is not resident (layer " + std::to_string(L->index) + ", block " +
+                      std::to_string(b) + ")";
+                return false;
+            }
+    if (c0 >= b1) {
+        // all of them in the archive already
+    } else if (!coded) {
+        for (Layer* L : order)
+            if (!write_exact(*L, c0, b1, err)) return false;
+    } else {
+        const int64_t rec = codec.record_bytes(), nl = (int64_t) order.size();
+        const basalt::kernels::KvtcPools kp = pools_of(0), vp = pools_of(1);
+        std::vector<int32_t> blocks, slots;
+        for (int64_t at = c0; at < b1; at += kvtc::Codec::kBatch) {
+            const int64_t n = std::min(kvtc::Codec::kBatch, b1 - at);
+            blocks.resize((size_t) n);
+            slots.resize((size_t) (n * nl));
+            for (int64_t i = 0; i < n; ++i) {
+                blocks[(size_t) i] = (int32_t) (at + i);
+                for (int64_t l = 0; l < nl; ++l) slots[(size_t) (i * nl + l)] = order[(size_t) l]->ring.page_of(at + i);
+            }
+            if (!codec.compress(kp, vp, blocks.data(), slots.data(), n, order[0]->cos_tab, order[0]->sin_tab,
+                                recs.data(), stream, err))
+                return false;
+            const size_t bytes = (size_t) (n * rec);
+            if (seek(cf, (at - zone) * rec) != 0 || std::fwrite(recs.data(), 1, bytes, cf) != bytes) {
+                err = "K/V archive: writing " + cpath + " failed";
+                return false;
+            }
+        }
+        std::fflush(cf);
+    }
+    written += b1 - c0;
+    disk_hi = std::max(disk_hi, b1);
+    arch_hi = b1;
+    return true;
+}
+
+// archived blocks (ascending) of one layer into the given slots
+bool Tiers::State::read_blocks(Layer& L, const std::vector<int32_t>& blocks, const std::vector<int32_t>& slots,
+                               std::string& err) {
+    if (blocks.empty()) return true;
+    const uint64_t rec = coded ? (uint64_t) codec.record_bytes() : L.pages.rec;
+    const size_t batch = coded ? (size_t) kvtc::Codec::kBatch : (size_t) kBatch;
+    std::FILE* f = coded ? cf : L.f;
+    uint8_t* buf = coded ? recs.data() : h_buf;
+    for (size_t at = 0; at < blocks.size(); at += batch) {
+        const size_t n = std::min(batch, blocks.size() - at);
+        for (size_t i = 0; i < n;) {   // consecutive blocks in one read
+            size_t j = i + 1;
+            while (j < n && blocks[at + j] == blocks[at + j - 1] + 1) ++j;
+            const size_t bytes = (j - i) * (size_t) rec;
+            const int64_t first = coded ? zone : 0;   // the live records sit from the conversation's first own block
+            if (seek(f, ((int64_t) blocks[at + i] - first) * (int64_t) rec) != 0 ||
+                std::fread(buf + i * rec, 1, bytes, f) != bytes) {
+                err = "K/V archive: reading block " + std::to_string(blocks[at + i]) + " failed";
+                return false;
+            }
+            i = j;
+        }
+        if (coded) {
+            if (!codec.decompress(pools_of(0), pools_of(1), L.index, blocks.data() + at, slots.data() + at,
+                                  (int64_t) n, L.cos_tab, L.sin_tab, buf, stream, err))
+                return false;
+        } else {
+            if (cudaMemcpyAsync(d_buf, h_buf, n * (size_t) rec, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                cudaMemcpyAsync(d_phys, slots.data() + at, n * 4, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                err = std::string("K/V archive: copying records to the card failed: ") +
+                      cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            basalt::kernels::kv_pages_scatter(L.pages, d_phys, (int64_t) n, d_buf, stream);
+            if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                err = std::string("K/V archive: writing slots failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        L.loaded += (int64_t) n;
+    }
+    return true;
+}
+
+// archived blocks of one layer back into VRAM slots, as many as the ring has free slots for (the first ones of
+// `blocks`, which must be ascending); false when the read fails, the slots then go back to the free list
+bool Tiers::State::bring_back(Layer& L, std::vector<int32_t>& blocks, std::string& err) {
+    if ((int64_t) blocks.size() > L.ring.free_pages()) blocks.resize((size_t) L.ring.free_pages());
+    const std::vector<int32_t> slots = L.ring.pop_free(blocks.size());
+    if (!read_blocks(L, blocks, slots, err)) {
+        L.ring.put_back(slots);
+        return false;
+    }
+    for (size_t i = 0; i < blocks.size(); ++i) L.ring.assign(blocks[i], slots[i]);
+    return true;
+}
+
+// slots for blocks [b_lo, b_hi) in every layer: the window's blocks older than lo - window go to the archive first,
+// then the coldest archived blocks give their slots up; a chunk larger than the margin archives more of the window
+bool Tiers::State::place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo, int64_t b_hi, const Drain& drain,
+                         bool& synced, std::string& err) {
+    bool short_any = false;
+    for (Layer* L : Ls) short_any |= L->ring.free_pages() < L->ring.missing(b_lo, b_hi);
+    if (short_any) {
+        if (!synced) {
+            if (!drain(err)) return false;
+            synced = true;
+        }
+        const int64_t lo_b = lo / page;
+        const int64_t boundary = std::min(lo_b, std::max<int64_t>(0, lo - window) / page);
+        if (!archive_to(boundary, err)) return false;
+        int64_t extra = 0;
+        for (Layer* L : Ls) {
+            const int64_t avail = L->ring.free_pages() + count_clean(*L);
+            extra = std::max(extra, L->ring.missing(b_lo, b_hi) - avail);
+        }
+        if (extra > 0 && !archive_to(std::min(lo_b, arch_hi + extra), err)) return false;
+    }
+    for (Layer* L : Ls) {
+        const int64_t need = L->ring.missing(b_lo, b_hi);
+        if (need == 0) continue;
+        if (L->ring.free_pages() < need) {
+            const std::vector<int32_t> cand = clean_candidates(*L, nullptr, need - L->ring.free_pages());
+            for (int32_t b : cand) L->ring.give_up(b);
+        }
+        if (L->ring.free_pages() < need) {
+            // slots of blocks past this write: nothing of this sequence is there yet (a longer one's left, or the
+            // look-ahead's), written again when the sequence gets there
+            for (int64_t b = b_hi; b < L->blocks && L->ring.free_pages() < need; ++b) L->ring.give_up(b);
+        }
+        if (L->ring.free_pages() < need) {
+            err = "K/V archive: the ring of " + std::to_string(ring) + " slots cannot hold " + std::to_string(need) +
+                  " more blocks";
+            return false;
+        }
+        for (int64_t b = b_lo; b < b_hi; ++b)
+            if (!L->ring.resident(b)) L->ring.take(b);
+    }
+    return true;
+}
+
+// the searched set: the newest parts whose blocks fit kPartsSearched (their keys read into RAM); a part whose keys
+// cannot be read is left out
+bool Tiers::State::search_parts() {
+    const size_t nl = order.size();
+    const std::vector<PartInfo>& parts = store.parts();
+    pool.assign(nl, {});
+    src_part.clear();
+    src_block.clear();
+    int64_t total = 0;
+    size_t from = parts.size();
+    while (from > 0 && total + (parts[from - 1].end - parts[from - 1].first) <= kPartsSearched) {
+        --from;
+        total += parts[from].end - parts[from].first;
+    }
+    std::vector<uint16_t> keys;
+    for (size_t pi = from; pi < parts.size(); ++pi) {
+        const PartInfo& p = parts[pi];
+        const int64_t n = p.end - p.first;
+        if (!store.read_keys(p, keys)) {
+            basalt::log::warn("basalt", "K/V archive: the keys of part %lld cannot be read: left out", (long long) p.id);
+            continue;
+        }
+        const size_t per = (size_t) (n * key_dim);
+        for (size_t l = 0; l < nl; ++l) pool[l].insert(pool[l].end(), keys.begin() + l * per, keys.begin() + (l + 1) * per);
+        for (int64_t b = p.first; b < p.end; ++b) {
+            src_part.push_back((int32_t) pi);
+            src_block.push_back((int32_t) b);
+        }
+    }
+    for (Layer* L : order) L->part_heat.init((int64_t) src_part.size(), kDecay, kHold);
+    return true;
+}
+
+// The conversation that ends as a part: its window coded to the live records (blocks from `first`), its block keys
+// with RoPE removed, both handed to the parts folder (meta last). False with `why` when any step fails; the live
+// records file is open again either way.
+bool Tiers::State::keep_part(int64_t first, int64_t end_b, int64_t& id, std::string& why) {
+    if (!archive_to(end_b, why)) return false;
+    const int64_t n = end_b - first;
+    std::vector<uint16_t> keys((size_t) (n * key_dim) * order.size());   // layer-major, as the parts folder keeps them
+    std::vector<uint16_t> bits((size_t) (n * key_dim));                  // the card's FP16 keys
+    std::vector<float> rows((size_t) (n * key_dim));
+    bool ok = true;
+    for (size_t l = 0; l < order.size() && ok; ++l) {
+        Layer* L = order[l];
+        ok = cudaMemcpyAsync(bits.data(), L->keys + first * key_dim, bits.size() * 2, cudaMemcpyDeviceToHost, stream) ==
+                 cudaSuccess &&
+             cudaStreamSynchronize(stream) == cudaSuccess;
+        for (size_t j = 0; ok && j < bits.size(); ++j) rows[j] = basalt::kernels::f32_from_f16(bits[j]);
+        for (int64_t i = 0; i < n && ok; ++i) {
+            float* r = rows.data() + i * key_dim;
+            unrope_row(r, (first + i) * page, L->n_rot, L->rope_base);
+            for (int d = 0; d < key_dim; ++d)
+                keys[l * rows.size() + (size_t) (i * key_dim + d)] = basalt::kernels::f16_from_f32(r[d]);
+        }
+    }
+    if (!ok) {
+        why = "reading the block keys from the card failed";
+        return false;
+    }
+    std::fclose(cf);
+    cf = nullptr;
+    ok = store.keep(first, end_b, keys, id, why);
+    cf = std::fopen(cpath.c_str(), "w+b");   // a fresh live file in both cases: the records were moved or dropped
+    if (cf == nullptr) {
+        why = "cannot create " + cpath;
+        return false;
+    }
+    if (ok) ok = search_parts();
+    return ok;
+}
+
+// The conversation in the sequence, [zone, cells), becomes a part when it is long enough and not kept already. Keeping
+// it is best effort: a failure is a warning. False only when the card's work could not be waited for.
+bool Tiers::State::keep_current(const std::vector<Layer*>& Ls, int64_t cells, const Drain& drain, std::string& err) {
+    const int64_t first = zone;
+    const int64_t end_b = std::min(cells / page, Ls[0]->blocks);
+    const bool keep = !skip_part;
+    skip_part = true;   // kept, or not worth keeping: not again
+    if (!keep || !coded || !parts_on || (end_b - first) * page < kMinPartCells) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!drain(err)) return false;
+    std::string why;
+    int64_t id = 0;
+    if (keep_part(first, end_b, id, why)) {
+        basalt::log::info("basalt", "K/V archive: the conversation of %lld positions became part %lld (%.0f ms); "
+                          "%zu parts, %zu blocks searched", (long long) ((end_b - first) * page), (long long) id,
+                          ms_since(t0), store.parts().size(), src_part.size());
+    } else {
+        basalt::log::warn("basalt", "K/V archive: the conversation was not kept as a part: %s", why.c_str());
+    }
+    return true;
+}
+
+// the choice for one layer (archived blocks, most wanted first): those not resident come back in place of the least
+// wanted resident archived blocks, and the block table follows
+bool Tiers::State::magnify_blocks(Layer& L, const int32_t* blocks, int64_t n, std::string& err) {
+    if (n <= 0) return true;
+    std::vector<uint8_t> want((size_t) L.blocks, 0);
+    std::vector<int32_t> miss;
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t b = blocks[i];
+        if (b < 0 || b >= arch_hi) continue;
+        want[(size_t) b] = 1;
+        if (!L.ring.resident(b)) miss.push_back(b);
+    }
+    if (!miss.empty() && L.ring.free_pages() < (int64_t) miss.size()) {
+        const std::vector<int32_t> cand = clean_candidates(L, &want, (int64_t) miss.size() - L.ring.free_pages());
+        for (int32_t b : cand) L.ring.give_up(b);
+    }
+    // the most wanted first, if the ring has less room than the choice
+    if (L.ring.free_pages() < (int64_t) miss.size()) miss.resize((size_t) L.ring.free_pages());
+    std::sort(miss.begin(), miss.end());
+    if (!bring_back(L, miss, err)) return false;
+    return upload(L, err);
+}
+
+Tiers::Tiers() : s_(std::make_unique<State>()) {}
+Tiers::~Tiers() = default;
+
+void Tiers::close() {
+    s_->close_live();
+    s_->window = 0;   // off from here on
+}
+
+void Tiers::configure(const Config& c) {
+    State& a = *s_;
+    a.window = std::max<int64_t>(c.window_cells, 0);
+    if (a.window == 0) return;
+    a.page = std::max<int64_t>(c.block_cells, 1);
+    a.magnifier = std::max<int64_t>(c.magnifier_cells, 0) / a.page;
+    a.codec_path = c.codec == "none" ? std::string() : c.codec;
+    a.ring = (a.window + kMarginCells) / a.page + a.magnifier + (a.codec_path.empty() ? 0 : kZoneCells / a.page);
+    std::error_code ec;
+    std::filesystem::path d = c.dir.empty() ? std::filesystem::temp_directory_path(ec) / "basalt-kv-archive"
+                                            : std::filesystem::path(c.dir);
+    std::filesystem::create_directories(d, ec);
+    a.dir = d.string();
+    remove_stale_live_files(a.dir);   // the live files of runs that ended without their exit
+    basalt::log::info("basalt", "K/V archive: %lld cells per layer in VRAM (ring of %lld slots: window %lld, magnifier "
+                      "%lld blocks), the rest in %s%s", (long long) (a.ring * a.page), (long long) a.ring,
+                      (long long) a.window, (long long) a.magnifier, a.dir.c_str(),
+                      a.codec_path.empty() ? " as exact records" : (", coded with " + a.codec_path).c_str());
+}
+
+bool Tiers::on() const { return s_->window > 0; }
+int64_t Tiers::ring_slots() const { return s_->ring; }
+int64_t Tiers::magnifier_blocks() const { return s_->magnifier; }
+int64_t Tiers::archived() const { return s_->arch_hi; }
+
+int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
+    State& a = *s_;
+    if (spec.arrays.empty() || (int) spec.arrays.size() > basalt::kernels::KvPages::kMax || spec.table == nullptr) {
+        err = "K/V archive: unexpected pool arrays";
+        return -1;
+    }
+    a.key_dim = spec.key_dim;
+    if (!a.codec_path.empty() && !a.coded) {
+        // the codec reads NVFP4 pages: two arrays, K and V, of 2 heads x 4 cells x 144 bytes
+        if (spec.arrays.size() != 2 || spec.arrays[0].second != 1152 || spec.arrays[1].second != 1152 || !spec.nvfp4) {
+            err = "K/V archive: --kv-archive-codec needs --kv nvfp4";
+            return -1;
+        }
+        a.measured = basalt::core::exp_flag("kvtc_error", 0) != 0;   // --exp kvtc_error=1: the code's error logged
+        a.codec.measure(a.measured);
+        if (!a.codec.load(a.codec_path, 0, err)) return -1;
+        a.coded = true;
+        a.recs.assign((size_t) (kvtc::Codec::kBatch * a.codec.record_bytes()), 0);
+        a.zrecs.assign((size_t) (kvtc::Codec::kBatch * a.codec.record_bytes()), 0);
+        // the parts' scoring scratch (allocated while the layers are built)
+        if (cudaMalloc((void**) &a.d_half, (size_t) (kScoreRows * spec.key_dim) * 2) != cudaSuccess ||
+            cudaMalloc((void**) &a.d_keys, (size_t) ((kScoreRows + 2) * spec.key_dim) * sizeof(__half)) != cudaSuccess ||
+            cudaMalloc((void**) &a.d_scores, (size_t) (kProbeRows * (kScoreRows + 2)) * 4) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "K/V archive: no room for the parts' scratch";
+            return -1;
+        }
+        a.cpath = live_records_path(a.dir);
+        a.cf = std::fopen(a.cpath.c_str(), "w+b");
+        if (a.cf == nullptr) {
+            err = "K/V archive: cannot create " + a.cpath;
+            return -1;
+        }
+        basalt::log::info("basalt", "K/V archive: KVTC records of %lld bytes a block (codec %016llx)",
+                          (long long) a.codec.record_bytes(), (unsigned long long) a.codec.id());
+    }
+    auto L = std::make_unique<Layer>();
+    L->index = (int) a.order.size();
+    for (const auto& [base, pb] : spec.arrays) {
+        if (pb % 16 != 0) {
+            err = "K/V archive: a slot of " + std::to_string(pb) + " bytes is not a multiple of 16";
+            return -1;
+        }
+        L->pages.base[L->pages.n] = base;
+        L->pages.pb[L->pages.n] = pb;
+        ++L->pages.n;
+        L->pages.rec += pb;
+    }
+    L->pages.mul = (uint64_t) std::max<int64_t>(spec.slot_mul, 1);
+    if (!a.staging(L->pages.rec, spec.blocks, err)) return -1;
+    L->blocks = spec.blocks;
+    L->keys = spec.keys;
+    L->key_dim = spec.key_dim;
+    L->cos_tab = spec.cos_tab;
+    L->sin_tab = spec.sin_tab;
+    L->n_rot = spec.n_rot;
+    L->rope_base = spec.rope_base;
+    L->ring.init(spec.blocks, a.ring);
+    L->table.init(spec.table, spec.blocks, spec.slot_mul, L->ring);   // the card's table starts as this
+    L->heat.init(spec.blocks, kDecay, kHold);
+    if (!a.coded) {
+        L->path = live_layer_path(a.dir, L->index);
+        L->f = std::fopen(L->path.c_str(), "w+b");
+        if (L->f == nullptr) {
+            err = "K/V archive: cannot create " + L->path;
+            return -1;
+        }
+    }
+    a.order.push_back(L.get());
+    a.layers.push_back(std::move(L));
+    return (int) a.layers.size() - 1;
+}
+
+void Tiers::remove_layer(int layer) {
+    State& a = *s_;
+    Layer* L = a.at(layer);
+    if (L == nullptr) return;
+    a.order.erase(std::remove(a.order.begin(), a.order.end(), L), a.order.end());
+    for (size_t i = 0; i < a.order.size(); ++i) a.order[i]->index = (int) i;
+    if (L->f) std::fclose(L->f);
+    a.layers[(size_t) layer].reset();
+}
+
+bool Tiers::prepare(const std::vector<int>& layers, int64_t lo, int64_t hi, const Drain& drain, std::string& err) {
+    State& a = *s_;
+    if (!on() || hi <= lo) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::vector<Layer*> Ls = a.of(layers);
+    if (Ls.empty()) return true;
+    if (a.coded && (Ls.size() != a.order.size() || (int) a.order.size() != a.codec.layers())) {
+        err = "K/V archive: the codec's " + std::to_string(a.codec.layers()) + " layers are not this sequence's " +
+              std::to_string(Ls.size());
+        return false;
+    }
+    const int64_t n_blocks = Ls[0]->blocks;
+    const int64_t b_lo = std::min(lo / a.page, n_blocks), b_hi = std::min((hi + a.page - 1) / a.page, n_blocks);
+    const int64_t w0 = a.written;
+    bool synced = false;
+    // a rewind (the sequence goes on from lo, below where the last one ended, a cancelled read's or a longer turn's):
+    // the blocks past lo's own block hold that sequence's cells, stale now. Their slots go back to the ring (the read
+    // writes them again when it gets there); kept, they held as much as a window's worth of slots that the read after
+    // the rewind then lacked.
+    if (lo != 0 && lo < a.end) {
+        const int64_t top_r = std::min(n_blocks, lo % a.page != 0 ? b_lo + 1 : b_lo);
+        const int64_t old_hi = std::min(n_blocks, (a.end + a.page - 1) / a.page);
+        for (Layer* L : Ls)
+            for (int64_t b = std::max(top_r, a.arch_hi); b < old_hi; ++b) L->ring.give_up(b);
+    }
+    if (lo == 0) {
+        for (Layer* L : Ls) L->ring.reset();
+        a.zone = 0;
+        a.arch_hi = 0;
+        a.disk_hi = 0;
+    } else if (lo < a.end && b_lo < a.arch_hi) {
+        // the sequence goes on from lo, inside the archive: what is archived from lo's block on is stale, and the
+        // window below lo comes back from the archive (lo's own block keeps its first cells)
+        if (!drain(err)) return false;
+        synced = true;
+        const int64_t keep_from = std::min(a.arch_hi, std::max<int64_t>(a.zone * a.page, lo - a.window) / a.page);
+        const int64_t top = std::min(a.arch_hi, lo % a.page != 0 ? b_lo + 1 : b_lo);
+        int64_t new_arch = keep_from;
+        std::vector<uint8_t> keep((size_t) n_blocks, 0);
+        for (int64_t b = keep_from; b < top; ++b) keep[(size_t) b] = 1;
+        for (Layer* L : Ls) {
+            for (int64_t b = top; b < a.arch_hi; ++b) L->ring.give_up(b);   // stale copies
+            std::vector<int32_t> back;
+            for (int64_t b = top - 1; b >= keep_from; --b)   // the newest first, should the ring have less room
+                if (!L->ring.resident(b)) back.push_back((int32_t) b);
+            if (L->ring.free_pages() < (int64_t) back.size()) {
+                const std::vector<int32_t> cand =
+                    a.clean_candidates(*L, &keep, (int64_t) back.size() - L->ring.free_pages());
+                for (int32_t b : cand) L->ring.give_up(b);
+            }
+            if (L->ring.free_pages() < (int64_t) back.size()) back.resize((size_t) L->ring.free_pages());
+            std::sort(back.begin(), back.end());
+            if (!a.bring_back(*L, back, err)) return false;
+            int64_t h = top;   // the resident run below lo
+            while (h > keep_from && L->ring.resident(h - 1)) --h;
+            new_arch = std::max(new_arch, h);
+        }
+        a.arch_hi = new_arch;
+    }
+    // a sequence that goes on from lo (a rewind): the records from lo's block on are stale (that block's first cells
+    // came back above, its later ones change)
+    if (lo != 0 && lo < a.end) a.disk_hi = std::max(a.arch_hi, std::min(a.disk_hi, b_lo));
+    if (!a.place(Ls, lo, b_lo, b_hi, drain, synced, err)) return false;
+    for (Layer* L : Ls)
+        if (!a.upload(*L, err)) return false;
+    a.end = hi;
+    if (a.written > w0) {
+        basalt::log::info("basalt", "K/V archive: %lld blocks went to the archive before positions [%lld, %lld) "
+                          "(%.0f ms); blocks below %lld are archived", (long long) (a.written - w0), (long long) lo,
+                          (long long) hi, ms_since(t0), (long long) a.arch_hi);
+        if (a.measured) {
+            const kvtc::Codec::Error& e = a.codec.error();
+            basalt::log::info("basalt", "K/V archive: KVTC error (rel. RMS against the exact pages) K %.4f V %.4f over "
+                              "%lld blocks", e.k_ref > 0 ? std::sqrt(e.k_err / e.k_ref) : 0.0,
+                              e.v_ref > 0 ? std::sqrt(e.v_err / e.v_ref) : 0.0, (long long) e.blocks);
+        }
+    }
+    return true;
+}
+
+bool Tiers::ensure(const std::vector<int>& layers, int64_t hi, const Drain& drain, std::string& err) {
+    State& a = *s_;
+    if (!on() || hi <= a.end || hi > a.end + 4096) return true;
+    const std::vector<Layer*> Ls = a.of(layers);
+    if (Ls.empty()) return true;
+    const int64_t n_blocks = Ls[0]->blocks, lo = a.end, to = hi + kAheadCells;
+    const int64_t b_lo = std::min(lo / a.page, n_blocks), b_hi = std::min((to + a.page - 1) / a.page, n_blocks);
+    bool synced = false;
+    if (!a.place(Ls, lo, b_lo, b_hi, drain, synced, err)) return false;
+    for (Layer* L : Ls)
+        if (!a.upload(*L, err)) return false;
+    a.end = to;
+    return true;
+}
+
+ProbeSchedule::Due Tiers::probe_due(int layer, int64_t pos0, int64_t end, int64_t p0, int64_t T) {
+    State& a = *s_;
+    Layer* L = a.at(layer);
+    if (L == nullptr || !on()) return {};
+    const bool has_zone = a.zone > 0, has_own = a.arch_hi > a.zone;
+    if (!has_zone && !has_own) {
+        L->heat.clear();   // a new conversation: nothing archived
+        return {};
+    }
+    return L->schedule.at(pos0, end, p0, T, a.epoch, has_zone, has_own);
+}
+
+bool Tiers::magnify(int layer, const int32_t* ids, int64_t rows, int64_t stride, const int32_t* width,
+                    const int32_t* n_kv, int64_t p0, int64_t T, double probe_ms, bool log, std::string& err) {
+    State& a = *s_;
+    Layer* L = a.at(layer);
+    if (L == nullptr) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t A = std::min(a.arch_hi, L->blocks), zone = a.zone;
+    std::vector<int32_t> votes;
+    const VoteCount c = count_votes(ids, rows, stride, width, n_kv, a.page, zone, A, votes);
+    L->heat.add(votes, c.probed);
+    const int64_t keep = std::min<int64_t>(std::max<int64_t>(0, A - zone), a.magnifier);
+    const std::vector<int32_t> order = L->heat.hottest(zone, A, keep);
+    int64_t kept_votes = 0;
+    for (int32_t b : order) kept_votes += votes[(size_t) b];
+    const double choose_ms = ms_since(t0);
+    const auto t1 = std::chrono::steady_clock::now();
+    if (!a.magnify_blocks(*L, order.data(), (int64_t) order.size(), err)) return false;
+    if (log)
+        basalt::log::info("basalt", "magnifier: layer %d chunk @%lld+%lld: archive %lld blocks, %lld probe rows wanted "
+                          "%.1f%% of their picks from it, %lld blocks back hold %.1f%% of those (probe %.1f ms, bring "
+                          "back %.1f ms)", L->index, (long long) p0, (long long) T, (long long) a.arch_hi,
+                          (long long) c.probed, c.picks > 0 ? 100.0 * (double) c.wanted / (double) c.picks : 0.0,
+                          (long long) keep, c.wanted > 0 ? 100.0 * (double) kept_votes / (double) c.wanted : 100.0,
+                          probe_ms + choose_ms, ms_since(t1));
+    return true;
+}
+
+int64_t Tiers::zone_max() const { return on() && !s_->codec_path.empty() ? kZoneCells : 0; }
+int64_t Tiers::zone_blocks() const { return s_->zone; }
+
+void Tiers::enable_parts() {
+    State& a = *s_;
+    if (!a.coded || a.parts_on) return;
+    std::string err;
+    const PartLayout layout{(uint64_t) a.codec.record_bytes(), (int64_t) a.order.size(), (int64_t) a.key_dim,
+                            a.codec.id()};
+    if (!a.store.open(a.dir, layout, kPartsDiskBytes, err) || !a.search_parts()) {
+        basalt::log::warn("basalt", "%s: no parts", err.c_str());
+        return;
+    }
+    a.parts_on = true;
+    a.skip_part = true;
+    int64_t blocks = 0;
+    for (const PartInfo& p : a.store.parts()) blocks += p.end - p.first;
+    basalt::log::info("basalt", "K/V archive: %zu parts of earlier conversations on disk (%lld positions), %zu blocks "
+                      "searched", a.store.parts().size(), (long long) (blocks * a.page), a.src_part.size());
+}
+
+bool Tiers::keep_conversation(const std::vector<int>& layers, int64_t cells, const Drain& drain, std::string& err) {
+    if (!on()) return true;
+    const std::vector<Layer*> Ls = s_->of(layers);
+    return Ls.empty() || s_->keep_current(Ls, cells, drain, err);
+}
+
+int64_t Tiers::begin_conversation(const std::vector<int>& layers, int64_t cells, const Drain& drain, std::string& err) {
+    State& a = *s_;
+    ++a.epoch;
+    if (!on()) return 0;
+    const std::vector<Layer*> Ls = a.of(layers);
+    if (Ls.empty()) return 0;
+    // keeping the old conversation is best effort: when it fails the new one still starts, without that part
+    if (!a.keep_current(Ls, cells, drain, err)) return -1;
+    a.skip_part = false;   // the new conversation is kept when it ends
+    // the new conversation: a zone as large as the searched parts allow
+    a.end = 0;
+    a.zone = a.coded && a.parts_on ? std::min<int64_t>(kZoneCells / a.page, (int64_t) a.src_part.size()) : 0;
+    a.arch_hi = a.zone;
+    a.disk_hi = a.zone;
+    for (Layer* L : Ls) {
+        L->ring.reset();
+        L->zone_src.assign((size_t) a.zone, -1);
+        L->zone_half.assign((size_t) (a.zone * a.key_dim), 0);
+        if (!a.upload(*L, err)) return -1;
+    }
+    return a.zone * a.page;
+}
+
+bool Tiers::zone_probe(int layer, int64_t R, const ScoreKeys& score, std::string& err) {
+    State& a = *s_;
+    Layer* L = a.at(layer);
+    const int64_t nS = (int64_t) a.src_part.size();
+    if (L == nullptr || a.zone == 0 || nS == 0) return true;
+    R = std::min(R, kProbeRows);
+    const int dim = a.key_dim;
+    const std::vector<uint16_t>& pool = a.pool[(size_t) L->index];
+    const int64_t nominal = a.zone * a.page / 2 / a.page * a.page;   // the parts are scored as if in mid-zone
+    std::vector<std::vector<std::pair<float, int32_t>>> cand((size_t) R);
+    // a row's cut so far: no score at or under it can enter its kRowTop (the same picks, a fraction of the pushes)
+    std::vector<float> cut((size_t) R, -INFINITY);
+    // --exp prefill_profile=1: a line a probe, its scoring, picking and loading times
+    static const bool prof = basalt::core::exp_flag("prefill_profile", 0) != 0;
+    const auto pt0 = std::chrono::steady_clock::now();
+    for (int64_t i0 = 0; i0 < nS; i0 += kScoreRows) {
+        const int64_t n = std::min(kScoreRows, nS - i0), stride = n + 2;
+        if (cudaMemcpyAsync(a.d_half, pool.data() + i0 * dim, (size_t) (n * dim) * 2, cudaMemcpyHostToDevice,
+                            a.stream) != cudaSuccess ||
+            cudaMemsetAsync(a.d_keys + n * dim, 0, (size_t) (2 * dim) * sizeof(__half), a.stream) != cudaSuccess)
+            break;
+        basalt::kernels::kvtc_pooled_rope(a.d_half, n, dim, L->n_rot, L->cos_tab, L->sin_tab, nominal, 0, a.d_keys,
+                                          a.stream);
+        if (!score(a.d_keys, n, a.d_scores, stride, a.stream, err)) return false;
+        a.h_scores.resize((size_t) (R * stride));
+        if (cudaMemcpyAsync(a.h_scores.data(), a.d_scores, a.h_scores.size() * 4, cudaMemcpyDeviceToHost, a.stream) !=
+                cudaSuccess ||
+            cudaStreamSynchronize(a.stream) != cudaSuccess)
+            break;
+        for (int64_t r = 0; r < R; ++r) {
+            auto& c = cand[(size_t) r];
+            const float* sc = a.h_scores.data() + r * stride;
+            const float f = cut[(size_t) r];
+            for (int64_t j = 0; j < n; ++j)
+                if (sc[j] > f) c.emplace_back(sc[j], (int32_t) (i0 + j));
+            if ((int64_t) c.size() > 2 * kRowTop) {
+                std::nth_element(c.begin(), c.begin() + kRowTop, c.end(), std::greater<>());
+                cut[(size_t) r] = c[(size_t) kRowTop].first;
+                c.resize((size_t) kRowTop);
+            }
+        }
+    }
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+        err = std::string("K/V archive: scoring the parts failed: ") + cudaGetErrorString(e);
+        return false;
+    }
+    const auto pt1 = std::chrono::steady_clock::now();
+    // heat: the earlier probes' share halved, this probe's rows' picks added
+    std::vector<int32_t> votes((size_t) nS, 0);
+    for (auto& c : cand) {
+        if ((int64_t) c.size() > kRowTop) {
+            std::nth_element(c.begin(), c.begin() + kRowTop, c.end(), std::greater<>());
+            c.resize((size_t) kRowTop);
+        }
+        for (const auto& pick : c) ++votes[(size_t) pick.second];
+    }
+    L->part_heat.add(votes, R);
+    const int64_t Z = a.zone;
+    const std::vector<int32_t> order = L->part_heat.hottest(0, nS, Z);
+    const std::vector<float>& heat = L->part_heat.heat();
+    std::vector<uint8_t> want((size_t) nS, 0), held((size_t) nS, 0);
+    for (int32_t g : order) want[(size_t) g] = 1;
+    std::vector<int32_t> free_slots, incoming;
+    for (int64_t z = 0; z < Z; ++z) {
+        const int32_t g = L->zone_src[(size_t) z];
+        if (g >= 0 && want[(size_t) g]) held[(size_t) g] = 1;
+        else free_slots.push_back((int32_t) z);
+    }
+    for (int32_t g : order)
+        if (!held[(size_t) g]) incoming.push_back(g);
+    // the hottest newcomers into the empty slots first, then in place of the coldest blocks no longer wanted
+    if ((int64_t) incoming.size() > kZoneSwapMax) incoming.resize((size_t) kZoneSwapMax);
+    std::stable_sort(free_slots.begin(), free_slots.end(), [&](int32_t x, int32_t y) {
+        const int32_t gx = L->zone_src[(size_t) x], gy = L->zone_src[(size_t) y];
+        const float hx = gx < 0 ? -1.0f : heat[(size_t) gx], hy = gy < 0 ? -1.0f : heat[(size_t) gy];
+        return hx < hy;
+    });
+    const auto pt2 = std::chrono::steady_clock::now();
+    const int64_t rec = a.codec.record_bytes();
+    for (size_t at = 0; at < incoming.size(); at += (size_t) kvtc::Codec::kBatch) {
+        const size_t m = std::min<size_t>((size_t) kvtc::Codec::kBatch, incoming.size() - at);
+        std::vector<int32_t> slots(m), phys(m);
+        // the batch's records, one read pass per part
+        std::map<int32_t, std::vector<size_t>> by_part;
+        for (size_t i = 0; i < m; ++i) by_part[a.src_part[(size_t) incoming[at + i]]].push_back(i);
+        for (const auto& [pi, idx] : by_part) {
+            const PartInfo& p = a.store.parts()[(size_t) pi];
+            std::vector<int64_t> blocks(idx.size());
+            std::vector<uint8_t> got(idx.size() * (size_t) rec);
+            for (size_t k = 0; k < idx.size(); ++k) blocks[k] = a.src_block[(size_t) incoming[at + idx[k]]];
+            if (!a.store.read_records(p, blocks.data(), (int64_t) blocks.size(), got.data())) {
+                err = "K/V archive: reading the records of part " + std::to_string(p.id) + " failed";
+                return false;
+            }
+            for (size_t k = 0; k < idx.size(); ++k)
+                std::copy(got.begin() + k * rec, got.begin() + (k + 1) * rec, a.zrecs.begin() + idx[k] * rec);
+        }
+        for (size_t i = 0; i < m; ++i) {
+            const int32_t g = incoming[at + i];
+            slots[i] = free_slots[at + i];
+            phys[i] = L->ring.page_of(slots[i]);
+            L->zone_src[(size_t) slots[i]] = g;
+            std::copy(pool.begin() + (int64_t) g * dim, pool.begin() + ((int64_t) g + 1) * dim,
+                      L->zone_half.begin() + (int64_t) slots[i] * dim);
+        }
+        if (!a.codec.decompress(a.pools_of(0), a.pools_of(1), L->index, slots.data(), phys.data(), (int64_t) m,
+                                L->cos_tab, L->sin_tab, a.zrecs.data(), a.stream, err))
+            return false;
+    }
+    if (!incoming.empty()) {
+        // the zone's block keys, each turned to its slot's position
+        if (cudaMemcpyAsync(a.d_half, L->zone_half.data(), L->zone_half.size() * 2, cudaMemcpyHostToDevice, a.stream) !=
+            cudaSuccess) {
+            err = std::string("K/V archive: uploading the zone's keys failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        basalt::kernels::kvtc_pooled_rope(a.d_half, Z, dim, L->n_rot, L->cos_tab, L->sin_tab, 0, a.page, L->keys,
+                                          a.stream);
+        if (cudaStreamSynchronize(a.stream) != cudaSuccess) {
+            err = std::string("K/V archive: filling the zone failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        L->loaded += (int64_t) incoming.size();
+    }
+    if (prof) {
+        const auto ms = [](auto a0, auto a1) { return std::chrono::duration<double, std::milli>(a1 - a0).count(); };
+        basalt::log::info("basalt kv-archive", "zone probe (layer %d): %lld part blocks scored in %.1f ms, picked in "
+                          "%.1f ms, %zu blocks in from the parts in %.1f ms", L->index, (long long) nS, ms(pt0, pt1),
+                          ms(pt1, pt2), incoming.size(), ms(pt2, std::chrono::steady_clock::now()));
+    }
+    return true;
+}
+
+}  // namespace basalt::core::kv_tiers

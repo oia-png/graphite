@@ -1,15 +1,15 @@
-// The page bookkeeping of the K/V archive (block_ring.hpp): a fresh ring holds the first blocks on their own pages and
+// The slot bookkeeping of the K/V tiers (block_ring.hpp): a fresh ring holds the first blocks on their own pages and
 // hands out the rest in order, give_up/take keep the map both ways, the dirty range covers exactly the touched blocks,
-// the coldest blocks come by heat then age and skip the kept ones, pages popped for a failed read go back, a table entry
-// of a block without a page stays inside the ring, and a long random run never loses or doubles a page.
-#include "basalt/core/kv_archive/block_ring.hpp"
+// the coldest blocks come by heat then age and skip the kept ones, pages popped for a failed read go back, and a long
+// random run never loses or doubles a page.
+#include "basalt/core/kv_tiers/block_ring.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <random>
 #include <vector>
 
-using namespace basalt::core::kv_archive;
+using namespace basalt::core::kv_tiers;
 
 namespace {
 int failures = 0;
@@ -100,16 +100,6 @@ void failed_read_gives_pages_back() {
     CHECK(r.consistent() && r.resident(8) && r.resident(10) && r.dirty_hi() == 10);
 }
 
-void table_entries_stay_in_the_ring() {
-    BlockRing r;
-    r.init(100, 7);
-    for (int64_t b = 0; b < 100; ++b) {
-        const int64_t t = r.table_page(b);
-        CHECK(t >= 0 && t < 7);
-        if (r.resident(b)) CHECK(t == r.page_of(b));
-    }
-}
-
 void random_run_keeps_every_page() {
     BlockRing r;
     r.init(500, 64);
@@ -153,7 +143,6 @@ int main() {
     give_take_and_dirty();
     coldest_order();
     failed_read_gives_pages_back();
-    table_entries_stay_in_the_ring();
     random_run_keeps_every_page();
     if (failures) {
         std::fprintf(stderr, "block_ring_test: %d failures\n", failures);

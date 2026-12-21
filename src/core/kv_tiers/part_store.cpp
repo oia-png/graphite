@@ -1,15 +1,17 @@
-// src/core/kv_archive/part_store.cpp - the parts folder of the K/V archive (see part_store.hpp).
-#include "basalt/core/kv_archive/part_store.hpp"
+// src/core/kv_tiers/part_store.cpp - the parts folder of the K/V tiers' archive (see part_store.hpp).
+#include "basalt/core/kv_tiers/part_store.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/shared_memory.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <sstream>
 
-namespace basalt::core::kv_archive {
+namespace basalt::core::kv_tiers {
 namespace {
 
 constexpr int64_t kOrphanAgeSeconds = 60;   // a younger file no meta claims may be another process's write
@@ -51,10 +53,66 @@ bool write_all(const std::string& path, const void* data, uint64_t n) {
     return ok;
 }
 
+// A part's codec mark: 1 read into `id`, 0 no mark, -1 a mark that cannot be read.
+int read_mark(const std::string& path, uint64_t& id) {
+    uint64_t sz = 0;
+    if (!basalt::platform::file_size(path, sz)) return 0;
+    std::FILE* f = basalt::platform::open_file_utf8(path, "r");
+    if (f == nullptr) return -1;
+    char line[64] = {};
+    const bool got = std::fgets(line, sizeof line, f) != nullptr;
+    std::fclose(f);
+    char* end = nullptr;
+    id = got ? std::strtoull(line, &end, 16) : 0;
+    return got && end != line ? 1 : -1;
+}
+
+std::string mark_text(uint64_t id) {
+    char t[32];
+    std::snprintf(t, sizeof t, "%016llx\n", (unsigned long long) id);
+    return t;
+}
+
 }  // namespace
 
 std::string live_records_path(const std::string& dir) {
     return dir + "/live-" + std::to_string(basalt::platform::process_id()) + ".kvtc";
+}
+
+std::string live_layer_path(const std::string& dir, int layer) {
+    return dir + "/live-" + std::to_string(basalt::platform::process_id()) + "-L" + std::to_string(layer) + ".bin";
+}
+
+void remove_stale_live_files(const std::string& dir) {
+    std::vector<basalt::platform::DirFile> files;
+    if (!basalt::platform::list_files(dir, files)) return;
+    const int64_t now = basalt::platform::file_time_now(), self = basalt::platform::process_id();
+    for (const auto& f : files) {
+        bool stale = false;
+        if (starts_with(f.name, "live-")) {
+            // live-<pid>.kvtc or live-<pid>-L<layer>.bin: its process's, kept while that process runs
+            char* end = nullptr;
+            const long long pid = std::strtoll(f.name.c_str() + 5, &end, 10);
+            const std::string rest = end != nullptr ? std::string(end) : std::string();
+            const bool ours = rest == ".kvtc" || (starts_with(rest, "-L") && rest.size() > 6 &&
+                                                  rest.compare(rest.size() - 4, 4, ".bin") == 0);
+            stale = ours && pid > 0 && pid != self && !basalt::platform::SharedMemoryRegion::pid_alive((uint64_t) pid);
+        } else if (f.name == "kv-archive.kvtc" ||
+                   (starts_with(f.name, "kv-archive-L") && f.name.size() > 4 &&
+                    f.name.compare(f.name.size() - 4, 4, ".bin") == 0)) {
+            stale = now - f.mtime > kOrphanAgeSeconds;   // earlier builds' live files: no owner named
+        }
+        if (stale) (void) basalt::platform::remove_file(dir + "/" + f.name);
+    }
+}
+
+void remove_own_live_files(const std::string& dir) {
+    std::vector<basalt::platform::DirFile> files;
+    if (!basalt::platform::list_files(dir, files)) return;
+    const std::string own = "live-" + std::to_string(basalt::platform::process_id());
+    for (const auto& f : files)
+        if (f.name == own + ".kvtc" || starts_with(f.name, (own + "-L").c_str()))
+            (void) basalt::platform::remove_file(dir + "/" + f.name);
 }
 
 std::string PartStore::path(int64_t id, const char* ext) const {
@@ -78,17 +136,7 @@ bool PartStore::open(const std::string& dir, const PartLayout& layout, uint64_t 
     live_ = live_records_path(dir);
     layout_ = layout;
     budget_ = budget_bytes;
-    // live files of processes that ended (and the single live file of earlier builds) are scratch
-    std::vector<basalt::platform::DirFile> files;
-    if (basalt::platform::list_files(dir, files)) {
-        const int64_t now = basalt::platform::file_time_now();
-        for (const auto& f : files) {
-            const bool live = (starts_with(f.name, "live-") && f.name.size() > 10 &&
-                               f.name.compare(f.name.size() - 5, 5, ".kvtc") == 0) || f.name == "kv-archive.kvtc";
-            if (live && dir + "/" + f.name != live_ && now - f.mtime > kOrphanAgeSeconds)
-                (void) basalt::platform::remove_file(dir + "/" + f.name);
-        }
-    }
+    remove_stale_live_files(dir);
     scan();
     return true;
 }
@@ -130,12 +178,25 @@ void PartStore::scan() {
         s.usable = have_rec >= want_rec && have_keys >= want_keys &&
                    (format == 1 || (have_rec == rec_bytes && have_keys == key_bytes));
         s.info = {id, first, end, format};
+        // the codec mark: another codec's records are not searched; an unmarked part is adopted by this codec
+        if (s.usable && layout_.codec != 0) {
+            uint64_t mark = 0;
+            const int m = read_mark(path(id, ".codec"), mark);
+            if (m == 0) {
+                const std::string text = mark_text(layout_.codec);
+                if (write_all(path(id, ".codec"), text.data(), text.size()))
+                    basalt::log::info("basalt", "K/V archive: part %lld had no codec mark: marked as made with codec "
+                                      "%016llx", (long long) id, (unsigned long long) layout_.codec);
+            } else if (m < 0 || mark != layout_.codec) {
+                s.usable = false;
+            }
+        }
     }
     uint64_t bytes = 0;
     for (const auto& [id, s] : stems) bytes += s.bytes;
     auto remove_stem = [&](int64_t id, const Stem& s) {
         bool gone = true;
-        for (const char* ext : {".kvtc", ".pool", ".meta"}) {
+        for (const char* ext : {".kvtc", ".pool", ".codec", ".meta"}) {
             uint64_t sz = 0;
             if (basalt::platform::file_size(path(id, ext), sz) && !basalt::platform::remove_file(path(id, ext))) gone = false;
         }
@@ -200,10 +261,16 @@ bool PartStore::keep(int64_t first, int64_t end, const std::vector<uint16_t>& ke
         (void) basalt::platform::remove_file(pool);
         (void) basalt::platform::remove_file(rec);
         (void) basalt::platform::remove_file(meta + ".tmp");
+        (void) basalt::platform::remove_file(path(id, ".codec"));
         why = what;
         return false;
     };
     if (!write_all(pool, keys.data(), key_bytes)) return undo("writing " + pool + " failed");
+    if (layout_.codec != 0) {
+        const std::string mark = mark_text(layout_.codec);
+        if (!write_all(path(id, ".codec"), mark.data(), mark.size()))
+            return undo("writing the codec mark of part " + std::to_string(id) + " failed");
+    }
     if (!basalt::platform::rename_replace(live_, rec)) return undo("moving the live records to " + rec + " failed");
     std::ostringstream m;
     m << 2 << ' ' << first << ' ' << end << ' ' << layout_.record_bytes << ' ' << layout_.layers << ' ' << layout_.key_dim
@@ -215,4 +282,4 @@ bool PartStore::keep(int64_t first, int64_t end, const std::vector<uint16_t>& ke
     return true;
 }
 
-}  // namespace basalt::core::kv_archive
+}  // namespace basalt::core::kv_tiers
