@@ -305,9 +305,9 @@ public:
     /// A visit's host bytes, with ExpertTierSpec::visit_reads: of `n` experts of `layer` the visit computes on the host,
     /// want[i] in a RAM place gets that place in host[i]; one only the file holds takes a free place, else the place of an
     /// expert a card holds, else the least recently used RAM expert's, of any layer (the places are one pool), never one
-    /// among `in_use` (the visit's experts) or one a copy reads; its read goes out at once (await_reads waits for them). host[i] is null when
-    /// no place may be taken (the visit's experts hold the rest): a later call, once those are computed, gives one. The
-    /// reads started; visit_evicted() lists the experts whose places they took.
+    /// among `in_use` (the visit's experts) or one a copy reads; its read goes out at once (await_reads waits for them).
+    /// host[i] is null when no place may be taken (the visit's experts hold the rest): a later call, once those are
+    /// computed, gives one. The reads started; visit_evicted() lists the experts whose places they took.
     int read_visit(int layer, const int32_t* want, int n, const int32_t* in_use, int n_use, const uint8_t** host);
     /// The experts (layer * n_expert + e) whose RAM places the last read_visit took: a model that keeps a view of the
     /// places drops theirs (they are in the file again).
