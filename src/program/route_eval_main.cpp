@@ -273,12 +273,55 @@ struct Cache {
 
 // ---- the replay of one token sequence on a drive and a bus
 
+// The design's reader (docs/design/expert-lookahead.md, ExpertStream): requests wait in a queue ordered by their layer
+// (the nearest first), then by arrival; the drive starts the next one when it is free, reading at its rate, and a read
+// lands its latency later and crosses the bus after it. A guess not yet started is dropped once its layer's router
+// refutes it, or once a nearer guess for its layer leaves it out; a started read always completes.
 struct Replay {
     int D = 0;                                        // lookahead distance (0: on demand)
-    double t_ssd = 0, t_bus = 0;                      // when the drive and the bus are next free (us)
+    double drive = 0, bus = 0;                        // when the drive and the bus are next free (us)
     double now = 0, stall = 0, bytes = 0, wrong_bytes = 0;
     int64_t tokens = 0;
-    std::vector<double> land;                         // [v][e] when a requested expert is on the card (<0: none)
+    std::vector<double> land;                         // [v][e]: landing time; kNone, or kQueued while it waits
+    struct Req { int v, e; double at; uint64_t seq; bool guess; };
+    std::vector<Req> queue;
+    uint64_t seq = 0;
+    static constexpr double kNone = -1.0, kQueued = -2.0;
+
+    void push(int v, int e, bool guess, int NE) {
+        double& l = land[(size_t) v * NE + e];
+        if (l != kNone) return;
+        l = kQueued;
+        queue.push_back({v, e, now, seq++, guess});
+    }
+    // starts the queue's first request; its bytes `b`, its rates in bytes a us
+    template <class Blob, class Real>
+    void start_next(int NE, const Blob& blob, const Real& is_real, double B, double P, double lat) {
+        size_t best = 0;
+        for (size_t i = 1; i < queue.size(); ++i)
+            if (queue[i].v < queue[best].v || (queue[i].v == queue[best].v && queue[i].seq < queue[best].seq)) best = i;
+        const Req q = queue[best];
+        queue.erase(queue.begin() + (std::ptrdiff_t) best);
+        const double b = blob(q.v);
+        const double start = std::max(drive, q.at);
+        drive = start + b / B;
+        bus = std::max(drive + lat, bus) + b / P;
+        land[(size_t) q.v * NE + q.e] = bus;
+        bytes += b;
+        if (q.guess && !is_real(q.v, q.e)) wrong_bytes += b;
+    }
+    // drops the queued guesses for layer v that `keep` leaves out
+    template <class Keep>
+    void drop(int v, int NE, const Keep& keep) {
+        for (size_t i = 0; i < queue.size();) {
+            if (queue[i].v == v && queue[i].guess && !keep(queue[i].e)) {
+                land[(size_t) v * NE + queue[i].e] = kNone;
+                queue.erase(queue.begin() + (std::ptrdiff_t) i);
+            } else {
+                ++i;
+            }
+        }
+    }
 };
 
 }  // namespace
@@ -546,7 +589,7 @@ int main(int argc, char** argv) {
         std::printf("  replay: layer %.0f us (router at %.0f%%), drive %.1f GB/s + %.0f us, bus %.1f GB/s; GPU-only %.1f tok/s\n",
                     o.layer_us, 100.0 * o.router_frac, o.ssd_gbps, o.ssd_lat_us, o.bus_gbps, 1e6 / (o.layer_us * V));
         std::printf("      C  policy  hit     miss/tok  MB/tok   miss-recall d=1 d=2 d=3   wrong MB/tok d=1   "
-                    "tok/s: demand  D=1    D=2    D=3   (SSD MB/tok at D=3)\n");
+                    "tok/s: demand  D=1    D=2    D=3   SSD MB/tok (wrong) D=0, D=1, D=3\n");
         const double Bb = o.ssd_gbps * 1e3, Pb = o.bus_gbps * 1e3;   // bytes per us
         for (int C : o.cache)
             for (int pol = 0; pol < 2; ++pol) {
@@ -585,32 +628,31 @@ int main(int argc, char** argv) {
                         // the replay of this token against the cache as it stands (pol 0 only: the LRU card)
                         if (pol == 0)
                             for (Replay& q : rp) {
-                                std::fill(q.land.begin(), q.land.end(), -1.0);
-                                auto request = [&](int v, int e) {
-                                    double& l = q.land[(size_t) v * NE + e];
-                                    if (l >= 0) return;
-                                    const double b = (double) D.blob[(size_t) v];
-                                    const double ssd = std::max(q.now + o.ssd_lat_us + b / Bb, q.t_ssd + b / Bb);
-                                    q.t_ssd = ssd;
-                                    const double bus = std::max(ssd, q.t_bus) + b / Pb;
-                                    q.t_bus = bus;
-                                    l = bus;
-                                    q.bytes += b;
-                                };
+                                std::fill(q.land.begin(), q.land.end(), Replay::kNone);
+                                q.queue.clear();
+                                auto blob = [&](int v) { return (double) D.blob[(size_t) v]; };
+                                auto is_real = [&](int v, int e) { return in(D.real_at(r, v), K, e); };
+                                auto start = [&] { q.start_next(NE, blob, is_real, Bb, Pb, o.ssd_lat_us); };
                                 for (int v = 0; v < V; ++v) {
-                                    q.now += o.router_frac * o.layer_us;   // the layer's mixer, then its router
+                                    const double router = q.now + o.router_frac * o.layer_us;   // the mixer, then the router
+                                    while (!q.queue.empty() && q.drive < router) start();   // the drive works meanwhile
+                                    q.now = std::max(q.now, router);
                                     const int16_t* t = D.real_at(r, v);
-                                    for (int j = 0; j < K; ++j)   // its own misses not asked for yet: now
-                                        if (t[j] >= 0 && !cache.holds(v, t[j])) request(v, t[j]);
+                                    q.drop(v, NE, [&](int e) { return in(t, K, e); });   // refuted guesses go
+                                    for (int j = 0; j < K; ++j)   // its own misses not asked for yet: now, first in line
+                                        if (t[j] >= 0 && !cache.holds(v, t[j])) q.push(v, t[j], false, NE);
                                     for (int d = 1; d <= q.D && v + d < V; ++d) {   // the next layers' guesses, nearest first
                                         const int16_t* p = D.pred_at(r, v + d, d);
+                                        q.drop(v + d, NE, [&](int e) { return in(p, n, e); });   // the nearer guess replaces
                                         for (int j = 0; j < n; ++j)
-                                            if (p[j] >= 0 && !cache.holds(v + d, p[j])) {
-                                                const bool was = q.land[(size_t) (v + d) * NE + p[j]] >= 0;
-                                                request(v + d, p[j]);
-                                                if (!was && !in(D.real_at(r, v + d), K, p[j]))
-                                                    q.wrong_bytes += (double) D.blob[(size_t) (v + d)];
-                                            }
+                                            if (p[j] >= 0 && !cache.holds(v + d, p[j])) q.push(v + d, p[j], true, NE);
+                                    }
+                                    for (;;) {   // the layer waits for its misses (the queue's first in line)
+                                        bool queued = false;
+                                        for (int j = 0; j < K && !queued; ++j)
+                                            queued = t[j] >= 0 && q.land[(size_t) v * NE + t[j]] == Replay::kQueued;
+                                        if (!queued) break;
+                                        start();
                                     }
                                     double ready = q.now;
                                     for (int j = 0; j < K; ++j)
@@ -619,6 +661,7 @@ int main(int argc, char** argv) {
                                     q.stall += ready - q.now;
                                     q.now = ready + (1.0 - o.router_frac) * o.layer_us;
                                 }
+                                q.queue.clear();   // the last layers' guesses die with the token
                                 ++q.tokens;
                             }
                     }
@@ -631,7 +674,8 @@ int main(int argc, char** argv) {
                             pct(mrec[2].r()).c_str(), pct(mrec[3].r()).c_str(), wrong1 / ct * mean_blob / 1e6);
                 if (pol == 0) {
                     for (const Replay& q : rp) std::printf("  %6.1f", q.now > 0 ? 1e6 * (double) q.tokens / q.now : 0.0);
-                    std::printf("   (%.0f, %.0f wrong)", rp[3].bytes / ct / 1e6, rp[3].wrong_bytes / ct / 1e6);
+                    std::printf("   %.0f, %.0f (%.0f), %.0f (%.0f)", rp[0].bytes / ct / 1e6, rp[1].bytes / ct / 1e6,
+                                rp[1].wrong_bytes / ct / 1e6, rp[3].bytes / ct / 1e6, rp[3].wrong_bytes / ct / 1e6);
                 }
                 std::printf("\n");
             }
