@@ -1,9 +1,10 @@
 # K/V archive, magnifier and conversation memory: design
 
-Status: design of the end state, partly done; superseded by [kv-tiers.md](kv-tiers.md) (one implementation in core and
-the shared kernels for every model). The parts folder (`PartStore`) and the page bookkeeping (`BlockRing`) are engine
-components under `src/core/kv_archive/`; the rest lives in the Qwen4 model (`src/models/qwen4exp/decode/kv_archive.*`,
-`kvtc_codec.*`, `magnifier.*`). This page says what it becomes so that every model family can use it.
+Status: superseded by [kv-tiers.md](kv-tiers.md), which is built for Qwen4: the window, archive, magnifier and parts
+are engine components under `src/core/kv_tiers/` (`Tiers`, `TierTable`, `BlockRing`, `Magnifier`, `PartStore`, the
+KVTC codec), the QSA selection reads hidden blocks from the block table, and the model keeps only its hooks
+(`src/models/qwen4exp/decode/kv_tiers.*`). This page keeps the reasoning behind the archive and the dense far tier's
+record until the far tier moves to core too.
 
 ## What it does
 
@@ -21,23 +22,9 @@ it is kept on disk as a **part**; a later conversation searches the parts the sa
                                       +------------------------------+
 ```
 
-## Today
-
-| Piece | Where | Model-specific? |
-| --- | --- | --- |
-| Which blocks hold a VRAM page, free pages, changed entries | `BlockRing` (`src/core/kv_archive/block_ring.*`, CPU test) | no |
-| Writing the page table and the bias to the card | `kv_archive.cpp` (`upload`) | no |
-| Writing and reading coded blocks | `kv_archive.cpp` (`archive_to`, `read_blocks`) | no (the codec is) |
-| KVTC codec (PCA basis per layer, bit packing) | `kvtc_codec.*`, `kernels/kvtc.cu` | yes: calibrated per model, head shape fixed |
-| Block scoring for the magnifier | `magnifier.cpp` (`probe`, heat) and `zone_probe` | yes: uses the QSA indexer of Qwen4 |
-| Parts on disk (files, budget, formats) | `PartStore` (`src/core/kv_archive/part_store.*`, CPU test) | no |
-| The parts searched, the memory zone | `kv_archive.cpp` (`search_parts`, `keep_part`, `zone_probe`) | yes: indexer keys |
-| Conversation boundaries | a read from position 0: `serve/qfn_session.cpp`; shutdown: the server (`keep_conversations`) | no |
-| Settings | flags `--kv-window`, `--kv-archive-dir`, `--kv-archive-codec`, `--kv-magnifier-cells` | no |
-
 ## End state
 
-Engine code under `src/core/kv_archive/` (headers in `include/basalt/core/kv_archive/`), one object owned by the engine
+Engine code under `src/core/kv_tiers/` (headers in `include/basalt/core/kv_tiers/`), one object owned by the engine
 per model instance (not a global), and a small interface each model family implements.
 
 ### Shared components
@@ -73,8 +60,9 @@ per model instance (not a global), and a small interface each model family imple
 
 - Fewer visible cells than the selection's width: a window smaller than one selection plus a block is refused at start
   (done). Still open: a prompt chunk longer than the ring's margin (16384 cells) archives window blocks below the chunk
-  and may give their pages up, so its first queries can see fewer cells than a selection; non-resident blocks should
-  point at an empty page rather than at another block's page.
+  and may give their pages up, so its first queries can see fewer cells than a selection. Non-resident blocks are now
+  hidden in the block table (no score, writes dropped), but a selection with fewer visible cells than its width would
+  still pick hidden ones.
 - RoPE: the stored keys are un-rotated with the rope table's own angles (the configured base, float64, the table's
   order) and the codec refuses RoPE scaling (done). Still open: the decode path computes angles with fast math, the
   prompt path exactly; one exact angle function for every path.

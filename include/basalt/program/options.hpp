@@ -72,7 +72,7 @@ struct CommonOptions {
     int64_t kv_magnifier = model::flag_default::kv_magnifier_cells;   ///< --kv-magnifier-cells: cells per layer the magnifier brings back
     /// --kv-archive-dir PATH: where --kv-window keeps its archive (empty: the system's temporary folder)
     std::string kv_archive_dir;
-    /// --kv-archive-codec FILE: the archive's pages coded with KVTC (a calibration file; empty: q4_0 pages as they are)
+    /// --kv-archive-codec FILE|none: the archive's blocks coded with KVTC (a calibration file; empty or none: exact pages)
     std::string kv_archive_codec;
     /// --kv-archive-memory on|off: with the codec, ended conversations stay on disk as parts and each new one starts with a
     /// memory zone of their blocks its prompts want (on); off keeps the archive for the conversation's own far cells only.
