@@ -211,7 +211,7 @@ struct TierExperts::Impl {
             n_cpu_pairs += cpu_pairs;
             n_file_pairs += file_pairs;
             if (nj > 0)
-                for (PoolStat* s : {&by_rows[std::min(rows, 5) - 1], &by_reg[tier->bus_copyable(layer) ? 1 : 0]}) {
+                for (PoolStat* s : {&by_rows[std::min(rows, 5) - 1], &by_reg[tier->ram_registered(layer) ? 1 : 0]}) {
                     ++s->visits;
                     s->jobs += nj;
                     s->pairs += cpu_pairs;

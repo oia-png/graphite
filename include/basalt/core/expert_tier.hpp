@@ -349,8 +349,14 @@ public:
     const uint8_t* host_blob(int layer, int e) const;
     /// The pinned RAM bytes of (layer, e) when it is page-locked in host RAM (even if also resident on main VRAM), else null.
     const uint8_t* pinned_blob(int layer, int e) const;
-    /// Whether `layer`'s RAM places are registered with the card, so a copy from them is an asynchronous bus copy.
-    bool bus_copyable(int layer) const { return cuda_pinned(layer); }
+    /// Whether `layer`'s RAM places are registered with the driver: a copy from them runs on the copy engine alone (an
+    /// unregistered place, pageable, is copied by the host through the driver's staging).
+    bool ram_registered(int layer) const { return cuda_pinned(layer); }
+    /// The absolute file offset of (layer, e)'s blob.
+    uint64_t file_offset(int layer, int e) const { return blob_off_at(layer, e); }
+    /// Whether the tier maps the experts section: other readers of the file then go through the file cache (NTFS runs the
+    /// unbuffered reads of a mapped file one at a time), else around it.
+    bool file_mapped() const { return file_.data() != nullptr; }
     /// The first second card (null without any): for "is there a second card" questions; per-layer work takes peer_for.
     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
     /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.
