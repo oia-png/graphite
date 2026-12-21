@@ -48,6 +48,11 @@ It then codes the test half as the engine does (fp16 basis, the same symbols) an
 table and per layer, the components kept and the record size; `--compare` prints the same for another calibration on
 the same rows.
 
+Qwen4 on NVFP4, 702K positions of mixed text (papers, government notices, encyclopedia, Russian notes, C++), 1 bit a
+value (5120 B a block): K 0.28, V 0.30 on 4096 held-out positions, where the Python file gives 0.35 and 0.38; in the
+engine at a 400K-token read, K 0.24 and V 0.27 against 0.26 and 0.35. The error is uneven over the layers (V of
+layers 0, 1 and 4 near 0.4): one budget for all layers spends it where the variance is.
+
 ## (b) Native reading
 
 **The block form.** On the card a coded block is a record slot of a **packed pool** of KVTC records: the table's
