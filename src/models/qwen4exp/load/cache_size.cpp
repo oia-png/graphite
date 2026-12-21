@@ -121,7 +121,7 @@ int cache_size(Context& context) {
     // The cache is sized as with --expert-cache auto (what the card has free, checked again once its slots are written),
     // the elastic K/V's whole tail keeps its slots at its end, and the experts get the rest, at most N: the K/V growing
     // with a conversation then never takes one of them off the card.  The VRAM other programs hold is not taken (the
-    // driver would move this engine's own memory out instead: measured, 6.5 tok/s).
+    // driver would move this engine's own memory out instead, and decode would crawl).
     const int64_t fixed_target = o.serve && o.expert_cache > 0 && basalt::platform::ram_fixed() ? o.expert_cache : 0;
     if (fixed_target > 0) o.expert_cache = -1;
     const bool auto_cache = o.expert_cache < 0;

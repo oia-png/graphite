@@ -560,8 +560,8 @@ int Runtime::announce() {
                     std::this_thread::sleep_for(std::chrono::seconds(1));
                     const auto now = std::chrono::steady_clock::now();
                     // a one-second wait that took far longer: the machine slept (steady_clock counts suspend on
-                    // Windows). That time is no stall: a laptop woken after a night must not end a healthy engine
-                    // on its first look (a 14-hour sleep did: the engine was stopped a second after waking)
+                    // Windows). That time is no stall: a machine woken from sleep must not end a healthy engine on
+                    // its first look
                     const bool woke = now - prev > std::chrono::seconds(10);
                     prev = now;
                     if (woke) {

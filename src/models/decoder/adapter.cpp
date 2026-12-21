@@ -485,8 +485,8 @@ private:
                                 dense::session_bytes(g, dense::exact_positions(o), false, o.kv_format(), o.kv_resident, 0, 0) +
                                 dense::far_bytes(g, o);
         // the load's own check: what the session and its scratch take, the reserve, and one spare of 256 MiB (not the
-        // scratch's kSharedSpare as well: the prompt chunk shrinks to the room it finds, and on an 8 GB card the two spares
-        // together refused Qwen3-8B with a draft model where llama.cpp fits it)
+        // scratch's kSharedSpare as well: the prompt chunk shrinks to the room it finds, and on a small card the two spares
+        // together refuse a model that fits)
         const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 0) << 20;
         if (need_b - std::min(need_b, dense::kSharedSpare) + reserve + (256ull << 20) > free_b) {
             err = "decoder: a session of " + std::to_string((long long) o.max_context) + " cells needs " +

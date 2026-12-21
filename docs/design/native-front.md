@@ -1,6 +1,8 @@
 # The native front: the HTTP server in C++, no Python
 
-Status: design and order of work; phase 0 in progress.
+Status: built. Since 2026-12-13 `basalt serve` runs this front by default (phases 0-3 below are done), and Basalt's
+Python front runs with `--python` for the models whose dialects this one does not speak. "Where it stands" lists what
+is still missing.
 
 ## What the front does today (serve/, Python)
 
@@ -109,4 +111,4 @@ Not yet: the router (one model per server), `/metrics` and the stats page with i
 writes inside a quote ends the reply (Python continues it), the thinking budget and answer now stop the engine at once
 (Python lets it stop within 32 tokens), a request registers for answer now when its run starts (Python: before the
 load). The differential run against the Python front with a live engine (chat, tools, streams, logprobs, Messages,
-Responses) decides when `basalt serve` switches.
+Responses) decided the switch.

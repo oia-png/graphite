@@ -525,12 +525,13 @@ uint64_t position_bytes(const Geometry& g, const Options& o) {
     return (uint64_t) n_attn * cell_bytes(g, o.kv_format()) + (o.drafter == Drafter::Mtp ? cell_bytes(g, 0) : 0);
 }
 
-// one session runs no batch window: its windows' graphs took at most 70 MiB on Qwen3-8B with prompt-lookup drafts (windows
-// of 1 to 9 rows), and a running slot's own graphs are counted in the pool (kSessionGraphs)
-uint64_t pool_spare_bytes(const Options& o) {
-    if (o.sessions <= 1) return o.vision ? (3ull << 28) : (1ull << 27);
+// one session runs no batch window: its windows' graphs are small, and a running slot's own graphs are counted in the
+// pool (kSessionGraphs); `sessions` the sessions made (a card that holds one slot runs no batch window, whatever was asked)
+uint64_t pool_spare_bytes(const Options& o, int sessions) {
+    if (sessions <= 1) return o.vision ? (3ull << 28) : (1ull << 27);
     return o.vision ? (3ull << 29) : (1ull << 30);
 }
+uint64_t pool_spare_bytes(const Options& o) { return pool_spare_bytes(o, o.sessions); }
 
 uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd) {
     const int rows = window_rows(o.sessions);
@@ -557,11 +558,11 @@ namespace {
 // left past the reserve, the prompt workspaces still to be placed, and a spare for what the engine allocates later: the
 // batch windows' graphs, the image encoder's per-request buffers)
 uint64_t pool_position_bytes(const Model& m) { return position_bytes(m.g, m.o); }
-uint64_t pool_room(const Model& m, uint64_t reserve) {
+uint64_t pool_room(const Model& m, uint64_t reserve, int sessions) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
     // before the prompt chunk is placed, its smallest size: ensure_chunk shrinks it to leave the pool its room
-    const uint64_t spare = reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g, kMinChunk));
+    const uint64_t spare = reserve + pool_spare_bytes(m.o, sessions) + (m.chunk_ready ? 0 : chunk_bytes(m.g, kMinChunk));
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace
@@ -624,8 +625,9 @@ uint64_t pool_conv_bytes(const Model& m, int64_t p) {
 bool room_for_session(Model& m, uint64_t reserve) {
     if (!m.o.kv_pool) return true;
     const core::OnDevice on(m.dev);
-    // one conversation: its exact cells (all of them without the far tier) and the far tier's pages beside the pool
-    return pool_room(m, reserve) >= pool_conv_bytes(m, exact_positions(m.o)) + far_bytes(m.g, m.o);
+    // one conversation (its exact cells, the far tier's pages beside the pool), once one more session is made: with two or
+    // more, the batch windows' graphs too
+    return pool_room(m, reserve, m.sessions_made + 1) >= pool_conv_bytes(m, exact_positions(m.o)) + far_bytes(m.g, m.o);
 }
 
 bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
@@ -636,18 +638,19 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
     const int64_t exact = exact_positions(m.o);
     const uint64_t far = far_bytes(m.g, m.o);
     const uint64_t full = pool_conv_bytes(m, exact) + far;
+    const int sessions = std::max(1, m.sessions_made);
     // the prompt workspaces before the pool takes what is left, smaller when the full ones would leave it short of one
     // conversation (pool_room's spare once the chunk is placed: the reserve and the graphs' room)
-    m.chunk_keep = full + reserve + pool_spare_bytes(m.o);
+    m.chunk_keep = full + reserve + pool_spare_bytes(m.o, sessions);
     if (!m.ensure_chunk(err)) return false;
-    uint64_t budget = pool_room(m, reserve);
+    uint64_t budget = pool_room(m, reserve, sessions);
     // the free memory the chunk was sized against moves (WDDM counts allocations and frees late, other programs come and
     // go): while the pool came out short of one conversation, the chunk halves and is placed again
     while (budget < full && m.chunk > kMinChunk && !m.split && !m.prompt_split) {
         m.chunk_cap = m.chunk / 2;
         m.chunk_ready = false;
         if (!m.ensure_chunk(err)) return false;
-        budget = pool_room(m, reserve);
+        budget = pool_room(m, reserve, sessions);
     }
     // the far tier's pages are allocated beside the pool: a conversation's cells past its exact ones are pages, not cells
     const core::KvFloorPlan one{1, m.o.max_context, [&](int64_t p) { return pool_conv_bytes(m, std::min(p, exact)) + far; }};
@@ -656,7 +659,7 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
         core::gpu_mem_info(&free_b, &total_b);
         basalt::log::info("basalt dense", "KV pool: %llu MiB free past the decode scratch and the prompt chunk, %llu kept for the "
                           "windows' graphs, %llu reserved", (unsigned long long) (free_b >> 20),
-                          (unsigned long long) (pool_spare_bytes(m.o) >> 20), (unsigned long long) (reserve >> 20));
+                          (unsigned long long) (pool_spare_bytes(m.o, sessions) >> 20), (unsigned long long) (reserve >> 20));
         return false;
     }
     m.kv_pool.pool.set_budget(budget - far);

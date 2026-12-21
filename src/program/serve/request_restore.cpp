@@ -199,6 +199,27 @@ Flow Request::restore() {
                 from_live = false;
             }
     }
+    // a long live conversation the prompt does not go on from: where it parts from it and why, so a prompt read again
+    // from far back can be traced to the client (an edited old message, a picture sent again in other bytes) or to us
+    if (runtime_.live_ok && (int64_t) runtime_.live.size() >= 4096 && resume < (int64_t) runtime_.live.size()) {
+        const std::vector<int32_t>& live = runtime_.live;
+        const int64_t m = std::min<int64_t>((int64_t) live.size(), n);
+        const int64_t at = std::mismatch(live.begin(), live.begin() + m, ids32.begin()).first - live.begin();
+        std::string why;
+        if (at < m) why = "the tokens differ from there";
+        else if (n - 1 < (int64_t) live.size()) why = "the prompt is not longer than it";
+        else if (want_cvec != runtime_.cvec_cached) why = "another control vector";
+        else {
+            const std::vector<ImgKey> mine = runtime_.imgs_below(runtime_.req_imgs, (int64_t) live.size());
+            const std::vector<ImgKey>& held = runtime_.live_imgs;
+            int64_t pic = -1;
+            for (size_t k = 0; k < std::max(mine.size(), held.size()) && pic < 0; ++k)
+                if (k >= mine.size() || k >= held.size() || !(mine[k] == held[k])) pic = k < mine.size() ? mine[k].start : held[k].start;
+            why = pic >= 0 ? "a picture differs (the one at token " + std::to_string(pic) + ")" : "the prompt cache is off";
+        }
+        basalt::log::info("basalt serve", "prompt parts from the live conversation of %lld tokens at token %lld (%s); %lld reused",
+                          (long long) live.size(), (long long) at, why.c_str(), (long long) resume);
+    }
     // A model whose running state is the same at every position (Llama, Qwen2/3 and the like: rewinds_anywhere) goes on
     // from any start of the conversation it holds: a turn asked again in other words, or an edited last message, reads
     // from where it parts from the one before (llama.cpp's prompt cache does the same). The cut-off tail is parked below

@@ -296,6 +296,7 @@ uint64_t position_bytes(const Geometry& g, const Options& o);
 /// What the KV pool leaves free beside the reserve for what the engine allocates later (the batch windows' graphs, the image
 /// encoder's per-request buffers).
 uint64_t pool_spare_bytes(const Options& o);
+uint64_t pool_spare_bytes(const Options& o, int sessions);
 /// The bytes of the Q8_0 planes copy the decode windows read of a matrix of `type` (decode_planes, decode_drafter): a
 /// Q8_0 matrix whose rows are whole 256-value groups; 0 for any other, which they read as it is.
 uint64_t q8_planes_bytes(int type, int64_t rows, int64_t cols);
