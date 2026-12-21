@@ -794,17 +794,17 @@ namespace {
 uint64_t pool_position_bytes(const Model& m) {
     return (uint64_t) m.n_attn * cell_bytes(m.g, m.o.kv_format()) + (m.o.drafter == Drafter::Mtp ? cell_bytes(m.g, 0) : 0);
 }
-// The device memory the batch windows' graphs and the image encoder take besides the pool: one slot runs no batch window
-uint64_t graph_spare(const Model& m) {
-    // one session: its windows' graphs took at most 70 MiB on Qwen3-8B with prompt-lookup drafts (windows of 1 to 9 rows)
-    if (m.o.sessions <= 1) return m.o.vision ? (3ull << 28) : (1ull << 27);
+// The device memory the batch windows' graphs and the image encoder take besides the pool, for `sessions` sessions made
+// (not the ones asked for: a card that holds one slot runs no batch window): one slot's windows are its own graphs only
+uint64_t graph_spare(const Model& m, int sessions) {
+    if (sessions <= 1) return m.o.vision ? (3ull << 28) : (1ull << 27);
     return m.o.vision ? (3ull << 29) : (1ull << 30);
 }
-uint64_t pool_room(const Model& m, uint64_t reserve) {
+uint64_t pool_room(const Model& m, uint64_t reserve, int sessions) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
     // before the prompt chunk is placed, its smallest size: ensure_chunk shrinks it to leave the pool its room
-    const uint64_t spare = reserve + graph_spare(m) + (m.chunk_ready ? 0 : chunk_bytes(m.g, kMinChunk));
+    const uint64_t spare = reserve + graph_spare(m, sessions) + (m.chunk_ready ? 0 : chunk_bytes(m.g, kMinChunk));
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace
@@ -827,7 +827,9 @@ uint64_t far_bytes(const Geometry& g, const Options& o) {
 bool room_for_session(Model& m, uint64_t reserve) {
     if (!m.o.kv_pool) return true;
     const core::OnDevice on(m.dev);
-    return pool_room(m, reserve) >= m.last_fixed + pool_position_bytes(m) * (uint64_t) exact_positions(m.o) + far_bytes(m.g, m.o);
+    // the room once one more session is made: with two or more, the batch windows' graphs too
+    return pool_room(m, reserve, m.sessions_made + 1) >=
+           m.last_fixed + pool_position_bytes(m) * (uint64_t) exact_positions(m.o) + far_bytes(m.g, m.o);
 }
 
 bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
@@ -837,18 +839,19 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
     // one conversation: its exact cells (all of them without the far tier) and the far tier's pages beside the pool
     const uint64_t far = far_bytes(m.g, m.o);
     const uint64_t full = m.last_fixed + pos_bytes * (uint64_t) exact_positions(m.o) + far;
+    const int sessions = std::max(1, m.sessions_made);
     // the prompt workspaces before the pool takes what is left, smaller when the full ones would leave it short of one
     // conversation (pool_room's spare once the chunk is placed: the reserve and the graphs' room)
-    m.chunk_keep = full + reserve + graph_spare(m);
+    m.chunk_keep = full + reserve + graph_spare(m, sessions);
     if (!m.ensure_chunk(err)) return false;
-    uint64_t budget = pool_room(m, reserve);
+    uint64_t budget = pool_room(m, reserve, sessions);
     // the free memory the chunk was sized against moves (WDDM counts allocations and frees late, other programs come and
     // go): while the pool came out short of one conversation, the chunk halves and is placed again
     while (budget < full && m.chunk > kMinChunk && !m.split && !m.prompt_split) {
         m.chunk_cap = m.chunk / 2;
         m.chunk_ready = false;
         if (!m.ensure_chunk(err)) return false;
-        budget = pool_room(m, reserve);
+        budget = pool_room(m, reserve, sessions);
     }
     if (budget < full) {
         size_t free_b = 0, total_b = 0;
@@ -856,7 +859,7 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
         err = m.o.arch + ": the KV pool's " + std::to_string(budget >> 20) + " MiB do not hold one conversation of the whole context (" +
               std::to_string(full >> 20) + " MiB: " + std::to_string((full - far) >> 20) + " of cells and a slot's buffers); " +
               std::to_string(free_b >> 20) + " MiB free past the decode scratch and the prompt chunk, " +
-              std::to_string(graph_spare(m) >> 20) + " kept for the windows' graphs, " + std::to_string(reserve >> 20) +
+              std::to_string(graph_spare(m, sessions) >> 20) + " kept for the windows' graphs, " + std::to_string(reserve >> 20) +
               " reserved; lower --max-context or --max-running";
         return false;
     }
