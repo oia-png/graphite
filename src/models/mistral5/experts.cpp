@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -149,6 +150,56 @@ struct TierExperts::Impl {
     double read_wait_ms = 0, read_span_ms = 0;   // waited for the reads; from their start until they landed
     std::chrono::steady_clock::time_point read_t0{};
     std::vector<uint64_t> blob_bytes;       // [layer]
+    // --exp nan-check=1: each visit's input rows and the pool's rows are checked for a value that is not finite; the
+    // first of each is logged with where it came from, and an expert whose rows went bad is compared with the pack
+    bool nan_check = false;
+    bool nan_in_seen = false, nan_out_seen = false;
+    std::string pack_path;
+    std::vector<uint64_t> blob_off;         // [layer * n_expert + e] the blob's offset in the pack
+    void check_rows(int layer, int rows, uint32_t ticket) {
+        const int n = rows * k;
+        const size_t base = (size_t) layer * n_expert;
+        if (!nan_in_seen)
+            for (int i = 0; i < rows * width; ++i)
+                if (!std::isfinite(x_m[i])) {
+                    nan_in_seen = true;
+                    basalt::log::warn("basalt mistral5", "nan-check: layer %d's expert input row %d is not finite (visit %u): "
+                                      "it came in from the layers before", layer, i / width, ticket);
+                    break;
+                }
+        if (nan_out_seen || nan_in_seen) return;
+        for (int p = 0; p < n; ++p) {
+            const int e = ids_m[p];
+            if (e < 0 || e >= n_expert || on_card[base + e] || on_peer[base + e]) continue;
+            const float* o = out_m + (size_t) p * width;
+            int bad = -1;
+            for (int c = 0; c < width && bad < 0; ++c)
+                if (!std::isfinite(o[c])) bad = c;
+            if (bad < 0) continue;
+            nan_out_seen = true;
+            const uint8_t* b = blob[base + e];
+            std::string cmp = "not compared";
+            if (b && !pack_path.empty()) {
+                std::vector<uint8_t> f((size_t) blob_bytes[(size_t) layer]);
+                const int fd = platform::open_fd_utf8(pack_path);
+                if (fd >= 0 && platform::pread_all(fd, f.data(), f.size(), blob_off[base + e])) {
+                    size_t diff = 0, first = f.size();
+                    for (size_t i = 0; i < f.size(); ++i)
+                        if (f[i] != b[i]) {
+                            ++diff;
+                            if (first == f.size()) first = i;
+                        }
+                    cmp = diff == 0 ? "the host bytes equal the pack's"
+                                    : std::to_string(diff) + " bytes differ from the pack's, the first at " + std::to_string(first);
+                }
+                if (fd >= 0) platform::close_fd(fd);
+            }
+            basalt::log::warn("basalt mistral5", "nan-check: layer %d expert %d (pair %d, row %d, column %d) computed by the pool is "
+                              "not finite (visit %u; host bytes %s, a RAM place %d, registered %d): %s", layer, e, p, p / k, bad, ticket,
+                              b ? "set" : "null", (int) in_ram[base + e], (int) registered[base + e], cmp.c_str());
+            return;
+        }
+    }
     std::thread server;
     std::atomic<bool> stop{false}, napping{false};
     std::atomic<uint32_t> wakes{0};
@@ -371,6 +422,7 @@ struct TierExperts::Impl {
             }
         }
         const int read_jobs = nw > 0 ? compute_read(layer, n, nw, f) : 0;
+        if (nan_check && !peer_only) check_rows(layer, rows, ticket);
         // the copies read the RAM places: they are done before the visit ends (the card waits for them before this layer's
         // merge anyway)
         if (bus_layer && ng > 0 && cudaEventSynchronize(bus_ev) != cudaSuccess)
@@ -813,6 +865,12 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.fill.assign((size_t) kBusSlots, 0);
     p.order.assign((size_t) p.pairs, 0);
     p.want.assign((size_t) p.pairs, 0);
+    if ((p.nan_check = core::exp_flag("nan-check") > 0)) {
+        p.pack_path = m.flags().paths.front();
+        p.blob_off.assign(tab_n, 0);
+        for (int l = 0; l < n_layers; ++l)
+            for (int e = 0; e < g.n_expert; ++e) p.blob_off[(size_t) l * g.n_expert + e] = tier.file_offset(l, e);
+    }
     p.in_use.assign((size_t) p.pairs, 0);
     p.want_host.assign((size_t) 2 * p.pairs, nullptr);
     p.want_done.assign((size_t) p.pairs, 0);
