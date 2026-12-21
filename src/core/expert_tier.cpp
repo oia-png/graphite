@@ -538,6 +538,23 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             }
         }
     }
+    // --expert-fingerprints: the row fingerprints beside the pack, built on the first start (one pass over the experts)
+    if (const std::string& file = s_.range.path.empty() ? s_.path : s_.range.path; core::expert_fingerprints() && !file.empty()) {
+        ExpertFingerprints::Source src;
+        src.offset = [this](int l, int e) { return blob_off_at(l, e); };
+        src.bytes = [this](int l, int e) { return blob_bytes_at(l, e); };
+        src.fmt = [this](int l, int e) -> const kernels::cpu::NativeFmt* {
+            if (!s_.layers[(size_t) l].blob_bytes) return nullptr;
+            return has_per_expert(l) ? &fmt_at_[(size_t) l * (size_t) n_expert_ + (size_t) e] : &fmt_[(size_t) l];
+        };
+        std::string why;
+        if (!fp_.open(file, file + ".rowmag", n_layers_, n_expert_, src, why))
+            basalt::log::warn(s_.area.c_str(), "row fingerprints off: %s", why.c_str());
+        else
+            basalt::log::info(s_.area.c_str(), "row fingerprints: %.1f MiB%s; rows 4 / 16 times below their expert's loudest: %.1f%% / %.1f%%",
+                              (double) fp_.bytes() / (1 << 20), fp_.built() ? " (built now)" : "",
+                              100.0 * fp_.quiet_share(4), 100.0 * fp_.quiet_share(8));
+    }
     act_stride_ = kernels::cpu::native_act_stride();   // the layout is loaded before the tier (an EXL3 layer's floats are wider)
     for (const kernels::cpu::NativeFmt& f : fmt_) act_stride_ = std::max(act_stride_, f.act_bytes);
     for (const kernels::cpu::NativeFmt& f : fmt_at_) act_stride_ = std::max(act_stride_, f.act_bytes);

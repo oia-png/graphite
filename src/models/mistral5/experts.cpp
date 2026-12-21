@@ -405,8 +405,8 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.learn_layers = g.n_moe;
     if (const std::string& dir = core::diagnostics().route_tap; !dir.empty()) {
         std::error_code ec;
-        std::filesystem::create_directories(std::filesystem::u8path(dir), ec);
-        const std::string path = (std::filesystem::u8path(dir) / "mistral5-ids.bin").u8string();
+        std::filesystem::create_directories(std::filesystem::path(dir), ec);
+        const std::string path = (std::filesystem::path(dir) / "mistral5-ids.bin").string();
         p.trace = basalt::platform::open_file_utf8(path, "ab");
         if (!p.trace) {
             basalt::log::warn("basalt mistral5", "route trace: cannot open %s", path.c_str());

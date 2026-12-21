@@ -423,6 +423,9 @@ resident-experts.doc = {type = "switch", default = "on with a profile", text = "
 resident-budget-gib.flag = {value = "N", type = "custom"}
 resident-budget-gib.help = "the resident mode with at most N GiB of experts in RAM (hottest first;\nauto when not set: what fits);\na budget that would leave less than the RAM floor free is refused, naming\nthe largest safe value."
 resident-budget-gib.doc = {type = "GiB", default = "auto", text = "At most N GiB of experts in RAM, hottest first."}
+expert-fingerprints.flag = {}
+expert-fingerprints.help = "row fingerprints of the routed experts (a byte a row: its largest scale), built once\nbeside the pack (PACK.rowmag) and loaded at later starts"
+expert-fingerprints.doc = {type = "switch", default = "off", text = "Row fingerprints of every routed expert: a byte per weight row, the row's largest block scale as a half-step log2 (128 = 1). Built once beside the pack as `PACK.rowmag` (one pass over the experts section) and loaded at later starts, for the expert planes' policy ([design](../design/expert-planes.md)). MXFP4 and NVFP4 experts; a pack in another format builds none."}
 diag-batch-check.doc = {binary = "CLI", text = "With N sessions (2 or more: `--max-running N`) and a prompt: every session's windows alone from a fresh start against the same windows in company from a fresh start, bitwise. A control pass then runs the company pass again and must match it ([batched decoding](../architecture/batching.md)). On Qwen4-35B-A3B with a two-card split and the pipeline on, two more passes run. The staged pass must match the company pass bitwise. The overlapped pass must match each session's window run alone (measured on Qwen4-35B-A3B only)."}
 diag-drafter-gpu.flag = {value = "N", type = "int", default = -1, models = ["deepseek41"]}
 diag-drafter-gpu.doc = {binary = "CLI, serve", text = "DeepSeek: the card the drafter runs on."}

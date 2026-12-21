@@ -303,6 +303,8 @@
 "                       auto when not set: what fits);\n"
 "                       a budget that would leave less than the RAM floor free is refused, naming\n"
 "                       the largest safe value.\n"
+"  --expert-fingerprints  row fingerprints of the routed experts (a byte a row: its largest scale), built once\n"
+"                       beside the pack (PACK.rowmag) and loaded at later starts\n"
 "  --image FILE         a picture for the one-shot prompt: its embedding block goes before the prompt\n"
 "                       token at --image-at N (every --image needs one; they rise and stay inside the prompt)\n"
 "  --image-at N         the prompt index of the --image before it\n"
