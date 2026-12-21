@@ -132,6 +132,8 @@ inline void fill(basalt::core::WindowParts& p) {
     p.launch_ms = (double) launch / kNsPerMs;
     p.side_gpu_wait_ms = (double) side_gpu_wait.load(std::memory_order_relaxed) / kNsPerMs;
     p.side_cpu_ms = (double) side_cpu.load(std::memory_order_relaxed) / kNsPerMs;
+    p.cpu_experts = (double) cpu_experts.load(std::memory_order_relaxed);
+    p.cpu_pairs = (double) cpu_pairs.load(std::memory_order_relaxed);
 }
 
 }  // namespace basalt::core::window_clock
