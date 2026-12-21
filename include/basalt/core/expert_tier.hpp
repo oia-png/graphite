@@ -356,6 +356,15 @@ public:
     /// Queues the pinned misses the CPU computed that missed before within kPromoteWindow tokens for a copy into the
     /// VRAM tier (side stream, off the token path, in pieces).
     void promote(int layer, const Lookup& lk);
+    /// A copy a running window claims for itself and the windows after it (a doorbell's bus copies): `e` of `layer` takes
+    /// the slot that gives way first among those no copy fills and whose expert is not in `in_use` (the window's experts
+    /// of the layer, whose slots its tables may still read). Its whole copy from `src` (through `stage`, pinned host
+    /// memory of the blob's bytes, when `src` is not registered with the card) goes out on `stream` at once and lands for
+    /// the next window as a promotion's does (the layer's next lookup or settle). The slot's device address, for the window
+    /// to compute `e` from once the copy is done; the slot of an `e` a copy landed since the window's tables were written;
+    /// null when no slot may give way, the window's claims are spent or a copy of `e` is under way.
+    const uint8_t* claim_now(int layer, int e, const uint8_t* src, uint8_t* stage, cudaStream_t stream, const int32_t* in_use,
+                             int n_use);
 
     /// The copies under way land: every expert is in its place. A prompt reads the places, so it comes first.
     void settle();
@@ -571,7 +580,9 @@ private:
     /// The free slot of the layer's main card share that gives way first (the least recently used; with victim_half_life the
     /// least looked up, skipping experts this very lookup uses), or -1; `best` gets its last use (the current tick when
     /// every slot is in use by this lookup). When `need_bytes > 0`, only slots with capacity >= `need_bytes` qualify.
-    int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0) const;
+    /// With `skip`, the slots of those `n_skip` experts are passed over too.
+    int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0, const int32_t* skip = nullptr,
+                        int n_skip = 0) const;
     /// Byte capacity of a main-card slot (exact multi-class size when base_cap_ is active, else layer max blob_bytes).
     uint64_t slot_cap(int layer, int32_t slot) const;
     /// Computes per-layer base slot counts (weighted by layer_weights when copies-only + weighted, else uniform per_layer).
@@ -744,6 +755,7 @@ private:
 
     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
+    int64_t claimed_now_ = 0;
     bool visit_ = false;                    ///< ExpertTierSpec::visit_reads in effect
     /// The RAM places as one pool: place p is slot p % span_places_ of layer p / span_places_'s span (each span holds
     /// cover_ + 1 places, the last one the layer's spare at the start). An expert's ram_idx_ is its place; place_owner_

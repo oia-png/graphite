@@ -5,6 +5,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
@@ -87,7 +88,39 @@ struct TierExperts::Impl {
     std::mutex tier_mu;
     std::unique_ptr<std::mutex[]> layer_mu;
     std::vector<uint8_t> in_ram;            // [layer * n_expert + e] off the card in a RAM place of the tier
+    std::vector<uint8_t> registered;        // [layer * n_expert + e] ... and that place is registered with the card
     std::vector<int32_t> ram_before;        // [n_expert] a layer's RAM places before learn's lookup
+    std::vector<int32_t> learn_uniq;        // [pairs] learn's distinct choices of a layer (uniq is the doorbell's)
+    // The window's copies over the bus (--exp expert-bus=1): of a layer's experts the pool would compute from RAM places,
+    // the share the measured split gives goes over the bus, into a card slot the tier gives way (claim_now: the copy
+    // stays for the next windows) or into a slot of the bus's own, through a pinned staging slot when the place is not
+    // registered; the card computes them (bus_pass) from the plan in mapped memory once the copies' ticket landed, and
+    // the merge leaves their pairs.
+    bool bus_on = false;
+    std::vector<int32_t> cnt;               // [pairs] a layer's distinct RAM experts' pairs (then their bus group)
+    std::vector<int32_t> fill;              // [kBusSlots] the next entry of each bus group
+    std::vector<int> order;                 // [pairs]
+    uint64_t bus_slot = 0;                  // bytes a slot
+    uint8_t* bus_slots = nullptr;           // device [kBusSlots][bus_slot]
+    uint8_t* staging = nullptr;             // pinned [kBusSlots][bus_slot]
+    void* bus_dev = nullptr;                // device: the wires' words and arrays
+    uint8_t* bus_host = nullptr;            // mapped: the plan and its arrays
+    MoeBusPlan* bus_plan = nullptr;
+    unsigned long long* bus_ptr = nullptr;
+    int32_t *bus_start = nullptr, *bus_dst = nullptr, *bus_tok = nullptr;
+    uint8_t* bus_pair = nullptr;
+    uint8_t* bus_pair_dev = nullptr;
+    uint32_t* bus_flags = nullptr;          // pinned [kFlagRing]: the tickets the copies' stream writes behind them
+    uint32_t bus_flag_i = 0;
+    MoeBusWires wires;
+    cudaStream_t bus_stream = nullptr;
+    cudaEvent_t bus_ev = nullptr;
+    float bus_share[core::policy::kBusRegimes] = {core::policy::kBusShareInit, core::policy::kBusShareInit};
+    uint32_t bus_obs[core::policy::kBusRegimes] = {};
+    uint32_t bus_probe = 0;
+    int64_t n_bus = 0, n_bus_pairs = 0, n_bus_layers = 0, n_observed = 0, n_busy = 0, n_claimed = 0, n_own = 0, n_staged = 0;
+    uint64_t bus_bytes = 0;
+    static constexpr int kFlagRing = 64;
     // a visit's file experts (ExpertTier::visit_reads): the distinct ones (want), the host bytes their reads go to, which
     // round computed them, their current job; the visit's distinct experts (in_use)
     std::vector<int32_t> want, in_use;
@@ -127,6 +160,13 @@ struct TierExperts::Impl {
             server.join();
         }
         report();
+        if (bus_stream) cudaStreamSynchronize(bus_stream);
+        if (bus_ev) cudaEventDestroy(bus_ev);
+        if (bus_stream) cudaStreamDestroy(bus_stream);
+        if (bus_slots) cudaFree(bus_slots);
+        if (bus_dev) cudaFree(bus_dev);
+        for (void* q : {(void*) bus_host, (void*) bus_flags, (void*) staging})
+            if (q) cudaFreeHost(q);
         for (cudaEvent_t e : done_ev)
             if (e) cudaEventDestroy(e);
         if (seq) cudaFree(seq);
@@ -143,6 +183,15 @@ struct TierExperts::Impl {
         const auto pct = [&](int64_t x) { return 100.0 * (double) x / (double) n_pairs; };
         basalt::log::info("basalt mistral5", "doorbell: %lld pairs: %.1f%% on the card, %.1f%% the pool's (file %.1f%%)",
                           (long long) n_pairs, pct(n_card), pct(n_cpu_pairs), pct(n_file_pairs));
+        if (bus_on)
+            basalt::log::info("basalt mistral5",
+                              "expert bus: %lld experts (%.1f%% of the pairs) over the bus, %.1f GB, at %lld layer visits; %lld into "
+                              "slots given way, %lld into the bus's own, %lld staged; share %.0f%% / %.0f%%, the bus still busy at "
+                              "%lld of %lld pool joins",
+                              (long long) n_bus, n_pairs > 0 ? 100.0 * (double) n_bus_pairs / (double) n_pairs : 0.0,
+                              (double) bus_bytes / 1e9, (long long) n_bus_layers, (long long) n_claimed, (long long) n_own,
+                              (long long) n_staged, 100.0 * bus_share[0], 100.0 * bus_share[1], (long long) n_busy,
+                              (long long) n_observed);
         if (n_read_visits > 0)
             basalt::log::info("basalt mistral5", "doorbell reads: %lld file experts read at %lld layer visits with any (%.2f a "
                               "visit, %lld extra rounds); a visit waited %.3f ms for them, %.3f ms from their start until "
@@ -174,7 +223,7 @@ struct TierExperts::Impl {
 
     // On the doorbell's thread: the pool computes the layer's pairs off the card, each expert's rows in jobs of up to
     // cpu::MAXT, into the mapped rows of their pairs.
-    void run(int layer, int rows, bool peer_only) {
+    void run(int layer, int rows, bool peer_only, uint32_t ticket) {
         const int n = rows * k;
         const size_t base = (size_t) layer * n_expert;
         // the layer's RAM places stay as they are while the pool reads them (learn's file reads wait)
@@ -196,13 +245,55 @@ struct TierExperts::Impl {
         }
         std::fill(job_of.begin(), job_of.end(), -1);
         std::fill(quant.begin(), quant.end(), 0);
-        int nj = 0, nw = 0, all_pairs = 0, card_pairs = 0, cpu_pairs = 0, file_pairs = 0, file_jobs = 0;
+        const bool bus_layer = bus_on && !peer_only;
+        int ng = 0, m = 0;
+        if (bus_layer) {
+            // the layer's distinct experts the pool would compute from RAM places (job_of their index for now), then the
+            // bus's share of them in groups: group g is order[g], its entries in pair order
+            int nu = 0;
+            for (int p = 0; p < n; ++p) {
+                const int e = ids_m[p];
+                bus_pair[p] = 0;
+                if (e < 0 || e >= n_expert || on_card[base + e] || on_peer[base + e] || !in_ram[base + e]) continue;
+                int& u = job_of[(size_t) e];
+                if (u < 0) {
+                    u = nu;
+                    uniq[(size_t) nu] = e;
+                    cnt[(size_t) nu++] = 0;
+                }
+                ++cnt[(size_t) u];
+            }
+            ng = nu > 0 ? choose(rows, nu) : 0;
+            for (int g = 0; g < ng; ++g) {
+                bus_start[g] = m;
+                m += cnt[(size_t) order[(size_t) g]];
+                cnt[(size_t) order[(size_t) g]] = -1 - g;
+            }
+            bus_start[ng] = m;
+            for (int g = 0; g < ng; ++g) fill[(size_t) g] = bus_start[g];
+            for (int p = 0; p < n; ++p) {
+                const int e = ids_m[p];
+                if (e < 0 || e >= n_expert || job_of[(size_t) e] < 0) continue;
+                const int c = cnt[(size_t) job_of[(size_t) e]];
+                if (c >= 0) continue;
+                const int at = fill[(size_t) (-1 - c)]++;
+                bus_dst[at] = p;
+                bus_tok[at] = p / k;
+                bus_pair[p] = 1;
+            }
+            std::fill(job_of.begin(), job_of.end(), -1);
+        }
+        int nj = 0, nw = 0, all_pairs = 0, card_pairs = 0, cpu_pairs = 0, file_pairs = 0, file_jobs = 0, bus_pairs = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
             if (e < 0 || e >= n_expert) continue;
             ++all_pairs;
             card_pairs += on_card[base + e];
             if (peer_only || on_card[base + e] || on_peer[base + e]) continue;
+            if (bus_layer && bus_pair[p]) {
+                ++bus_pairs;
+                continue;
+            }
             int& j = job_of[(size_t) e];
             if (!blob[base + e]) {   // only the file holds it: read at this visit, its jobs once the read lands
                 if (j == -1) {
@@ -231,8 +322,8 @@ struct TierExperts::Impl {
         for (int r = 0; r < rows; ++r)
             if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
         const auto t0 = std::chrono::steady_clock::now();
-        if (nw > 0) {   // the reads first: they land while the pool computes the RAM experts
-            int nv = 0;
+        int nv = 0;   // the visit's distinct experts: their places and slots stay while it runs
+        if (nw > 0 || ng > 0)
             for (int p = 0; p < n; ++p) {
                 const int e = ids_m[p];
                 if (e < 0 || e >= n_expert) continue;
@@ -240,18 +331,41 @@ struct TierExperts::Impl {
                 for (int i = 0; i < nv && !seen; ++i) seen = in_use[(size_t) i] == e;
                 if (!seen) in_use[(size_t) nv++] = e;
             }
+        if (nw > 0) {   // the reads first: they land while the pool computes the RAM experts
             std::lock_guard<std::mutex> lk(tier_mu);
             read_t0 = std::chrono::steady_clock::now();
             n_read += tier->read_visit(layer, want.data(), nw, in_use.data(), nv, want_host.data());
             drop_evicted();
         }
         const bool pooled = nj > 0 && tier->pool()->start_split_multi_native(f, jobs.data(), nj);
+        if (bus_layer) {   // the copies while the pool works, the ticket behind them, then the plan for the card's bus pass
+            if (ng > 0) copy_bus(layer, ng, nv, ticket);
+            bus_plan->groups = (uint32_t) ng;
+            bus_plan->entries = (uint32_t) (ng > 0 ? m : 0);
+            std::atomic_ref<uint32_t>(bus_plan->decided).store(ticket, std::memory_order_release);
+        }
         if (pooled) tier->pool()->finish_split_multi_native();
+        if (bus_layer && ng > 0 && pooled) {   // the pool joined: a bus still copying says its share was too big, an idle one too small
+            const cudaError_t q = cudaEventQuery(bus_ev);
+            if (q == cudaSuccess || q == cudaErrorNotReady) {
+                const int reg = core::policy::bus_regime(rows);
+                bus_share[reg] = core::policy::update_bus_share(bus_share[reg], q == cudaErrorNotReady, bus_obs[reg]++);
+                ++n_observed;
+                n_busy += q == cudaErrorNotReady;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
         const int read_jobs = nw > 0 ? compute_read(layer, n, nw, f) : 0;
+        // the copies read the RAM places: they are done before the visit ends (the card waits for them before this layer's
+        // merge anyway)
+        if (bus_layer && ng > 0 && cudaEventSynchronize(bus_ev) != cudaSuccess)
+            fail(std::string("bus copy: ") + cudaGetErrorString(cudaGetLastError()));
         if (!peer_only) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             n_pairs += all_pairs;
             n_card += card_pairs;
+            n_bus_pairs += bus_pairs;
             n_cpu_pairs += cpu_pairs;
             n_file_pairs += file_pairs;
             if (nj + read_jobs > 0)
@@ -274,7 +388,124 @@ struct TierExperts::Impl {
         for (const int32_t o : tier->visit_evicted()) {
             blob[(size_t) o] = nullptr;
             in_ram[(size_t) o] = 0;
+            registered[(size_t) o] = 0;
         }
+    }
+
+    // Which of the visit's `nu` distinct RAM experts (uniq, their pairs in cnt) the bus takes: the share the measured split
+    // gives, the ones with the most rows first (one copy serves all their rows), at most kBusSlots. order[0 .. the count)
+    // are they, in that order.
+    int choose(int rows, int nu) {
+        for (int u = 0; u < nu; ++u) order[(size_t) u] = u;
+        int left = core::policy::adaptive_bus_count(nu, 0, bus_share[core::policy::bus_regime(rows)]);
+        // a layer whose every expert goes over the bus pairs no pool batch with it, which measures nothing: now and then
+        // one stays on the pool
+        if (nu >= 2 && left >= nu && (bus_probe++ & 31u) == 0) left = nu - 1;
+        std::stable_sort(order.begin(), order.begin() + nu, [&](int a, int b) { return cnt[(size_t) a] > cnt[(size_t) b]; });
+        return std::min(std::min(left, nu), kBusSlots);
+    }
+
+    // The bus's experts of the layer (groups 0 .. ng of order) to the card while the pool works: each into a slot the tier
+    // gives way, or into the bus's own slot g; a place not registered with the card through staging slot g. Then the
+    // ticket behind them.
+    void copy_bus(int layer, int ng, int nv, uint32_t ticket) {
+        const size_t base = (size_t) layer * n_expert;
+        const uint64_t bytes = blob_bytes[(size_t) layer];
+        {
+            std::lock_guard<std::mutex> lk(tier_mu);
+            for (int g = 0; g < ng; ++g) {
+                const int e = uniq[(size_t) order[(size_t) g]];
+                const uint8_t* src = blob[base + (size_t) e];
+                uint8_t* st = registered[base + (size_t) e] ? nullptr : staging + (size_t) g * bus_slot;
+                const uint8_t* dst = tier->claim_now(layer, e, src, st, bus_stream, in_use.data(), nv);
+                if (dst) {
+                    ++n_claimed;
+                } else {
+                    if (st) {
+                        std::memcpy(st, src, bytes);
+                        src = st;
+                    }
+                    uint8_t* own = bus_slots + (size_t) g * bus_slot;
+                    if (cudaMemcpyAsync(own, src, bytes, cudaMemcpyHostToDevice, bus_stream) != cudaSuccess) {
+                        fail(std::string("bus copy: ") + cudaGetErrorString(cudaGetLastError()));
+                        return;
+                    }
+                    dst = own;
+                    ++n_own;
+                }
+                n_staged += st != nullptr;
+                bus_ptr[g] = (unsigned long long) dst;
+            }
+        }
+        uint32_t* flag = bus_flags + (bus_flag_i++ % kFlagRing);
+        *flag = ticket;
+        if (cudaMemcpyAsync(const_cast<uint32_t*>(wires.landed), flag, sizeof(uint32_t), cudaMemcpyHostToDevice, bus_stream) !=
+                cudaSuccess ||
+            cudaEventRecord(bus_ev, bus_stream) != cudaSuccess) {
+            fail(std::string("bus copy: ") + cudaGetErrorString(cudaGetLastError()));
+            return;
+        }
+        (void) cudaStreamQuery(bus_stream);   // submit the copies now
+        n_bus += ng;
+        ++n_bus_layers;
+        bus_bytes += (uint64_t) ng * bytes;
+    }
+
+    // The bus's slots, staging, stream, plan (mapped) and the wires of its pass.
+    bool open_bus(std::string& err) {
+        size_t dev_off = 0, host_off = 0;
+        const auto take = [](size_t& off, size_t bytes) {
+            const size_t at = off;
+            off = (off + bytes + 255) & ~(size_t) 255;
+            return at;
+        };
+        const size_t np = (size_t) pairs;
+        const size_t d_gate = take(dev_off, 4), d_landed = take(dev_off, 4), d_ptr = take(dev_off, 8 * kBusSlots),
+                     d_start = take(dev_off, 4 * (kBusSlots + 2)), d_ng = take(dev_off, 4), d_dst = take(dev_off, 4 * np),
+                     d_tok = take(dev_off, 4 * np);
+        const size_t h_plan = take(host_off, sizeof(MoeBusPlan)), h_ptr = take(host_off, 8 * kBusSlots),
+                     h_start = take(host_off, 4 * (kBusSlots + 1)), h_dst = take(host_off, 4 * np),
+                     h_tok = take(host_off, 4 * np), h_pair = take(host_off, np);
+        int lo = 0, hi = 0;
+        uint8_t* host_dev = nullptr;
+        if (cudaMalloc(&bus_dev, dev_off) != cudaSuccess || cudaMemset(bus_dev, 0, dev_off) != cudaSuccess ||
+            cudaHostAlloc((void**) &bus_host, host_off, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &host_dev, bus_host, 0) != cudaSuccess ||
+            cudaHostAlloc((void**) &bus_flags, kFlagRing * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc((void**) &staging, (size_t) kBusSlots * bus_slot, cudaHostAllocDefault) != cudaSuccess ||
+            cudaMalloc(&bus_slots, (size_t) kBusSlots * bus_slot) != cudaSuccess ||
+            cudaDeviceGetStreamPriorityRange(&lo, &hi) != cudaSuccess ||
+            cudaStreamCreateWithPriority(&bus_stream, cudaStreamNonBlocking, hi) != cudaSuccess ||
+            cudaEventCreateWithFlags(&bus_ev, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            err = "mistral5: cannot set up the expert bus";
+            return false;
+        }
+        std::memset(bus_host, 0, host_off);
+        uint8_t* d = static_cast<uint8_t*>(bus_dev);
+        bus_plan = reinterpret_cast<MoeBusPlan*>(bus_host + h_plan);
+        bus_ptr = reinterpret_cast<unsigned long long*>(bus_host + h_ptr);
+        bus_start = reinterpret_cast<int32_t*>(bus_host + h_start);
+        bus_dst = reinterpret_cast<int32_t*>(bus_host + h_dst);
+        bus_tok = reinterpret_cast<int32_t*>(bus_host + h_tok);
+        bus_pair = bus_host + h_pair;
+        bus_pair_dev = host_dev + h_pair;
+        wires.gate = reinterpret_cast<uint32_t*>(d + d_gate);
+        wires.plan = reinterpret_cast<const MoeBusPlan*>(host_dev + h_plan);
+        wires.h_ptr = reinterpret_cast<const unsigned long long*>(host_dev + h_ptr);
+        wires.h_start = reinterpret_cast<const int32_t*>(host_dev + h_start);
+        wires.h_dst = reinterpret_cast<const int32_t*>(host_dev + h_dst);
+        wires.h_tok = reinterpret_cast<const int32_t*>(host_dev + h_tok);
+        wires.h_pair = host_dev + h_pair;
+        wires.landed = reinterpret_cast<const uint32_t*>(d + d_landed);
+        wires.ptr = reinterpret_cast<unsigned long long*>(d + d_ptr);
+        wires.start = reinterpret_cast<int32_t*>(d + d_start);
+        wires.n_groups = reinterpret_cast<int32_t*>(d + d_ng);
+        wires.dst = reinterpret_cast<int32_t*>(d + d_dst);
+        wires.tok = reinterpret_cast<int32_t*>(d + d_tok);
+        basalt::log::info("basalt mistral5", "expert bus: %d slots of %.1f MiB on the card and as pinned staging", kBusSlots,
+                          (double) bus_slot / 1048576.0);
+        return true;
     }
 
     // The visit's `nw` file experts (want), from the places read_visit gave them once their reads land; while places run
@@ -352,7 +583,7 @@ struct TierExperts::Impl {
             if (const uint32_t w = ring.load(std::memory_order_acquire)) {
                 const uint32_t visit = ticket.load(std::memory_order_relaxed);
                 ring.store(0, std::memory_order_relaxed);
-                run((int) (w >> 8 & 0xffu), (int) (w >> 16), (w & 2u) != 0);
+                run((int) (w >> 8 & 0xffu), (int) (w >> 16), (w & 2u) != 0, visit);
                 fin.store(visit, std::memory_order_release);
                 busy = std::chrono::steady_clock::now();
                 continue;
@@ -411,6 +642,7 @@ struct TierExperts::Impl {
                 h_tab[tab_n() + base + e] = r;
                 blob[base + e] = hb;
                 in_ram[base + e] = hb && hb == s.pinned;
+                registered[base + e] = in_ram[base + e] && tier->ram_registered(l, e);
             }
         }
         if (pd && !pd->push(stream, stream == nullptr, err)) return false;
@@ -490,8 +722,8 @@ struct TierExperts::Impl {
                 const int32_t e = ids[i];
                 if (e < 0) continue;
                 bool seen = false;
-                for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == e;
-                if (!seen) uniq[nu++] = e;
+                for (int j = 0; j < nu && !seen; ++j) seen = learn_uniq[j] == e;
+                if (!seen) learn_uniq[nu++] = e;
             }
             if (nu == 0) continue;
             // the window running now may be computing this layer from its RAM places: the lookup's file reads take places
@@ -501,15 +733,16 @@ struct TierExperts::Impl {
             const size_t base = (size_t) l * n_expert;
             const int32_t* ram = tier->ram_table().data() + base;
             std::copy(ram, ram + n_expert, ram_before.begin());
-            tier->stamps_of(l, uniq.data(), nu, before.data());
+            tier->stamps_of(l, learn_uniq.data(), nu, before.data());
             core::ExpertTier::Lookup lk;
-            if (!tier->lookup(l, uniq.data(), nu, lk, err)) return false;
+            if (!tier->lookup(l, learn_uniq.data(), nu, lk, err)) return false;
             tier->promote(l, lk);
-            tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
+            tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), learn_uniq.data(), nu, before.data());
             ram = tier->ram_table().data() + base;
             for (int e = 0; e < n_expert; ++e) {
                 if (ram_before[(size_t) e] < 0 || ram[e] >= 0) continue;
                 in_ram[base + (size_t) e] = 0;
+                registered[base + (size_t) e] = 0;
                 // (a place given up to a home leaving the card is written only behind this window's merge of the layer)
                 if (const uint8_t* hb = tier->host_blob(l, e); hb && !on_card[base + (size_t) e] && !on_peer[base + (size_t) e])
                     blob[base + (size_t) e] = hb;
@@ -554,12 +787,20 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.in_ram.assign(tab_n, 0);
     p.layer_mu = std::make_unique<std::mutex[]>((size_t) n_layers);
     p.ram_before.assign((size_t) g.n_expert, -1);
+    p.registered.assign(tab_n, 0);
+    p.learn_uniq.assign((size_t) p.pairs, 0);
+    p.cnt.assign((size_t) p.pairs, 0);
+    p.fill.assign((size_t) kBusSlots, 0);
+    p.order.assign((size_t) p.pairs, 0);
     p.want.assign((size_t) p.pairs, 0);
     p.in_use.assign((size_t) p.pairs, 0);
     p.want_host.assign((size_t) 2 * p.pairs, nullptr);
     p.want_done.assign((size_t) p.pairs, 0);
     p.want_job.assign((size_t) p.pairs, -1);
-    for (const ExpertLayer& el : m.pack().experts) p.blob_bytes.push_back(el.blob_bytes);
+    for (const ExpertLayer& el : m.pack().experts) {
+        p.blob_bytes.push_back(el.blob_bytes);
+        p.bus_slot = std::max<uint64_t>(p.bus_slot, (el.blob_bytes + 255) / 256 * 256);
+    }
     p.jobs.resize((size_t) p.pairs);
     p.job_of.assign((size_t) g.n_expert, -1);
     p.acts = (uint8_t*) platform::alloc_aligned((size_t) rows_cap * cpu::kNativeActBytes, 64);
@@ -594,6 +835,12 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         std::string why;
         p.pd = PeerDirect::make(tier, g, why);
         if (!p.pd) basalt::log::warn("basalt mistral5", "peer exchange through the host: %s", why.c_str());
+    }
+    // --exp expert-bus=1: part of the experts off the card over the bus, computed on the card (not beside a second card,
+    // whose device the doorbell's thread runs on)
+    if (core::exp_flag("expert-bus") > 0 && tier.peers().empty()) {
+        p.bus_on = true;
+        if (!p.open_bus(err)) return nullptr;
     }
     if (!p.place(nullptr, err) || cudaDeviceSynchronize() != cudaSuccess) {
         if (err.empty()) err = "mistral5: cannot write the expert tables";
@@ -654,11 +901,20 @@ void TierExperts::peer_send(int l, int rows, const float* x, const int32_t* ids,
 void TierExperts::ring(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream) {
     Impl& p = *impl_;
     moe_ring(ids, rows, p.k, tab(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream, false,
-             p.direct_on && l < p.pd->layers() ? p.pd->link(l).has : nullptr);
+             p.direct_on && l < p.pd->layers() ? p.pd->link(l).has : nullptr, p.bus_on ? p.wires.gate : nullptr);
     if (const cudaError_t ce = cudaMemcpyAsync(p.d_log + (size_t) l * p.pairs, ids, (size_t) rows * p.k * sizeof(int32_t),
                                                cudaMemcpyDeviceToDevice, stream);
         ce != cudaSuccess)
         p.fail(std::string("choice log copy: ") + cudaGetErrorString(ce));
+}
+
+bool TierExperts::bus() const { return impl_->bus_on; }
+
+void TierExperts::bus_pass(int rows, const void* exq, void* scratch, float* out, cudaStream_t stream) {
+    Impl& p = *impl_;
+    moe_bus_take(p.wires, p.bell_dev, stream);
+    kernels::native_expert_grouped(p.layout, p.wires.ptr, p.wires.start, p.wires.n_groups, p.wires.dst, p.wires.tok, kBusSlots,
+                                   (int64_t) rows * p.k, exq, scratch, out, stream, kBusSlots / 2);
 }
 
 bool TierExperts::peer() const { return impl_->tier->peer() != nullptr; }
@@ -678,7 +934,7 @@ void TierExperts::merge(int l, int rows, const int32_t* ids, float* out, cudaStr
                         size_t warm_bytes) {
     Impl& p = *impl_;
     moe_merge(ids, rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes,
-              p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{});
+              p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{}, p.bus_on ? p.bus_pair_dev : nullptr);
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(stream, &cs);   // a captured window records the event as its own node
     if (const cudaError_t ce = cudaEventRecordWithFlags(p.done_ev[(size_t) l], stream,

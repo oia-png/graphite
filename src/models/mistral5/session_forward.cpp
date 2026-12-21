@@ -370,6 +370,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                     const bk::PdlScope pdl(true, true);
                     decode_own(w, b.moe, rows);
                 }
+                if (m_.experts()->bus()) {   // the experts the host copied to the card, once they land (plain launches)
+                    const bk::PdlScope plain(false);
+                    m_.experts()->bus_pass(rows, w.exq, w.ex_scr, w.ex_rows, stream_);
+                }
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
             } else {

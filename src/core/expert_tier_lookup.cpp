@@ -419,13 +419,19 @@ void ExpertTier::finish_cpu() {
     }
 }
 
-int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes) const {
+int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes, const int32_t* skip,
+                                int n_skip) const {
     int32_t slot = -1;
     best = ~0ull;
     uint16_t best_looks = 0;
     uint64_t best_cap = ~0ull;
     bool best_empty = false;
     const size_t base = (size_t) layer * n_expert_;
+    const auto skipped = [&](int32_t o) {
+        for (int i = 0; i < n_skip; ++i)
+            if (skip[i] == o) return true;
+        return false;
+    };
     auto scan = [&](int64_t lo, int64_t n) {
         for (int64_t s = lo; s < lo + n; ++s) {
             if (busy_[(size_t) s]) continue;
@@ -433,6 +439,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             if (need_bytes > 0 && cap < need_bytes) continue;
             const int32_t o = owner_[(size_t) s];
             const bool empty = o < 0;
+            if (!empty && skip && skipped(o)) continue;
             const uint64_t st = empty ? 0 : stamp_[base + o];
             if (!looks_.empty()) {   // by use: an empty slot first (tightest fit), and an expert this very lookup uses stays
                 if (!empty && st == tick_) continue;
@@ -549,6 +556,44 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     cudaEventRecord(events_[(size_t) ev], stream);
     pending_.push_back({layer, e, slot, ev, home ? o : -1, place});
     return slot;
+}
+
+const uint8_t* ExpertTier::claim_now(int layer, int e, const uint8_t* src, uint8_t* stage, cudaStream_t stream,
+                                     const int32_t* in_use, int n_use) {
+    if (s_.diag_tier_frozen || tier_failed_ || !src) return nullptr;
+    const size_t idx = (size_t) layer * n_expert_ + (size_t) e;
+    if (res_[idx] >= 0) return slot_ptr(res_[idx]);   // landed since the window's tables were written (they say off the card)
+    if (claims_ >= claim_cap_ || free_events_.empty()) return nullptr;
+    const int64_t lo = homes_.main == 0 ? base_lo_[(size_t) layer] : 0, n = homes_.main == 0 ? live_n(layer) : 0;
+    const auto owns_e = [&](int64_t s0, int64_t count) {
+        for (int64_t s = s0; s < s0 + count; ++s)
+            if (owner_[(size_t) s] == e) return true;
+        return false;
+    };
+    if (owns_e(lo, n) || (ext_per_layer_ && owns_e(base_slots() + (int64_t) layer * ext_per_layer_, ext_per_layer_)))
+        return nullptr;   // a copy of it is under way
+    uint64_t best = ~0ull;
+    const uint64_t bytes = blob_bytes_at(layer, e);
+    const int32_t slot = oldest_slot(layer, /*homes_too=*/false, best, bytes, in_use, n_use);
+    if (slot < 0) return nullptr;
+    if (stage) {
+        std::memcpy(stage, src, bytes);
+        src = stage;
+    }
+    const int32_t o = owner_[(size_t) slot];
+    if (o >= 0) res_[(size_t) layer * n_expert_ + o] = -1;
+    owner_[(size_t) slot] = e;
+    busy_[(size_t) slot] = 1;
+    stamp_[idx] = tick_;
+    uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
+    const int ev = free_events_.back();
+    free_events_.pop_back();
+    ++claims_;
+    ++claimed_now_;
+    cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream);
+    cudaEventRecord(events_[(size_t) ev], stream);
+    pending_.push_back({layer, e, slot, ev, -1, -1});
+    return dst;
 }
 
 void ExpertTier::mark_gap(cudaStream_t main) {

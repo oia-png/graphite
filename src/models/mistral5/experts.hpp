@@ -22,6 +22,11 @@ class Mistral5Model;
 /// (moe_merge) takes once the ticket is done. A layer without such a pair neither rings nor waits; with every expert on the
 /// card (off_card() false) the windows hold no hand-off at all.
 ///
+/// With the bus on (--exp expert-bus=1), the doorbell's host sends part of a layer's experts in RAM places over the bus
+/// into card slots, as many as the measured split gives (the bus and the pool finishing about together), and the card
+/// computes them on the side stream once they land (bus_pass); the pool computes the rest, and the merge leaves the bus's
+/// pairs.
+///
 /// When the tier's visits read the file experts (ExpertTier::visit_reads), an expert only the file holds has no host bytes
 /// in the tables: the visit reads it into a RAM place (ExpertTier::read_visit) while the pool computes the layer's RAM
 /// experts, and the pool computes it from there once the read lands. Nothing reads the file through a mapping.
@@ -60,6 +65,12 @@ public:
     bool peer() const;
     void ring_peer(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream);
     void merge_peer(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream);
+    /// Whether the doorbell sends part of the experts off the card over the bus (--exp expert-bus=1; bus_pass computes them).
+    bool bus() const;
+    /// After the card's own pairs of the layer that just rang, on the same stream: once the host's bus copies of the layer
+    /// landed, the card computes their pairs from `exq` (the rows' q8_1 codes) into `out` (row r * k + slot), with the grouped
+    /// kernel's `scratch`. A plain launch (no programmatic dependence on the kernels before it).
+    void bus_pass(int rows, const void* exq, void* scratch, float* out, cudaStream_t stream);
     /// After the card's own pairs: the host's rows of layer l into `out` (row r * k + slot); then the layer's event. While
     /// it waits on the host, `warm_bytes` at `warm` (the next weights the window reads) come into L2.
     void merge(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream, const void* warm = nullptr,

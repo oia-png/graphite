@@ -77,6 +77,34 @@ struct MoeBell {
     uint32_t abort;
 };
 constexpr int kMoePairs = kRows * 16;   ///< a session window's (row, slot) pairs at most (a batch window's: rows x 16)
+constexpr int kBusSlots = 16;           ///< card slots a layer's bus copies land in at most
+
+/// The experts of a layer that the card computes from bus copies, as the doorbell's host chose them (mapped host memory,
+/// written before `decided`): `groups` copies, group g's blob at the card address ptr[g] and its entries
+/// [start[g], start[g + 1]) writing pair dst[i] from row tok[i] (in the wires below); pair[p] is 1 where the bus computes
+/// pair p, so the merge leaves that pair's row.
+struct MoeBusPlan {
+    alignas(64) uint32_t decided;   ///< the ticket of the plan
+    uint32_t groups;
+    uint32_t entries;
+};
+/// What the bus pass reads and writes: the plan's arrays (mapped, device addresses), the words that gate it and the grouped
+/// kernel's plan on the card.
+struct MoeBusWires {
+    uint32_t* gate = nullptr;                  ///< device: the layer's ticket once its ring went out, 0 when it did not ring
+    const MoeBusPlan* plan = nullptr;
+    const unsigned long long* h_ptr = nullptr; ///< [kBusSlots]
+    const int32_t* h_start = nullptr;          ///< [kBusSlots + 1]
+    const int32_t* h_dst = nullptr;            ///< [pairs]
+    const int32_t* h_tok = nullptr;            ///< [pairs]
+    const uint8_t* h_pair = nullptr;           ///< [pairs]
+    const uint32_t* landed = nullptr;          ///< device: the ticket whose copies landed last (written by the copies' stream)
+    unsigned long long* ptr = nullptr;         ///< device [kBusSlots]
+    int32_t* start = nullptr;                  ///< device [kBusSlots + 2]
+    int32_t* n_groups = nullptr;               ///< device [1]
+    int32_t* dst = nullptr;                    ///< device [pairs]
+    int32_t* tok = nullptr;                    ///< device [pairs]
+};
 constexpr int kPeerRows = 64;                ///< rows of a window the card-to-card exchange takes (wider windows use the host)
 constexpr int kPeerPairs = kPeerRows * 16;   ///< its (row, slot) pairs at most
 // ---- the peer card's experts without the host: flags and rows go card to card
@@ -125,16 +153,22 @@ void peer_return(const PeerChain& c, const float* out, float* rows, size_t bytes
 /// `peer_only`: the ring asks for the second card's pairs alone (a drafter's layer, whose table marks only those).
 /// With `peer_has` ([n_expert], non-zero: the peer card computes the expert, see PeerLink; not with `peer_only`) the pairs of
 /// those experts are neither rung nor published (their ids_m entries are -1): the host only sees the pairs the CPU computes.
+/// With `gate` (device) the ring leaves its ticket there, or 0 when the layer does not ring (the bus pass's gate).
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only = false,
-              const uint8_t* peer_has = nullptr);
+              const uint8_t* peer_has = nullptr, uint32_t* gate = nullptr);
 /// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`; with
 /// `link` (link.has non-null) a pair the peer card computes takes its row from link.rows instead (the peer's flag has been
 /// waited for by peer_wait, which the caller launches first). With
 /// `warm`, while some pair waits on the host, more blocks pull `warm_bytes` from `warm` into L2 (the next weights to read).
+/// With `bus_pair` (mapped [pairs], read once the ticket is done) a pair the bus pass computes keeps its row.
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
-               size_t warm_bytes = 0, const PeerLink& link = PeerLink{});
+               size_t warm_bytes = 0, const PeerLink& link = PeerLink{}, const uint8_t* bus_pair = nullptr);
+/// The bus pass's plan for the layer whose ring left `w.gate`: once the host decided (plan->decided is the ticket) and,
+/// when it chose any copies, once they landed (`landed` is the ticket), the plan goes to the card's arrays for
+/// native_expert_grouped; a layer that did not ring, or an aborted bell, plans no group.
+void moe_bus_take(const MoeBusWires& w, MoeBell* bell, void* stream);
 
 // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
 
