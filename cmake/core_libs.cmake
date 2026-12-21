@@ -23,6 +23,12 @@ target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
 # linker error ("unresolved external symbol cudaGraphInstantiate") names the function rather than the cause.
 target_link_libraries(core PUBLIC model_file artifact platform warnings ${_gpu_runtime_target})
+# the route tap's writer and reader (--diag-route-tap; basalt-route-eval reads what it writes), host code only
+find_package(Threads REQUIRED)
+add_library(route_tap STATIC src/core/route_tap.cpp)
+target_include_directories(route_tap PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(route_tap PUBLIC Threads::Threads PRIVATE warnings)
+target_link_libraries(core PUBLIC route_tap)
 
 add_executable(basalt-device src/models/qwen4exp/plan/device_main.cpp)
 target_link_libraries(basalt-device PRIVATE core)

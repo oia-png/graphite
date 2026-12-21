@@ -6,6 +6,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/route_tap.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -33,6 +34,7 @@
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <mutex>
 #include <string>
 
@@ -120,6 +122,7 @@ Verifier::~Verifier() {
     for (cudaStream_t q : qs_)
         if (q) cudaStreamSynchronize(q);
     dm_free();
+    tap_free();
     for (auto& e : exec_)
         if (e) cudaGraphExecDestroy(e);
     for (auto& e : exec_nr_)
@@ -589,10 +592,89 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         }
     }
     if (!dm_init(err)) return false;
+    if (!tap_open(err)) return false;
     basalt::log::info("basalt verify", "window up to %d tokens, %.1f MiB of device buffers%s", max_t,
                  (double) arena_b / 1048576.0,
                  all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : "");
     return true;
+}
+
+
+// --diag-route-tap: the stage that runs every layer copies each layer's router input and choice out of its windows
+// (record_layer.cpp) and hands them to the process's one tap at the window's end (run_end); the routers go out once here.
+bool Verifier::tap_open(std::string& err) {
+    const std::string& dir = diagnostics().route_tap;
+    if (dir.empty() || tap_ != nullptr) return true;
+    const ModelGeometry& g = *g_;
+    if (g.dense() || g.n_expert <= 0) return true;
+    if (lb_ != 0 || le_ != g.n_layers) {
+        basalt::log::warn("basalt verify", "--diag-route-tap: this stage runs layers %lld-%lld; the tap takes a stage of every layer",
+                          (long long) lb_, (long long) le_ - 1);
+        return true;
+    }
+    RouteTap* tap = RouteTap::claim();
+    if (tap == nullptr) return true;   // another verifier of this engine holds it
+    const int64_t L = g.n_layers, N = g.n_embd, K = ss_->k, NE = g.n_expert, MT = max_t_;
+    bool ok = cudaHostAlloc((void**) &tap_x_, (size_t) (L * MT * N) * sizeof(float), cudaHostAllocDefault) == cudaSuccess &&
+              cudaHostAlloc((void**) &tap_ids_, (size_t) (L * MT * K) * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess &&
+              cudaHostAlloc((void**) &tap_res_, (size_t) (L * NE) * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess;
+    if (!ok) {
+        cudaGetLastError();
+        tap->release();
+        tap_free();
+        err = "--diag-route-tap: the tap's pinned buffers could not be allocated";
+        return false;
+    }
+    std::memset(tap_res_, 0xff, (size_t) (L * NE) * sizeof(int32_t));
+    // the routers: BF16 [n_expert][n_embd] on the card (ffn_gate_inp.weight, ne0 = n_embd)
+    std::vector<uint16_t> routers((size_t) (L * NE * N));
+    for (int64_t l = 0; l < L && ok; ++l) {
+        const WeightRef* w = LayerView(*wt_, l).get("ffn_gate_inp.weight");
+        const uint64_t bytes = (uint64_t) (NE * N) * sizeof(uint16_t);
+        ok = w != nullptr && w->data != nullptr && w->kind == WeightKind::Bf16InF32 && w->bytes == bytes && w->ne0 == N &&
+             basalt::core::device_copy(routers.data() + (size_t) (l * NE * N), w->data, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+    }
+    if (!ok) {
+        cudaGetLastError();
+        tap->release();
+        tap_free();
+        err = "--diag-route-tap: a layer's router is not the BF16 [n_expert][n_embd] the tap reads";
+        return false;
+    }
+    RouteTap::Spec s;
+    s.dir = dir;
+    s.model = "qwen4exp " + std::to_string(L) + "x" + std::to_string(NE) + " top-" + std::to_string(K);
+    s.visits = (int) L;
+    s.n_in = (int) N;
+    s.n_expert = (int) NE;
+    s.top_k = (int) K;
+    s.gate = RouteGate::Softmax;
+    s.renorm = g.norm_topk;
+    s.blob_bytes.assign((size_t) L, (uint64_t) hits_.blob);
+    if (!tap->open(s, routers.data(), nullptr, err)) {
+        tap->release();
+        tap_free();
+        err = "--diag-route-tap: " + err;
+        return false;
+    }
+    tap_ = tap;
+    basalt::log::info("basalt verify", "route tap on: %s (%lld layers x %lld experts, %.0f KiB a row)", dir.c_str(),
+                      (long long) L, (long long) NE,
+                      (double) (32 + L * N * 4 + L * K * 4 + L * ((NE + 7) / 8)) / 1024.0);
+    return true;
+}
+
+void Verifier::tap_free() {
+    if (tap_ != nullptr) {
+        tap_->release();
+        tap_ = nullptr;
+    }
+    if (tap_x_) cudaFreeHost(tap_x_);
+    if (tap_ids_) cudaFreeHost(tap_ids_);
+    if (tap_res_) cudaFreeHost(tap_res_);
+    tap_x_ = nullptr;
+    tap_ids_ = nullptr;
+    tap_res_ = nullptr;
 }
 
 }  // namespace basalt::core

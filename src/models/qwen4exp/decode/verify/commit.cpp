@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "basalt/core/route_tap.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/diag.hpp"
@@ -243,6 +244,7 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
     if (!commit_flush(err)) return false;
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
+    if (tap_ != nullptr) tap_->keep(n_keep);   // --diag-route-tap: the window's kept rows (once a window)
     const bool go_recorded = go_recorded_ && (parts & 1);
     if (parts & 1) go_recorded_ = false;
     if (early_ && (parts & 1)) {   // the device side went out behind the window (commit_early)

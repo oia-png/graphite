@@ -228,6 +228,8 @@
 "  --decode-timing      decode windows, host phases, adaptive swap bytes and the time to the\n"
 "                       first token by phase (serve path)\n"
 "  --draft-log FILE     one line per decode window for draft-policy study\n"
+"  --diag-route-tap DIR route tap: every decode window's MoE router inputs and choices, and the card\n"
+"                       residency they met, written to DIR for basalt-route-eval (expert lookahead)\n"
 "  --reproducible       decisions use fixed costs instead of measured times, so greedy requests replayed\n"
 "                       one at a time repeat their text and expert placement (benchmarks)\n"
 "  --force-zero-doorbell  TEST: every decode window on the zero-doorbell graph; the routed\n"
