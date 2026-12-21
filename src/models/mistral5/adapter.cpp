@@ -1,7 +1,9 @@
 // Mistral 5 adapter: registers the architecture, validates and describes the file from its `mistral5.*` metadata, and
 // loads the pack into a Mistral5Model.
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/window_segs.hpp"
+#include "basalt/log.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/program/options.hpp"
@@ -74,8 +76,16 @@ public:
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
-    // --draft-vocab: the MTP head's tokens
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
+    // --draft-vocab: the MTP head's tokens; --exp: experiment gates (core::exp_flag)
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args, program::CommonOptions&,
+                    int& code) const override {
+        if (row.id == model::Flag::exp) {
+            if (std::string err; !core::parse_exp(args.next(row.name), err)) {
+                basalt::log::error("basalt mistral5", "%s", err.c_str());
+                code = 2;
+            }
+            return true;
+        }
         if (row.id != model::Flag::draft_vocab) return false;
         draft_vocab_file() = value.text;
         return true;
