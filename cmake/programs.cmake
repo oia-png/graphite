@@ -160,6 +160,17 @@ add_library(basalt_bench_objects OBJECT src/program/bench_main.cpp src/program/b
 add_executable(basalt-bench)
 target_link_libraries(basalt-bench PRIVATE basalt_bench_objects)
 basalt_ship_to_bin(basalt-bench)
+# the expert lookahead's measurements (docs/design/expert-lookahead.md): the route tap's evaluator and the drive's bench,
+# CPU programs beside the engine
+add_executable(basalt-route-eval src/program/route_eval_main.cpp)
+target_link_libraries(basalt-route-eval PRIVATE route_tap warnings)
+basalt_ship_to_bin(basalt-route-eval)
+basalt_embed_manifest(basalt-route-eval)
+add_executable(basalt-io-bench src/program/io_bench_main.cpp)
+target_include_directories(basalt-io-bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(basalt-io-bench PRIVATE platform warnings)
+basalt_ship_to_bin(basalt-io-bench)
+basalt_embed_manifest(basalt-io-bench)
 # the image encoder sidecar, bin/basalt-vision (its own project, built with this one)
 add_subdirectory(tools/vision)
 if(BASALT_MODEL_QWEN4EXP)
