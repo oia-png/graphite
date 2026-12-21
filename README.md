@@ -18,7 +18,13 @@ DDR5. The server speaks the OpenAI and Anthropic APIs, as Basalt's does. Basalt'
 - **A dense decoder family**: Llama, Qwen2 and Qwen3 GGUF models ([families](docs/design/families.md)), with prompt lookup
   drafts, a small model drafting for a big one (`--draft-model`), a Markov table of the model's own text
   (`--draft-table`, built in C++), batched slots, and a far tier for long contexts (older pages coded on the card, the
-  magnifier bringing the needed ones back exact).
+  magnifier bringing the needed ones back exact). Qwen3-8B with its Qwen3-0.6B draft model fits the 8 GB card: free
+  memory is read through NVML (the driver's own figure overstates it on Windows) and the prompt chunk is sized from it.
+- **The tile format for GGUF weights** (Q4_K, Q6_K): at load the dense decoder lays the layers' matrices out for the
+  tensor cores' 8-bit integer `mma`, moving the GGUF's own numbers without requantizing them
+  ([design](docs/design/tile-format.md)). A verify window of 8 drafts then costs about what one token does: Qwen3-8B
+  drafted by Qwen3-0.6B decodes about 11% faster than on llama.cpp's MMVQ kernels. On by default with `--draft-model`;
+  `--exp tile_gemm=1` or `=0` forces it.
 - **A native C++ server** (`basalt serve MODEL` or a config file), the default; Basalt's Python front stays available
   with `--python` ([native front](docs/design/native-front.md)). Conversation lanes reuse the longest shared prefix.
 - **Resource control for a shared PC**: `--resident-budget-gib` is a ceiling, `--ram-mode fixed` plans the engine's RAM
@@ -42,9 +48,34 @@ alternating runs (one engine at a time).
 | Qwen4 1M: a 1,027,794-token read | - | 1,038 tok/s; 6 of 6 facts found, the deepest ~1M tokens back |
 | Qwen4: facts from earlier conversations, in a new one | - | 6 of 6 (also after a restart) |
 
-Dense decoders on the same card (greedy, answers identical with and without drafts): Qwen3-8B Q4_K_M drafted by
-Qwen3-0.6B 314-335 tok/s copying text, 77-78 on stories (61 without drafts); Qwen2.5-1.5B with prompt lookup 514 copying,
-168 on stories; Llama-3.2-3B 717 copying, 125 on stories.
+Dense decoders against llama.cpp b13145 (its CUDA build) on the same GGUF files: 40 prompts of mixed tasks, greedy, up
+to 300 new tokens each, one engine at a time on a cooled card, tok/s. With drafts: graphite's prompt lookup plus the
+draft model where there is one; llama.cpp's draft model (3 drafts, its default; 8 was slower) or its n-gram lookup.
+
+| model | graphite | llama.cpp | graphite with drafts | llama.cpp with drafts |
+| --- | --- | --- | --- | --- |
+| Qwen2.5-0.5B Q8_0 | 333 | 328 | 485 (lookup) | 345 (n-gram) |
+| Qwen2.5-1.5B Q8_0 | 156 | 153 | 184 (+ Qwen2.5-0.5B) | 107 (+ Qwen2.5-0.5B) |
+| Llama-3.2-1B Q8_0 | 210 | 197 | 237 (lookup) | 203 (n-gram) |
+| Llama-3.2-3B Q4_K_M | 132 | 134 | 137 (+ Llama-3.2-1B, tiles) | 99 (+ Llama-3.2-1B) |
+| Qwen3-8B Q4_K_M | 63 | 62 | 99-102 (+ Qwen3-0.6B, tiles) | 56 (+ Qwen3-0.6B) |
+
+Prompt reads are within 10% of llama.cpp's on all five. Qwen3-8B with its draft model at a 4K context needs about 7 GiB
+of the card free: with a browser and other programs holding over a gigabyte of VRAM it does not start. With a draft model the tile format
+is on, whose sums run in another order than MMVQ's: drafted answers equal the tile path's plain answers, and a few
+greedy answers differ from plain decoding on MMVQ.
+
+## Limits
+
+- Measured on one machine: Windows 11, an RTX 5070 Laptop GPU (sm_120, 8 GB) and 32 GB of single-channel DDR5. Like
+  Basalt, graphite needs an NVIDIA Blackwell GPU; the Linux build follows Basalt's but is not tested here.
+- graphite is based on Basalt 0.7.0; Basalt's later releases are not merged yet.
+- The 1M configuration and the dense far tier keep one conversation at a time. On small dense models (1-3B) the far
+  tier's compressed pages lose facts the full cache keeps; Qwen3-8B and Qwen4 keep them.
+- The dense decoder family keeps an fp16 K/V cache; the tile format runs with one session.
+- The KVTC calibrator (the codec file for `--kv-archive-codec`) is not in this release: without it the archive keeps
+  Q4_0 pages, about 4.5 times the disk.
+- Basalt's own models (DeepSeek, GLM, Gemma and the others) run as in Basalt 0.7.0, through its Python front (`--python`).
 
 ## Build and run (Windows)
 
