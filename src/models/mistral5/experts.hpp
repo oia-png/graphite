@@ -22,6 +22,10 @@ class Mistral5Model;
 /// (moe_merge) takes once the ticket is done. A layer without such a pair neither rings nor waits; with every expert on the
 /// card (off_card() false) the windows hold no hand-off at all.
 ///
+/// When the tier's visits read the file experts (ExpertTier::visit_reads), an expert only the file holds has no host bytes
+/// in the tables: the visit reads it into a RAM place (ExpertTier::read_visit) while the pool computes the layer's RAM
+/// experts, and the pool computes it from there once the read lands. Nothing reads the file through a mapping.
+///
 /// The tables follow the placement a window late: a window's choices go through the tier's lookups and promotions once
 /// the next window is launched (issue_copies, on the host while that window runs), the promotions' copies go out behind
 /// each layer's experts in that window (after the layer's recorded event) and land before the one after it, so no copy

@@ -7,6 +7,7 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
@@ -486,6 +487,10 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    // --exp file-path=1: the doorbell's visits read their file experts into RAM places (A/B against the mapped file), with
+    // the file cache's floor still kept; =2 without it
+    s.visit_reads = core::exp_flag("file-path") >= 1;
+    s.diag_keep_cache_floor = core::exp_flag("file-path") < 2;
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
