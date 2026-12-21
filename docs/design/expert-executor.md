@@ -1,31 +1,60 @@
 # One expert executor in core
 
-Status: design, nothing built. Goal: every MoE model in Basalt runs its routed experts through one core executor that
-chooses, per expert and per window, between the card's copy, a bus copy to the card, the CPU pool and the file, with
-one policy. A model declares its routing and its expert formats; it no longer wires the tier itself. Driven by the
-user's target: a 95-125B MoE at 40 tok/s with 1M context on a 32 GB laptop with an 8 GB card and one RAM module.
+Status: the file path of the visits is written (core `ExpertTier::read_visit`, one pool of RAM places; Mistral 5 behind
+`--exp file-path=N`), not built or measured yet. The executor class is not built yet. Goal: every MoE model in Basalt runs its routed
+experts through one core executor that chooses, per expert and per window, between the card's copy, a bus copy to the
+card, the CPU pool and the file, with one policy. A model declares its routing and its expert formats; it no longer
+wires the tier itself. Driven by the user's target: a 95-125B MoE at 40 tok/s with 1M context on a 32 GB laptop with an
+8 GB card and one RAM module.
 
 ## Today
 
-- Core already has the pieces: `ExpertTier::lookup` (where each expert is), `fetch` (bus copies to card slots, with an
-  adaptive share between bus and CPU, `bus_share_`), `start_cpu_window` / `finish_cpu` (the CPU pool), `promote` (copies
-  of experts a conversation keeps using), the peer card, the file tier through the OS cache or unbuffered reads.
+- Core has the pieces: `ExpertTier::lookup` (where each expert is), `fetch` (bus copies to card slots, with an adaptive
+  share between bus and CPU), `start_cpu_window` / `finish_cpu` (the CPU pool), `promote` (copies of experts a
+  conversation keeps using), `read_visit` (a visit's file experts into RAM places), the peer card, the file tier.
 - Each model glues them in its own session code, 200-600 lines each, and they differ:
-  - ERNIE 5.5, DeepSeek 4.1, GLM 5 Next and Hy4 Flash use lookup, fetch, CPU and promote from the host, layer by layer.
+  - ERNIE 5.5, DeepSeek 4.1, GLM 5 Next and Hy4 Flash use lookup, fetch, CPU and promote from the host, layer by layer;
+    a lookup reads its file experts into RAM places and the CPU computes them there.
   - Mistral 5 uses a doorbell: the card's graph rings a host thread per layer, and the pool computes everything that is
-    not on the card. There is no bus path: off-card experts are always computed by the CPU.
+    not on the card. The tier's lookups run a window late, on the serving thread while the next window runs.
   - Qwen4 has its own path.
 
-## Measured on Mistral 5 Nano (2026-12-21, warm and cold runs, no drafter)
+## Measured on Mistral 5 Nano
 
-- Per token: 280 expert lookups. The card copies serve 20-42% of them, the CPU pool computes the rest, and 8-17% of all
-  lookups come from the file.
-- The CPU pool reads 540-800 MB of expert weights a token at 6.8-12.4 GB/s. It takes about 40 ms of a 55 ms token
-  (warm) and 87 ms of a 96 ms token (cold). The card waits on it for 27-76 ms.
-- The card holds only 12-15 copies a layer (3%); the dense weights take 4.2 GiB of the 8 GB.
+- Per token: 280 expert lookups (28 layers, top-10 of 512). One MXFP4 blob is 3,342,336 bytes.
+- Bus (`basalt-bench --hardware`): RAM read 32.2 GB/s, PCIe 5.0 x8, pinned host-to-device 15.6 GB/s. The pool's reads
+  and the copy engine's reads share the one RAM module. SSD (`basalt-io-bench`, unbuffered, 2-4 blobs in flight):
+  3.7 GB/s on the freshly written pack.
+- Routing on healthy greedy text (2,458-row traces of looping answers gave 80% reuse and must not be used): 28-31% of a
+  token's experts were used by the token before; one more window row adds 6.4-7.2 distinct experts a layer. Hit
+  ceilings of a per-layer card cache of S slots, LRU / by use / oracle: 15 slots 34/38/54%, 30: 50/53/69%, 60: 67/69/81%.
+  The engine's promotions reach 12-30%, so admitting every miss is worth about ten points, not a jump.
+- Healthy decode (greedy, the drafter on, budget 10): 7.4-9.3 tok/s, 12-14% of lookups on the card.
+- RAM places (out of sample on the same trace): 118 places a layer with the card's copies duplicated in RAM send 19.9%
+  of lookups to the file (186 MB a token); 165 places and 15 exclusive card slots a layer, 12.1% (114 MB); the same
+  places as one LRU pool over all layers, 8.6% (81 MB).
+- Pinning on Windows: the RAM tier is pinned through host VMM up to min(host budget, (card free by NVML - 512 MiB) x
+  24). A start alone on the card pins about 9 GiB; a start beside another process holding the card pins nothing.
 
-So the bytes the CPU reads per token decide decode speed. Moving a share of them to the card over the bus, and moving
-it early, is the largest lever that keeps the output exact.
+## The file path of the visits (built)
+
+Today a doorbell visit computes a file expert from the mapped pack, by page faults inside the pool's threads (about
+1 GB/s), and the window-late lookup then reads the same expert again into a RAM place. With `visit_reads`:
+
+- The visit starts the reads of its file experts first (`read_visit`): each takes a free place, else the place of an
+  expert a card holds, else the least recently used place of any layer (the places are one pool), never one the visit
+  uses or a copy reads (a queued promotion, a copy under way). The reads go out at once, unbuffered.
+- The pool computes the visit's RAM experts meanwhile, then the file experts from their places once the reads land
+  (another round if the visit's experts held every place). Same bytes, same kernels: exact.
+- The lookups read nothing, so one owner writes the places; the visit drops the experts whose places it took from its
+  view (`visit_evicted`), and a later visit reads them again.
+- The experts section is not mapped (NTFS runs the unbuffered reads of a mapped file one at a time), and the file
+  cache keeps no floor beside the tier (at least 4 GiB before): that RAM goes to places.
+- Steps, each behind the A/B gate: 1 visit reads, each layer's own places, the floor kept; 2 without the floor; 3 one
+  pool of places; 4 the places of experts a card holds give way first.
+
+Not measured yet: no state of this path has been built. A decode fault comes first: on the models build Mistral's
+decode turns into NaN mid-answer (spec 0, automatic RAM budget), and no speed number counts until the text is clean.
 
 ## The executor
 
@@ -42,63 +71,41 @@ struct ExpertCall {            // one layer of one window
 };
 ```
 
-- `plan(call)`: lookup and placement for every distinct expert of the window:
-  - card copy;
-  - bus copy (pinned RAM expert, copied to a spare slot on the copy stream);
-  - CPU (RAM or file);
-  - peer.
-
-  The bus/CPU split comes from the measured rates (bytes per ms of the copy engine and of the pool, kept per regime as
-  `bus_share_` does today), so both finish at about the same time.
-- `launch(call)`: starts the copies, rings the CPU pool, and launches the card's own experts. The model's graph then
-  waits on one event per layer, and a second card pass computes the bus-copied experts when their copies land.
+- `plan(call)`: lookup and placement for every distinct expert of the window: card copy; bus copy (pinned RAM expert,
+  copied to a spare slot on the copy stream); CPU (RAM, or the file read into a place at the visit); peer.
+- `launch(call)`: starts the reads and copies, rings the CPU pool, and launches the card's own experts.
 - `finish(call)`: the merge point. Every pair's output is in `out`.
-- `learn(call, kept_rows)`: stamps, promotions, the uses that drive the bus/CPU split and the copy cache.
-- Two sync styles behind the same calls:
-  - **host-driven:** the host runs each layer, as ERNIE does today;
-  - **graph-driven:** the doorbell style, where the card's graph rings a host thread, as Mistral does today.
+- `learn(call, kept_rows)`: stamps, admissions, the uses that drive the bus/CPU split and the copy cache.
+- Two sync styles behind the same calls: **host-driven** (the host runs each layer, as ERNIE does today) and
+  **graph-driven** (the doorbell style, where the card's graph rings a host thread, as Mistral does today).
 
-  A model picks the style; the policy is the same.
+## Policy, in order of what it buys (healthy text)
 
-## Policy, in order of what it buys
-
-1. **Bus copies in decode (exact).** For each layer, the CPU share is split between the pool and the bus by measured
-   rates. The bus share uses spare slots: copies that serve this token and stay as cache entries. Mistral decode today
-   sends all of it to the CPU.
-2. **Lookahead copies (exact).** One layer ahead, the next layer's router is applied to the current router input (the
-   expert-lookahead tap and tools, `docs/design/expert-lookahead.md`). The predicted experts that are in pinned RAM are
-   copied to spare slots while this layer runs. A wrong guess costs only bus time. Only the share of the bus the current
-   layer does not need is used.
-3. **Copy cache policy.** The 12-15 slots a layer keep the experts with the most recent gate mass, as APRO-MoE's
-   importance signal does, and the hit ceiling for a given slot count is measured from a routing trace before tuning.
-4. **Drafter windows that never cost more than they return (exact).**
-   - The window policy is given the executor's measured price of one more row.
-   - The executor may drop draft rows from the off-card work at any layer. Every row from the first dropped one on is
-     rejected, so the kept rows are unchanged.
-   - The drafter's own VRAM (MTP weights, three copies a layer on Mistral) is returned to the copy cache when drafting
-     stops paying.
-5. **File tier.** Reads that the lookahead predicts are issued one layer early; cold experts go unbuffered.
+1. **The file path (exact):** file experts read once, around the cache, into places of one pool; the card's experts'
+   places reused. At about 81 MB a token and 3.5 GB/s the drive takes about 23 ms a token instead of about 170.
+2. **Bus copies in decode (exact):** then the token is bound by the pool's RAM experts (about 530 MB a token at
+   16 GB/s, 33 ms); part of them goes over the bus to spare card slots and the card computes them in the same window.
+3. **Lookahead for file experts (exact):** the next layer's router on this layer's input predicts its experts; the
+   predicted file experts are read a layer early (`docs/design/expert-lookahead.md`).
+4. **Admission:** every expert the pool computes is copied to the card for the next window (about ten points of
+   hits at 15 slots).
+5. **Drafter windows:** a row costs 6-7 new experts a layer, so the window policy must choose width 1 when rows cost
+   this much.
 
 ## Steps and gates
 
-- **S0:** measure the bus: `basalt-bench --hardware` (pinned host-to-device copy speed and PCIe link). Write a Mistral
-  routing trace (the expert-lookahead tap gets a Mistral hook). From it, compute the hit ceiling of 15 slots a layer
-  under LRU, gate-mass and oracle (Belady) caching.
-- **S1, prototype on Mistral (bus copies only):** in the doorbell thread, send part of the off-card experts through
-  `ExpertTier::fetch` into spare slots, and add a second card pass after the copies land.
-  - Measure: tok/s, CPU pool ms per token, GPU share of lookups, with the alternating A/B (`basalt\mistral_ab.ps1`).
-  - Gate: at least +20% warm decode.
-- **S2, lift into core:** `ExpertExecutor` with both sync styles. Mistral moves onto it, then ERNIE, where the host-driven
-  style already matches. The outputs must stay bit-identical to today's on each moved model (the existing parity tests,
-  plus greedy decode on the bench fixtures).
-- **S3:** lookahead copies (policy 2), measured the same way.
-- **S4:** drafter windows with the row price and truncation (policy 4).
-- **S5:** copy cache by gate mass (policy 3), if S0 shows headroom over today's promotions.
+- **S0:** done (above).
+- **S1, the file path:** built; gate: greedy text identical at a fixed placement (exactness traces at
+  `--diag-tier-ram 120 --diag-tier-vram 12 --diag-tier-frozen`), and faster decode on healthy greedy text at the
+  default budget and at `--resident-budget-gib 11`. Then it becomes Mistral's default and the old path goes.
+- **S2:** exclusive card slots with a card-to-host copy when an expert leaves the card, if experts the card dropped
+  are read again often.
+- **S3:** lookahead for file experts; **S4:** bus copies; **S5:** admission; **S6:** the executor class, Mistral then
+  ERNIE moved onto it (bit-identical greedy traces at a frozen tier).
 
 ## Open questions
 
-- PCIe link of this laptop's card and the pinned copy rate (S0). The S1 gate assumes about 20 GB/s.
-- Copies compete with the card's own memory traffic. The dense weights are 4.2 GiB a token. The copy engine is separate,
-  but the card's memory is shared.
-- On Windows only part of the RAM tier is pinned (the host VMM cap, about 9 GiB here). Experts in unpinned layers cannot
-  be bus-copied without staging, so the pinned share should go to the layers whose experts miss most.
+- Copies compete with the card's own memory traffic (dense weights 4.2 GiB a token); the copy engine is separate.
+- Only about 9 GiB of the RAM tier is pinned on Windows: places in pageable spans are copied to the card through the
+  driver's staging. Places of experts likely to go to the card should be the pinned ones.
+- The slots a prompt lends are not given back in decode (`takes back 0.00 of its 0.18 GiB lent`).
