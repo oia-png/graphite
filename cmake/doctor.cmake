@@ -20,9 +20,12 @@ if(BUILD_TESTING)
   # Python half (the interpreter `basalt serve` would use) names the path with its fix; the exit code is 1.
   basalt_cpu_test(NAME doctor_missing_model_test COMMAND basalt doctor --model ${CMAKE_BINARY_DIR}/no-such.basalt)
   set_tests_properties(doctor_missing_model_test PROPERTIES WILL_FAIL ON)
-  basalt_cpu_test(NAME doctor_missing_model_line_test COMMAND basalt doctor --model ${CMAKE_BINARY_DIR}/no-such.basalt)
-  set_tests_properties(doctor_missing_model_line_test PROPERTIES PASS_REGULAR_EXPRESSION
-    "basalt doctor: error: model: file not found: [^\n]*no-such\\.basalt \\(--model\\): give the path of an existing \\.basalt model file")
+  # the line is the Python half's (serve/doctor.py): only where the build makes its environment (cmake/python_env.cmake)
+  if(BASALT_PYTHON_ENV)
+    basalt_cpu_test(NAME doctor_missing_model_line_test COMMAND basalt doctor --model ${CMAKE_BINARY_DIR}/no-such.basalt)
+    set_tests_properties(doctor_missing_model_line_test PROPERTIES PASS_REGULAR_EXPRESSION
+      "basalt doctor: error: model: file not found: [^\n]*no-such\\.basalt \\(--model\\): give the path of an existing \\.basalt model file")
+  endif()
 
   # A source build finds the cuBLAS of the toolkit it was built with through its RUNPATH (cmake/cublas.cmake): the
   # program carries the folder, and doctor loads cuBLAS from it with LD_LIBRARY_PATH unset and the loader's cache off
