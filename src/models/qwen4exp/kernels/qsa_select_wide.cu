@@ -7,6 +7,7 @@
 // decode's few the warp kernel.
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "idx_key.cuh"
+#include "basalt/kernels/kv_blocks.cuh"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
@@ -46,7 +47,8 @@ __global__ void __launch_bounds__(WARPS * 32) block_scores_wide_kernel(const __h
                                                                        const __half* __restrict__ dead,
                                                                        const float* __restrict__ q_idx,
                                                                        const int32_t* __restrict__ steps,
-                                                                       int64_t max_blocks, float* __restrict__ out) {
+                                                                       int64_t max_blocks, float* __restrict__ out,
+                                                                       const int32_t* __restrict__ blocks) {
     const int64_t qi = blockIdx.y;
     const int32_t* st = steps + qi * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
@@ -56,7 +58,7 @@ __global__ void __launch_bounds__(WARPS * 32) block_scores_wide_kernel(const __h
     float score = score_block(b == n_bid ? dead : pooled + b * ps, q_idx + qi * HEADS * W, lane);
     if (lane == 0) {
         if (b == n_bid && n_kv % R != 0) score += 1e9f;
-        out[qi * max_blocks + b] = score;
+        out[qi * max_blocks + b] = b < n_bid ? kv_block_score(blocks, b, score) : score;
     }
 }
 
@@ -78,7 +80,7 @@ __global__ void __launch_bounds__(WARPS * 32) block_scores_seg_wide_kernel(QsaSe
         float score = score_block(b == n_bid ? sl.dead : sl.pooled + b * sl.pooled_stride, q_idx + (size_t) qi * HEADS * W, lane);
         if (lane == 0) {
             if (b == n_bid && n_kv % R != 0) score += 1e9f;
-            out[(size_t) qi * max_blocks + b] = score;
+            out[(size_t) qi * max_blocks + b] = b < n_bid ? kv_block_score(sl.tier_blocks, b, score) : score;
         }
     }
 }
@@ -110,7 +112,8 @@ __global__ void __launch_bounds__(128) block_scores_tc_wide_kernel(const __half*
                                                                    const float* __restrict__ q_idx,
                                                                    const int32_t* __restrict__ steps, int64_t nq,
                                                                    int64_t max_blocks, int64_t reach,
-                                                                   float* __restrict__ out) {
+                                                                   float* __restrict__ out,
+                                                                   const int32_t* __restrict__ blocks) {
     extern __shared__ __align__(16) float sm[];
     float* sQ = sm;                                   // [TCW_QT][TCW_QS]
     float* sK = sm + TCW_QT * TCW_QS;                 // [TCW_NB][TCW_KS]
@@ -187,7 +190,7 @@ __global__ void __launch_bounds__(128) block_scores_tc_wide_kernel(const __half*
                     const float d = acc[h][half * 2 + j];
                     score += d > 0.0f ? d : 0.0f;
                 }
-                out[qi * max_blocks + b] = score;
+                out[qi * max_blocks + b] = kv_block_score(blocks, b, score);
             }
         }
     }
@@ -228,7 +231,8 @@ __global__ void __launch_bounds__(128, 2) block_scores_h16_wide_kernel(const __h
                                                                        const float* __restrict__ q_idx,
                                                                        const int32_t* __restrict__ steps, int64_t nq,
                                                                        int64_t max_blocks, int64_t reach,
-                                                                       float* __restrict__ out) {
+                                                                       float* __restrict__ out,
+                                                                       const int32_t* __restrict__ blocks) {
     extern __shared__ __align__(16) __half smh[];
     __half* sQ = smh;                                  // [TCW_QT][H16_QS]
     __half* sK = smh + TCW_QT * H16_QS;                // [TCW_NB][H16_KS]
@@ -299,7 +303,7 @@ __global__ void __launch_bounds__(128, 2) block_scores_h16_wide_kernel(const __h
                     const float d = acc[h][half * 2 + j];
                     score += d > 0.0f ? d : 0.0f;
                 }
-                out[qi * max_blocks + b] = score;
+                out[qi * max_blocks + b] = kv_block_score(blocks, b, score);
             }
         }
     }
@@ -344,7 +348,8 @@ bool h16_wide_device_ok() {
 }  // namespace
 
 bool qsa_block_scores_h16_wide(const __half* pooled, int64_t pooled_stride, const __half* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                               int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
+                               int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                               const int32_t* blocks) {
     if (nq <= 0) return true;
     if (s.idx_dim != W || s.idx_n_head != HEADS || s.idx_block != R || nq > 65535 * TCW_QT || pooled_stride < W) return false;
     if (!h16_wide_device_ok()) return false;
@@ -352,7 +357,7 @@ bool qsa_block_scores_h16_wide(const __half* pooled, int64_t pooled_stride, cons
     const int64_t per = (int64_t) TCW_NB * TCW_ITER;
     const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + TCW_QT - 1) / TCW_QT));
     block_scores_h16_wide_kernel<<<grid, 128, H16_BYTES, (cudaStream_t) stream>>>(pooled, pooled_stride, q_idx, steps, nq,
-                                                                                  max_blocks, reach, scores);
+                                                                                  max_blocks, reach, scores, blocks);
     block_scores_wide_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_h16_wide: %s", cudaGetErrorString(e)); core::end_engine(1); }
@@ -360,7 +365,8 @@ bool qsa_block_scores_h16_wide(const __half* pooled, int64_t pooled_stride, cons
 }
 
 bool qsa_block_scores_tc_wide(const __half* pooled, int64_t pooled_stride, const __half* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                              int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
+                              int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                              const int32_t* blocks) {
     if (nq <= 0) return true;
     if (s.idx_dim != W || s.idx_n_head != HEADS || s.idx_block != R || nq > 65535 * TCW_QT || pooled_stride < W) return false;
     if (!tc_wide_device_ok()) return false;
@@ -368,7 +374,7 @@ bool qsa_block_scores_tc_wide(const __half* pooled, int64_t pooled_stride, const
     const int64_t per = (int64_t) TCW_NB * TCW_ITER;
     const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + TCW_QT - 1) / TCW_QT));
     block_scores_tc_wide_kernel<<<grid, 128, TCW_BYTES, (cudaStream_t) stream>>>(pooled, pooled_stride, q_idx, steps, nq,
-                                                                                 max_blocks, reach, scores);
+                                                                                 max_blocks, reach, scores, blocks);
     block_scores_wide_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_tc_wide: %s", cudaGetErrorString(e)); core::end_engine(1); }
@@ -376,7 +382,8 @@ bool qsa_block_scores_tc_wide(const __half* pooled, int64_t pooled_stride, const
 }
 
 void qsa_block_scores_wide(const __half* pooled, int64_t pooled_stride, const __half* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                           const int32_t* blocks) {
     if (nq <= 0) return;
     if (s.idx_dim != W || s.idx_n_head != HEADS || s.idx_block != R || nq > 65535) {
         basalt::log::error("basalt", "qsa_block_scores_wide: unsupported indexer geometry");
@@ -384,7 +391,7 @@ void qsa_block_scores_wide(const __half* pooled, int64_t pooled_stride, const __
     }
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const dim3 grid((unsigned) ((reach + WARPS - 1) / WARPS), (unsigned) nq);
-    block_scores_wide_kernel<<<grid, WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, pooled_stride, dead, q_idx, steps, max_blocks, scores);
+    block_scores_wide_kernel<<<grid, WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, pooled_stride, dead, q_idx, steps, max_blocks, scores, blocks);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_wide: %s", cudaGetErrorString(e)); core::end_engine(1); }
 }

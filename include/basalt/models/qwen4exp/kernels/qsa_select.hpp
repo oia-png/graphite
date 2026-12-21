@@ -30,26 +30,32 @@ void qsa_block_scores(const __half* pooled, int64_t pooled_stride, const __half*
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
                       int64_t active_blocks = -1,    ///< > 0 launches only this many blocks (the
                                                      ///< batch's largest n_bid + 1; not for a captured graph)
-                      bool skip_identity = false);   ///< nothing written when every query's selection is the identity
+                      bool skip_identity = false,    ///< nothing written when every query's selection is the identity
                                                      ///< (n_kv <= width: the top-k reads no score)
+                      const int32_t* blocks = nullptr);   ///< the K/V tiers' block table (kv_blocks.cuh): a hidden block
+                                                          ///< scores -inf; null: every block scored
 
 /// qsa_block_scores for a 256-wide indexer head (Qwen4-MoE): the same scores, a lane holding eight dimensions; qsa_block_scores
 /// and qsa_block_scores_seg call it for that geometry.
 void qsa_block_scores_wide(const __half* pooled, int64_t pooled_stride, const __half* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                           const int32_t* blocks = nullptr);
 /// qsa_block_scores_tc for the 256-wide head: the same 3xTF32 GEMM at K = 256 (qsa_select_wide.cu); qsa_block_scores_tc
 /// calls it for that geometry. False (nothing launched) when the card lacks TF32 MMA or the 99,072 bytes of shared memory.
 bool qsa_block_scores_tc_wide(const __half* pooled, int64_t pooled_stride, const __half* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                              int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+                              int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                              const int32_t* blocks = nullptr);
 /// The same scores in FP16 MMA (K = 256 as 16 steps of m16n8k16): six times fewer MMAs than 3xTF32, about 3 significant
 /// digits a value, so a near-tie can select another block. False (nothing launched) on another geometry or card.
 bool qsa_block_scores_h16_wide(const __half* pooled, int64_t pooled_stride, const __half* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                               int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+                               int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                               const int32_t* blocks = nullptr);
 
 /// The same scores on tensor cores (3xTF32, FP32-level accuracy but another summation order: not bitwise; the tail
 /// block n_bid is the warp kernel's arithmetic). For the prompt path; false (nothing launched) on another geometry.
 bool qsa_block_scores_tc(const __half* pooled, int64_t pooled_stride, const __half* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                         int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+                         int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                         const int32_t* blocks = nullptr);
 
 /// The same scores in BF16 MMA (adapted from NInfer's indexer scorer; the prompt path's): BF16 operands, FP32
 /// accumulation, so a near-tie can select differently from the FP32 scorers; the tail block n_bid is the warp kernel's
@@ -57,7 +63,8 @@ bool qsa_block_scores_tc(const __half* pooled, int64_t pooled_stride, const __ha
 /// Whether qsa_block_scores_bf16 runs on the current device for these shapes (it opts in its shared memory once per device).
 bool qsa_block_scores_bf16_ready(const QsaShapes& s);
 bool qsa_block_scores_bf16(const __half* pooled, int64_t pooled_stride, const __half* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                           const int32_t* blocks = nullptr);
 
 /// The prompt path's top-k as a partitioned radix select (adapted from NInfer's indexer select; qsa_topk_part.cu):
 /// the same ids as qsa_block_topk (block keys are unique: score order over the block index). Each 4096-block partition

@@ -12,7 +12,6 @@
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
-#include "basalt/models/qwen4exp/kernels/archive_mask.hpp"
 #include "basalt/models/qwen4exp/decode/magnifier.hpp"
 #include "basalt/models/qwen4exp/decode/kv_archive.hpp"
 #include "basalt/core/diag.hpp"
@@ -191,12 +190,13 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             sel_stride = cols;
         }
     }
-    // the K/V archive (magnifier.hpp): blocks older than the window are archived, the probe picks which come back
+    // the K/V tiers (core/kv_tiers): blocks older than the window are archived and hidden in the block table, which the
+    // scorers below read; the probe picks which come back
     std::string magnify_err;
-    const bool magnified = st.archive_bias != nullptr &&
-                      core::magnifier::probe(st, (int) qsa_index, run.pos0, run.pos0 + run.n, p0, T, m.q_idx, IDXQ, m.steps_dev,
-                                            m.steps_host.data(), m.sel_scores, m.sel_batch, m.max_blocks, m.cap, s,
-                                            m.cs, magnify_err);
+    if (st.tier_blocks != nullptr)
+        (void) core::magnifier::probe(st, (int) qsa_index, run.pos0, run.pos0 + run.n, p0, T, m.q_idx, IDXQ, m.steps_dev,
+                                      m.steps_host.data(), m.sel_scores, m.sel_batch, m.max_blocks, m.cap, s, m.cs,
+                                      magnify_err);
     if (!magnify_err.empty()) {
         err = magnify_err;
         return false;
@@ -211,10 +211,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         // the scores in BF16 MMA (NInfer's indexer scorer); a card without tensor cores keeps the FP32 scorers
         const bool bf_call = basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
                                                                     steps0, nb, sel_stride, s, m.sel_scores, m.cs,
-                                                                    active);
+                                                                    active, st.tier_blocks);
         if (!bf_call && !tp_tried) {
             tp_tried = true;
-            tp_ok = !tp_off && IDXD == 128 && tp_nbid + 1 >= tp::kMinBlocks &&
+            // (not under the K/V tiers: its candidate bands do not read the block table; the scorers below do)
+            tp_ok = !tp_off && IDXD == 128 && tp_nbid + 1 >= tp::kMinBlocks && st.tier_blocks == nullptr &&
                     basalt::kernels::qsa_two_pass_keys(st.idx_pooled, st.idx_pooled_stride, tp_nbid, m.sel_batch, sel_stride, m.attn,
                                                        tp_bytes, m.cs);
         }
@@ -228,16 +229,13 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         const bool h16_call = !bf_call && !tp_call && fp16_scores && IDXD == 256 &&
                               basalt::kernels::qsa_block_scores_h16_wide(st.idx_pooled, st.idx_pooled_stride, st.idx_dead,
                                                                          m.q_idx + t0 * IDXQ, steps0, nb, sel_stride, s,
-                                                                         m.sel_scores, m.cs, active);
+                                                                         m.sel_scores, m.cs, active, st.tier_blocks);
         if (!bf_call && !tp_call && !h16_call &&
             !basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
                                                                          steps0, nb, sel_stride, s, m.sel_scores,
-                                                                         m.cs, active))
+                                                                         m.cs, active, st.tier_blocks))
             basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
-                                              sel_stride, s, m.sel_scores, m.cs, active);
-        if (magnified)
-            basalt::kernels::archive_mask_scores(m.sel_scores, steps0, nb, sel_stride, st.archive_bias,
-                                              std::min(active, st.archive_bias_blocks), m.cs);
+                                              sel_stride, s, m.sel_scores, m.cs, active, false, st.tier_blocks);
         // the partitioned radix select (NInfer's) where m.attn is free (not the two-pass scores' scratch), at every
         // depth (the layout gives m.attn the room of its candidates); the same ids
         if (!(bf_call && basalt::kernels::qsa_block_topk_part(m.sel_scores, steps0, nb, sel_stride, m.cap, s,

@@ -6,11 +6,12 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/magnifier.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
-#include "basalt/models/qwen4exp/kernels/archive_mask.hpp"
+#include "basalt/kernels/kv_pages.hpp"
 #include "basalt/models/qwen4exp/kernels/kvtc.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/kv_blocks.cuh"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 
@@ -32,7 +33,7 @@
 namespace basalt::core::kv_archive {
 namespace {
 
-constexpr float kHidden = -1e30f;
+
 constexpr int64_t kBatch = 4096;          // pages per staging pass (raw pages)
 constexpr int64_t kMarginCells = 16384;   // ring pages past the window and the magnifier: the writes ahead
 constexpr int64_t kAheadCells = 1024;     // a decode window's pages are assigned this far ahead
@@ -50,8 +51,7 @@ struct Layer {
     basalt::kernels::KvPages pages;
     int64_t n_pages = 0;
     int32_t* table = nullptr;
-    float* bias = nullptr;
-    const float* heat_key = nullptr;
+    const void* heat_key = nullptr;    // the magnifier's heat of this layer (its page table)
     const float* cos_tab = nullptr;
     const float* sin_tab = nullptr;
     BlockRing ring;                    // which blocks hold a VRAM page
@@ -85,8 +85,7 @@ struct Archive {
     uint64_t buf_bytes = 0;
     cudaStream_t stream = nullptr;   // the archive's copies: its own stream (a device-wide wait could meet a stream that
                                      // waits for the host)
-    int32_t* h_table = nullptr;      // page-locked: the page table and bias uploads
-    float* h_bias = nullptr;
+    int32_t* h_table = nullptr;      // page-locked: the block table uploads
     int64_t h_cap = 0;
     // parts and the zone
     int idx_dim = 128, n_rot = 64;
@@ -120,12 +119,9 @@ bool staging(uint64_t rec, int64_t n_pages, std::string& err) {
     Archive& a = A();
     if (a.h_cap < n_pages) {
         if (a.h_table) cudaFreeHost(a.h_table);
-        if (a.h_bias) cudaFreeHost(a.h_bias);
         a.h_table = nullptr;
-        a.h_bias = nullptr;
         a.h_cap = 0;
-        if (cudaHostAlloc((void**) &a.h_table, (size_t) n_pages * 4, cudaHostAllocDefault) != cudaSuccess ||
-            cudaHostAlloc((void**) &a.h_bias, (size_t) n_pages * 4, cudaHostAllocDefault) != cudaSuccess) {
+        if (cudaHostAlloc((void**) &a.h_table, (size_t) n_pages * 4, cudaHostAllocDefault) != cudaSuccess) {
             (void) cudaGetLastError();
             err = "K/V archive: no page-locked RAM for the page tables";
             return false;
@@ -158,7 +154,7 @@ bool staging(uint64_t rec, int64_t n_pages, std::string& err) {
     return true;
 }
 
-// the page table and the bias of the touched blocks, from the host's view
+// the block table's touched entries, from the host's view: a resident block's page, a block without one hidden
 bool upload(Layer& L, std::string& err) {
     if (!L.ring.dirty()) return true;
     Archive& a = A();
@@ -169,12 +165,10 @@ bool upload(Layer& L, std::string& err) {
     }
     for (int64_t i = 0; i < n; ++i) {
         const int64_t b = lo + i;
-        a.h_table[(size_t) i] = (int32_t) (L.ring.table_page(b) * (int64_t) L.pages.mul);
-        a.h_bias[(size_t) i] = L.ring.resident(b) ? 0.0f : kHidden;   // a block without a page is hidden
+        a.h_table[(size_t) i] = L.ring.resident(b) ? (int32_t) (L.ring.page_of(b) * (int64_t) L.pages.mul)
+                                                   : basalt::kernels::kKvBlockHidden;
     }
     if (cudaMemcpyAsync(L.table + lo, a.h_table, (size_t) n * 4, cudaMemcpyHostToDevice, a.stream) != cudaSuccess ||
-        (L.bias && cudaMemcpyAsync(L.bias + lo, a.h_bias, (size_t) n * 4, cudaMemcpyHostToDevice, a.stream) !=
-                       cudaSuccess) ||
         cudaStreamSynchronize(a.stream) != cudaSuccess) {
         err = std::string("K/V archive: the page table could not be written: ") + cudaGetErrorString(cudaGetLastError());
         return false;
@@ -339,7 +333,6 @@ std::vector<Layer*> layers_of(SessionState& s) {
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
         const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
         if (Layer* L = find(st)) {
-            if (L->bias == nullptr) L->bias = st.archive_bias;
             out.push_back(L);
         }
     }
@@ -543,8 +536,7 @@ bool add_layer(const QsaState& st, const std::vector<std::pair<uint8_t*, uint64_
     if (!staging(L.pages.rec, n_pages, err)) return false;
     L.n_pages = n_pages;
     L.table = st.page_table;
-    L.bias = st.archive_bias;
-    L.heat_key = st.archive_bias;
+    L.heat_key = st.page_table;
     L.cos_tab = st.cos_tab;
     L.sin_tab = st.sin_tab;
     L.pooled = st.idx_pooled;
@@ -656,7 +648,6 @@ int64_t archived(const QsaState& st) { return find(st) ? A().arch_hi : 0; }
 bool magnify(const QsaState& st, const int32_t* blocks, int64_t n, std::string& err) {
     Layer* L = find(st);
     if (L == nullptr || n <= 0) return true;
-    if (L->bias == nullptr) L->bias = st.archive_bias;
     std::vector<uint8_t> want((size_t) L->n_pages, 0);
     std::vector<int32_t> miss;
     for (int64_t i = 0; i < n; ++i) {

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/kernels/kv_blocks.cuh"   // hidden blocks (the K/V tiers)
 #include "idx_key.cuh"   // the FP16 pooled keys
 
 #include <cuda_runtime.h>

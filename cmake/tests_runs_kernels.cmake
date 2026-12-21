@@ -663,6 +663,13 @@ add_executable(qsa_scores_parity tests/models/qwen4exp/kernels/qsa_scores_parity
 target_include_directories(qsa_scores_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_scores_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME qsa_scores_parity COMMAND qsa_scores_parity 20)
+
+# the block scorers with the K/V tiers' table: hidden blocks -inf, the rest and the ids as with no table and the blocks
+# masked on the host (synthetic, no model)
+add_executable(qsa_tier_select_parity tests/models/qwen4exp/kernels/qsa_tier_select_parity.cpp)
+target_include_directories(qsa_tier_select_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(qsa_tier_select_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME qsa_tier_select_parity COMMAND qsa_tier_select_parity)
 # the prompt path's block scores for the 256-wide indexer head on tensor cores against the warp kernel (GPU)
 add_executable(qsa_scores_tc_wide_parity tests/models/qwen4exp/kernels/qsa_scores_tc_wide_parity.cpp)
 target_include_directories(qsa_scores_tc_wide_parity PRIVATE ${_gpu_include_directories})

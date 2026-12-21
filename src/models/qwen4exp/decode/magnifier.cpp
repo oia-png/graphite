@@ -18,7 +18,7 @@
 namespace basalt::core::magnifier {
 namespace {
 
-// per layer (keyed by its bias buffer): the archived blocks' heat, the share of probe rows that wanted each block,
+// per layer (keyed by its page table): the archived blocks' heat, the share of probe rows that wanted each block,
 // decayed at every probe, so the blocks a question wanted stay while the turn's later parts (the assistant header, a
 // wrap-up the server inserts) add theirs
 struct Heat {
@@ -27,6 +27,7 @@ struct Heat {
     int64_t epoch = -1;     // the conversation it was chosen in (kv_archive::conversation_epoch)
     int64_t own_at = -1;    // the position the conversation's own archived blocks were last chosen at
     int64_t own_epoch = -1;
+    int64_t blocks = 0;     // the layer's capacity in blocks
 };
 // The memory zone (earlier conversations' blocks) is chosen at a conversation's first read, then every kZoneEvery
 // tokens read and at the last chunk of a read that long (its question), for reads of kZoneMinRead tokens or more: not at
@@ -41,12 +42,12 @@ constexpr int64_t kZoneEvery = 16384;
 constexpr int64_t kOwnEvery = 8192;
 constexpr int64_t kZoneMinRead = 64;
 
-std::unordered_map<const float*, Heat>& heats() {
-    static std::unordered_map<const float*, Heat> m;
+std::unordered_map<const void*, Heat>& heats() {
+    static std::unordered_map<const void*, Heat> m;
     return m;
 }
 
-Heat& heat_of(const float* key) { return heats()[key]; }
+Heat& heat_of(const void* key) { return heats()[key]; }
 
 // device staging of the probe rows (the prompt path is not captured: allocated on first use)
 struct Probe {
@@ -91,47 +92,35 @@ bool probe_alloc(int64_t rows, int64_t idxq, int64_t cap) {
 
 }  // namespace
 
-const std::vector<float>* heat(const float* key) {
+const std::vector<float>* heat(const void* key) {
     auto it = heats().find(key);
     return it == heats().end() || it->second.heat.empty() ? nullptr : &it->second.heat;
 }
 
 bool attach(QsaState& st, int64_t max_blocks) {
     if (!kv_archive::on() || max_blocks <= 0) return true;
-    if (cudaMalloc((void**) &st.archive_bias, (size_t) max_blocks * sizeof(float)) != cudaSuccess) {
-        st.archive_bias = nullptr;
-        return false;
-    }
-    st.archive_bias_blocks = max_blocks;
+    heat_of(st.page_table).blocks = max_blocks;
     // generous: an indexer query row is at most 4096 floats, a selection at most 8192 cells
-    if (!probe_alloc(kProbeRows, 4096, 8192)) return false;
-    return cudaMemset(st.archive_bias, 0, (size_t) max_blocks * sizeof(float)) == cudaSuccess;
+    return probe_alloc(kProbeRows, 4096, 8192);
 }
 
-void release(QsaState& st) {
-    if (st.archive_bias != nullptr) {
-        heats().erase(st.archive_bias);
-        cudaFree(st.archive_bias);
-    }
-    st.archive_bias = nullptr;
-    st.archive_bias_blocks = 0;
-}
+void release(QsaState& st) { heats().erase(st.page_table); }
 
 bool probe(const QsaState& st, int qsa_index, int64_t pos0, int64_t end, int64_t p0, int64_t T, const float* q_idx, int64_t idxq,
            const int32_t* steps_dev, const int32_t* steps_host, float* scratch, int64_t scratch_rows,
            int64_t max_blocks, int64_t cap, const basalt::kernels::QsaShapes& s, void* stream, std::string& err) {
     namespace k = basalt::kernels;
-    if (st.archive_bias == nullptr || T <= 0 || !kv_archive::on()) return false;
+    if (st.tier_blocks == nullptr || T <= 0 || !kv_archive::on()) return false;
     const cudaStream_t cs = (cudaStream_t) stream;
-    const int64_t nb = std::min(max_blocks, st.archive_bias_blocks);
+    Heat& H = heat_of(st.page_table);
+    const int64_t nb = std::min(max_blocks, H.blocks);
     const int64_t archive = kv_archive::archived(st);   // the conversation's blocks on disk, below the window
     const int64_t zone = kv_archive::zone_blocks();      // memory zone: blocks of earlier conversations
-    Heat& H = heat_of(st.archive_bias);
     if (archive <= zone && zone == 0) {
         H.heat.assign(H.heat.size(), 0.0f);
         return false;
     }
-    if ((int64_t) H.heat.size() != st.archive_bias_blocks) H.heat.assign((size_t) st.archive_bias_blocks, 0.0f);
+    if ((int64_t) H.heat.size() != H.blocks) H.heat.assign((size_t) H.blocks, 0.0f);
     // the probe rows: R rows `step` apart, ending at the chunk's last row
     const int64_t R = std::max<int64_t>(1, std::min({kProbeRows, T, scratch_rows}));
     const int64_t step = R > 1 ? std::max<int64_t>(1, (T - 1) / (R - 1)) : 1;

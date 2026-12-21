@@ -274,9 +274,9 @@ struct QsaState {
     int32_t* host_step = nullptr;    ///< (kStepCount,) pinned
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
     void* host_pinned = nullptr;     ///< pinned backing for `host` pools (kv_mode != 0)
-    /// The K/V archive (magnifier.hpp): (archive_bias_blocks,) added to the block scores before the top-k; null: off
-    float* archive_bias = nullptr;
-    int64_t archive_bias_blocks = 0;
+    /// The K/V tiers (core/kv_tiers): the block table the selection reads, a hidden block scoring -inf
+    /// (kernels/kv_blocks.cuh). Under --kv-window it is the page table itself; null: no tiers.
+    const int32_t* tier_blocks = nullptr;
 };
 
 /// The state's K/V format as the `kv_mode` codes of the attention kernels (`kernels/qsa_dec_attn_body_verify.inc`'s

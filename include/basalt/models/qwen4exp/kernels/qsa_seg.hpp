@@ -53,6 +53,7 @@ struct QsaSegSlot {
     int32_t pooled_stride = 0;                        ///< halves from a pooled row to the next
     uint8_t *k_q4 = nullptr, *v_q4 = nullptr;   ///< NVFP4 pools; the host copies travel in `host`
     bool kv_fp4 = false;                        ///< the pools hold NVFP4 (E2M1 + E4M3/16)
+    const int32_t* tier_blocks = nullptr;       ///< the K/V tiers' block table (kv_blocks.cuh), or null: no tiers
 
     QSA_SEG_HD QsaAttnPools pools() const {
         QsaAttnPools p;

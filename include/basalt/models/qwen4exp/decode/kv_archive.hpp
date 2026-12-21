@@ -2,7 +2,8 @@
 // ring of physical pages in VRAM (the newest `window` cells, the magnifier's blocks and a margin for the writes ahead);
 // the page table maps every logical block that is resident to its page. Blocks that leave the window are written to one
 // file per layer and give their page up when the ring needs it; the magnifier (magnifier.cpp) brings back the archived
-// blocks a prompt chunk wants. A block that is not resident has the score bias -1e30, so no query selects it.
+// blocks a prompt chunk wants. A block that is not resident is hidden in the block table (kv_blocks.cuh), which the
+// selection reads: no query selects it.
 //
 // Invariants per layer: blocks [0, archived) are on disk (resident or not: a resident one is a clean copy); blocks from
 // `archived` on are resident. One slot, one GPU, the elastic grouped K/V pools (qsa_state_init opens the group's range as
@@ -35,7 +36,7 @@ int64_t ring_pages();
 int64_t magnifier_blocks();
 
 /// qsa_state_init, for a layer whose pools live in the ring: the pool arrays (base, bytes per page), the page table's
-/// multiplier and length. The layer's score bias must be allocated (st.archive_bias).
+/// multiplier and length.
 bool add_layer(const QsaState& st, const std::vector<std::pair<uint8_t*, uint64_t>>& arrays, int64_t mul,
                int64_t n_pages, int idx_dim, int n_rot, std::string& err);
 
@@ -78,7 +79,7 @@ bool keep_conversation(SessionState& s, int64_t cells, const Drain& drain, std::
 /// the parts' blocks those rows want most are loaded into the zone.
 bool zone_probe(const QsaState& st, const float* q, int64_t R, const basalt::kernels::QsaShapes& s, std::string& err);
 /// The magnifier's choice for one layer (archived blocks, most wanted first): loads those not resident, in place of the
-/// least wanted resident archived blocks, and writes the layer's page table and bias. The caller's stream must be idle
+/// least wanted resident archived blocks, and writes the layer's block table. The caller's stream must be idle
 /// (no queued work may read this layer's pages).
 bool magnify(const QsaState& st, const int32_t* blocks, int64_t n, std::string& err);
 

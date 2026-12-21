@@ -15,7 +15,8 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const __
                                                                         const __half* __restrict__ dead,
                                                                         const float* __restrict__ q_idx,
                                                                         const int32_t* __restrict__ steps,
-                                                                        int64_t max_blocks, float* __restrict__ out) {
+                                                                        int64_t max_blocks, float* __restrict__ out,
+                                                                        const int32_t* __restrict__ blocks) {
     const int64_t qi = blockIdx.y;
     const int32_t* st = steps + qi * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
@@ -36,7 +37,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const __
     }
     if (lane == 0) {
         if (b == n_bid && n_kv % R != 0) score += 1e9f;
-        out[qi * max_blocks + b] = score;
+        out[qi * max_blocks + b] = b < n_bid ? kv_block_score(blocks, b, score) : score;
     }
 }
 
@@ -166,7 +167,8 @@ __global__ void __launch_bounds__(128) block_scores_tc_kernel(const __half* __re
                                                               const float* __restrict__ q_idx,
                                                               const int32_t* __restrict__ steps, int64_t nq,
                                                               int64_t max_blocks, int64_t reach,
-                                                              float* __restrict__ out) {
+                                                              float* __restrict__ out,
+                                                              const int32_t* __restrict__ blocks) {
     extern __shared__ __align__(16) float sm[];
     float* sQ = sm;                                   // [TC_QT][TC_QS]
     float* sK = sm + TC_QT * TC_QS;                   // [TC_NB][TC_KS]
@@ -244,7 +246,7 @@ __global__ void __launch_bounds__(128) block_scores_tc_kernel(const __half* __re
                     const float d = acc[h][half * 2 + j];
                     score += d > 0.0f ? d : 0.0f;
                 }
-                out[qi * max_blocks + b] = score;
+                out[qi * max_blocks + b] = kv_block_score(blocks, b, score);
             }
         }
     }
@@ -304,7 +306,8 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const __half*
                                                                 const float* __restrict__ q_idx,
                                                                 const int32_t* __restrict__ steps, int64_t nq,
                                                                 int64_t max_blocks, int64_t reach,
-                                                                float* __restrict__ out) {
+                                                                float* __restrict__ out,
+                                                                const int32_t* __restrict__ blocks) {
     extern __shared__ __align__(16) float bsm[];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
     const int64_t q0 = (int64_t) blockIdx.y * BF_QT;
@@ -387,7 +390,7 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const __half*
                 const int half = j / 2;
                 const int64_t b = b0 + n * 8 + lid * 2 + (j & 1);
                 if ((gid & 3) == 0 && qrow[half] < nq && b < nbid[half] && b < max_blocks)
-                    out[qrow[half] * max_blocks + b] = v;
+                    out[qrow[half] * max_blocks + b] = kv_block_score(blocks, b, v);
             }
         }
         if (more) store(1 - buf);

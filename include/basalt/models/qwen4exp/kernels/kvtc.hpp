@@ -5,7 +5,7 @@
 #pragma once
 #include <cuda_fp16.h>
 
-#include "basalt/models/qwen4exp/kernels/archive_mask.hpp"
+#include "basalt/kernels/kv_pages.hpp"
 
 #include <cstdint>
 

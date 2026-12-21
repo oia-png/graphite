@@ -25,6 +25,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
     __shared__ const __half* s_pooled[MQS];
     __shared__ int s_ps[MQS];
     __shared__ const __half* s_dead[MQS];
+    __shared__ const int32_t* s_blocks[MQS];
     pdl_launch_dependents();
     pdl_wait();
     {   // this CTA row's queries: rows [y MQS, y MQS + MQS) of the call (a launch of gridDim.y rows scores gridDim.y MQS)
@@ -49,6 +50,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
             s_pooled[threadIdx.x] = nullptr;
             s_ps[threadIdx.x] = 0;
             s_dead[threadIdx.x] = nullptr;
+            s_blocks[threadIdx.x] = nullptr;
         } else {
             const QsaSegSlot& sl = tab.slots[slot];
             s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
@@ -56,6 +58,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
             s_pooled[threadIdx.x] = sl.pooled;
             s_ps[threadIdx.x] = sl.pooled_stride;
             s_dead[threadIdx.x] = sl.dead;
+            s_blocks[threadIdx.x] = sl.tier_blocks;
         }
     }
     __syncthreads();
@@ -83,7 +86,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_seg_kernel(QsaS
             }
             if (lane == 0) {
                 if (b == n_bid && s_nkv[qi] % R != 0) score += 1e9f;
-                out[qi * max_blocks + b] = score;
+                out[qi * max_blocks + b] = b < n_bid ? kv_block_score(s_blocks[qi], b, score) : score;
             }
         }
     }
@@ -134,7 +137,8 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_rg_kernel(co
                                                                               const float* __restrict__ q_idx,
                                                                               const int32_t* __restrict__ steps, int nq,
                                                                               int64_t max_blocks, float* __restrict__ out,
-                                                                              int skip_identity) {
+                                                                              int skip_identity,
+                                                                              const int32_t* __restrict__ blocks) {
     constexpr int V = NQ * IDX_HEADS;   // values a lane reduces a block
     constexpr int STEP = 32 / V;        // lanes between consecutive values after the reduction
     __shared__ __align__(16) uint2 ring[(D > 0 ? D : 1) * SCORE_WARPS * 32];   // FP16 keys: four a lane
@@ -199,7 +203,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_rg_kernel(co
         float sc = ((r + g1) + g2) + g3;
         if (writer && b <= my_nbid) {
             if (b == my_nbid && my_tail) sc += 1e9f;
-            out[(size_t) mine * max_blocks + b] = sc;
+            out[(size_t) mine * max_blocks + b] = b < my_nbid ? kv_block_score(blocks, b, sc) : sc;
         }
     };
     const auto score = [&](const float4 key) {

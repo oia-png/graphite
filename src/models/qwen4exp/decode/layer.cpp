@@ -32,7 +32,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gdn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
-#include "basalt/models/qwen4exp/kernels/archive_mask.hpp"
+#include "basalt/kernels/kv_blocks.cuh"
 #include "basalt/models/qwen4exp/decode/magnifier.hpp"
 #include "basalt/models/qwen4exp/decode/kv_archive.hpp"
 #include <algorithm>
@@ -543,31 +543,34 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     }
     // a whole state's page table is the shared IDENTITY (identity_page_table), the simplest legal mapping; a streamed
     // state starts with nothing resident, a ring at `block % n_slots`.
-    // --kv-window: the state's own table over the ring's pages, the first blocks on their own (kv_archive.hpp keeps the
-    // table from here)
+    // --kv-window: the state's own table over the ring's pages, the first blocks on their own, the rest hidden
+    // (kv_blocks.cuh; kv_archive.hpp keeps the table from here)
     if (p.mode == 0 && kv_archive::on()) {
         std::vector<int32_t> tab((size_t) pages);
         const int64_t ring = arch_arrays.empty() ? pages : kv_archive::ring_pages();
-        for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) ((i % ring) * st.page_mul);
+        for (int64_t i = 0; i < pages; ++i)
+            tab[(size_t) i] = i < ring ? (int32_t) (i * st.page_mul) : basalt::kernels::kKvBlockHidden;
         if (!g_kv_lazy) basalt::core::device_copy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
     } else if (p.mode == 1) {
         basalt::kernels::kv_stream_reset(st.map, nullptr);
     } else if (p.mode == 2) {
         basalt::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
-    // the K/V archive's per-block bias (a ring has no indexer)
+    // the magnifier's probe buffers (a ring has no indexer)
     if (p.mode != 2 && !magnifier::attach(st, max_cells / s.idx_block + 2)) {
-        basalt::log::error("basalt", "K/V archive: no room for a layer's block bias");
+        basalt::log::error("basalt", "K/V archive: no room for the magnifier's buffers");
         qsa_state_release(st);
         return 0;
     }
     if (!arch_arrays.empty()) {
         std::string ae;
-        if (!kv_archive::add_layer(st, arch_arrays, st.page_mul, pages, (int) s.idx_dim, (int) s.n_rot, ae)) {
-            basalt::log::error("basalt", "%s", ae.c_str());
+        if (s.page_size != s.idx_block ||
+            !kv_archive::add_layer(st, arch_arrays, st.page_mul, pages, (int) s.idx_dim, (int) s.n_rot, ae)) {
+            basalt::log::error("basalt", "%s", ae.empty() ? "K/V archive: a page is not one indexer block" : ae.c_str());
             qsa_state_release(st);
             return 0;
         }
+        st.tier_blocks = st.page_table;   // the selection reads the hidden blocks from the page table
     }
     cudaDeviceSynchronize();
     return c.used;

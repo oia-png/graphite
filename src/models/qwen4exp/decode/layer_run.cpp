@@ -32,7 +32,6 @@
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gdn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
-#include "basalt/models/qwen4exp/kernels/archive_mask.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <exception>
@@ -214,11 +213,9 @@ if (!normalize_rotate(b.q_idx, w_iqn, (int) g.idx_q_heads, (int) g.idx_key_dim))
 // graph, and the kernels guard for the surplus.    const
 int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     // block-level FP32 scores and a radix selection over blocks (qsa_select.hpp).
-    qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, b.q_idx, st.step, 1, max_blocks, s, b.cell_scores, stream);
-    // the K/V archive: archived blocks the magnifier did not bring back are hidden (magnifier.hpp)
-    if (st.archive_bias != nullptr)
-        basalt::kernels::archive_mask_scores(b.cell_scores, st.step, 1, max_blocks, st.archive_bias,
-                                          std::min(max_blocks, st.archive_bias_blocks), stream);
+    // the K/V tiers' hidden blocks score -inf (kv_blocks.cuh)
+    qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, b.q_idx, st.step, 1, max_blocks, s, b.cell_scores, stream,
+                     -1, false, st.tier_blocks);
     qsa_block_topk(b.cell_scores, st.step, 1, max_blocks, cap, s, b.ids, stream);
     // KV streaming: every block the selection names is made resident before anything reads it
     qsa_kv_resolve(st, g, b.ids, st.step, 1, cap, stream);

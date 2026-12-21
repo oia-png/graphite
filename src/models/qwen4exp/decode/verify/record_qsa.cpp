@@ -20,7 +20,6 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_mid.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
-#include "basalt/models/qwen4exp/kernels/archive_mask.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>
@@ -79,18 +78,6 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     };
     // a batch window's rows are different sequences: the per-slot pointers come from the layer's table
     const QsaSegTable seg_tab{v_.batch_rec_ ? v_.d_qslots_[(size_t) qi] : nullptr, v_.d_qrows_, v_.d_qsegs_, (int) n, (int) n};
-    // the K/V archive (magnifier.hpp): archived blocks the magnifier did not bring back are hidden. A batch window's rows
-    // are several sequences with a bias each, which the table does not carry: those windows are not masked.
-    auto archive_mask = [&](const QsaState& q_st, int rows, cudaStream_t q) {
-        if (q_st.archive_bias != nullptr)
-            archive_mask_scores(v_.scores_, v_.step_, rows, v_.max_blocks_, q_st.archive_bias,
-                             std::min<int64_t>(v_.max_blocks_, q_st.archive_bias_blocks), q);
-    };
-    if (v_.batch_rec_ && st.archive_bias != nullptr) {
-        static bool said = false;
-        if (!said) basalt::log::warn("basalt", "K/V archive: batch windows are not masked");
-        said = true;
-    }
     auto kv_post = [&](const QsaDecKvPost& a, cudaStream_t q) {
         if (v_.batch_rec_) qsa_dec_kv_post_seg(a, seg_tab, (int) n, s, rope_scaling(), st.kv_int8, q);
         else qsa_dec_kv_post(a, n, s, rope_scaling(), q);
@@ -154,8 +141,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                                      (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, IQ * ID, N, n, v_.qs_[2]);
             qsa_dec_idx_post(kv_post_args(), q_post_args(), n, s, rope_scaling(), v_.qs_[2]);
             qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_,
-                             s, v_.scores_, v_.qs_[2], -1, true);
-            archive_mask(st, n, v_.qs_[2]);
+                             s, v_.scores_, v_.qs_[2], -1, true, st.tier_blocks);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
         }
         cudaEventRecord(v_.qev_[2], v_.qs_[2]);
@@ -333,9 +319,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         {
             PdlScope pb(pdl);   // after the query post kernel
             qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n,
-                             v_.max_blocks_, s, v_.scores_, cs, -1, true);
+                             v_.max_blocks_, s, v_.scores_, cs, -1, true, st.tier_blocks);
         }
-        archive_mask(st, n, cs);
         PdlScope pt(pdl);   // after the scores kernel
         qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s,
                        v_.sel_, cs);
