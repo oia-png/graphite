@@ -1,12 +1,14 @@
 // src/models/mistral5/experts.cpp - see experts.hpp.
 #include "models/mistral5/experts.hpp"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/peer_direct.hpp"
@@ -15,7 +17,9 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -54,6 +58,10 @@ struct TierExperts::Impl {
     int log_rows = 0;
     std::vector<uint64_t> before;        // [pairs] the recency of a layer's distinct choices before their lookup
     std::vector<uint8_t> row_kept;       // [rows_cap] the pending window's rows its sessions kept (0 until they settle)
+    // --diag-route-tap DIR: DIR/mistral5-ids.bin, the kept rows' choices (header "MIDS", u32 layers, k, n_expert; then per
+    // kept row u8 window rows and i16 ids [layers][k]), for the copy cache's hit ceiling (docs/design/expert-executor.md)
+    std::FILE* trace = nullptr;
+    std::vector<int16_t> trace_row;
     std::vector<cudaEvent_t> done_ev;    // [layer] behind the layer's merge
     // mapped: the bell, the experts' inputs [rows_cap][width], the choices [pairs], the host's rows [pairs][width]
     MoeBell* bell = nullptr;
@@ -81,6 +89,7 @@ struct TierExperts::Impl {
     std::string error;
 
     ~Impl() {
+        if (trace) std::fclose(trace);
         if (server.joinable()) {
             std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
             stop.store(true, std::memory_order_seq_cst);
@@ -286,6 +295,18 @@ struct TierExperts::Impl {
             return false;
         }
         const int n = log_rows * k;
+        if (trace) {   // the kept rows' choices, as the lookups below see them
+            for (int r = 0; r < log_rows; ++r) {
+                if (!row_kept[(size_t) r]) continue;
+                const uint8_t wr = (uint8_t) std::min(log_rows, 255);
+                for (int l = 0; l < learn_layers; ++l)
+                    for (int j = 0; j < k; ++j)
+                        trace_row[(size_t) l * k + j] = (int16_t) h_log[(size_t) l * pairs + (size_t) r * k + j];
+                std::fwrite(&wr, 1, 1, trace);
+                std::fwrite(trace_row.data(), sizeof(int16_t), trace_row.size(), trace);
+            }
+            std::fflush(trace);
+        }
         tier->begin_token(log_rows);
         for (int l = 0; l < learn_layers; ++l) {   // the MTP block's experts move with the main layers' only
             const int32_t* ids = h_log + (size_t) l * pairs;
@@ -382,6 +403,23 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
     p.off = true;
     p.learn_layers = g.n_moe;
+    if (const std::string& dir = core::diagnostics().route_tap; !dir.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::u8path(dir), ec);
+        const std::string path = (std::filesystem::u8path(dir) / "mistral5-ids.bin").u8string();
+        p.trace = basalt::platform::open_file_utf8(path, "ab");
+        if (!p.trace) {
+            basalt::log::warn("basalt mistral5", "route trace: cannot open %s", path.c_str());
+        } else {
+            p.trace_row.assign((size_t) p.learn_layers * p.k, 0);
+            std::fseek(p.trace, 0, SEEK_END);
+            if (std::ftell(p.trace) == 0) {
+                const uint32_t head[4] = {0x5344494Du, (uint32_t) p.learn_layers, (uint32_t) p.k, (uint32_t) p.n_expert};
+                std::fwrite(head, sizeof head, 1, p.trace);   // "MIDS"
+            }
+            basalt::log::info("basalt mistral5", "route trace: the kept rows' choices to %s", path.c_str());
+        }
+    }
     if (p.off) {
         p.server = std::thread([&p] { p.serve(); });
         basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers%s)",
