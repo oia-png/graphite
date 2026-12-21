@@ -142,6 +142,12 @@ set_target_properties(kernels_tile PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_A
 target_include_directories(kernels_tile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(kernels_tile PUBLIC core ${_gpu_runtime_target})
 target_link_libraries(kernels PUBLIC core artifact kernels_tile)
+# the KVTC calibration from the engine's own K/V (docs/design/kvtc-native.md): the moments file, the fit (our own
+# symmetric eigen solver), the calibration file and its error on held-out rows (CPU only)
+find_package(Threads REQUIRED)
+add_library(kvtc_fit STATIC src/core/kv_tiers/sym_eigen.cpp src/core/kv_tiers/kvtc_fit.cpp)
+target_include_directories(kvtc_fit PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(kvtc_fit PUBLIC Threads::Threads PRIVATE warnings)
 # the K/V tiers (docs/design/kv-tiers.md): the window, the archive, the magnifier and the parts of the models that
 # register their attention layers (kernels: the page copies and the KVTC codec)
 add_library(kv_tiers STATIC src/core/kv_tiers/block_ring.cpp src/core/kv_tiers/tier_table.cpp src/core/kv_tiers/magnifier.cpp
@@ -325,6 +331,16 @@ if(BUILD_TESTING)
   target_include_directories(kv_tiers_magnifier_test PRIVATE include)
   target_link_libraries(kv_tiers_magnifier_test PRIVATE warnings)
   basalt_cpu_test(NAME kv_tiers_magnifier_test COMMAND kv_tiers_magnifier_test)
+  # the KVTC fit's eigen solver: residual, orthonormality and order on random, repeated, rank-deficient and clustered
+  # spectra; one and many threads (CPU)
+  add_executable(kv_tiers_sym_eigen_test tests/core/kv_tiers/sym_eigen_test.cpp)
+  target_link_libraries(kv_tiers_sym_eigen_test PRIVATE kvtc_fit warnings)
+  basalt_cpu_test(NAME kv_tiers_sym_eigen_test COMMAND kv_tiers_sym_eigen_test)
+  # the KVTC fit: moments files and merge, the bit budget, gaussian steps, the calibration file, the error against a
+  # direct reference (CPU)
+  add_executable(kv_tiers_kvtc_fit_test tests/core/kv_tiers/kvtc_fit_test.cpp)
+  target_link_libraries(kv_tiers_kvtc_fit_test PRIVATE kvtc_fit warnings)
+  basalt_cpu_test(NAME kv_tiers_kvtc_fit_test COMMAND kv_tiers_kvtc_fit_test)
   add_executable(checkpoint_transfer_test tests/core/checkpoint_transfer_test.cpp)
   target_link_libraries(checkpoint_transfer_test PRIVATE core)
   basalt_gpu_test(NAME checkpoint_transfer_test COMMAND checkpoint_transfer_test)
