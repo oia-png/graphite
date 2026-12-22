@@ -3,6 +3,7 @@
 #include "basalt/core/kv_tiers/kvtc_tap.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/kv_votes.hpp"
 #include "basalt/kernels/kvtc.hpp"
 #include "basalt/log.hpp"
 
@@ -66,6 +67,7 @@ struct Layer {
     std::vector<int32_t> zone_src;     // the searched part block each zone slot holds (-1: none)
     std::vector<uint16_t> zone_half;   // the zone's block keys, RoPE removed [slot][key_dim]
     Magnifier part_heat;               // per searched part block
+    uint32_t* d_votes = nullptr;       // --exp kv_refocus: the decode windows' picks since the last choice
 };
 
 // a key's RoPE at `pos` removed, in place (NEOX pairs over the first n_rot dimensions), with the rope table's angles in
@@ -129,6 +131,11 @@ struct Tiers::State {
     PackedRing packed;
     bool readers = true;   // every layer's decode attention reads packed blocks
     bool shown = false;    // the tables show the packed blocks (decode) or hide them (prompts)
+    // --exp kv_refocus=N: while the model answers, every N windows the blocks its rows chose become the magnifier's
+    // next votes, and at most refocus_max blocks a layer come back exact (decode sees the packed blocks, so its own
+    // selections name them). A new choice serves the rows after it only.
+    int64_t refocus_every = 0, refocus_max = 256, windows = 0;
+    uint32_t* h_votes = nullptr;
     // --exp kvtc_moments=1: the calibration's tap over the blocks the archive takes (kvtc_tap.hpp)
     kvtc::Tap tap;
     bool tapping = false;
@@ -169,7 +176,10 @@ struct Tiers::State {
     bool search_parts();
     bool keep_part(int64_t first, int64_t end_b, int64_t& id, std::string& why);
     bool keep_current(const std::vector<Layer*>& Ls, int64_t cells, const Drain& drain, std::string& err);
-    bool magnify_blocks(Layer& L, const int32_t* blocks, int64_t n, std::string& err);
+    bool magnify_blocks(Layer& L, const int32_t* blocks, int64_t n, std::string& err, int64_t max_new = INT64_MAX);
+    uint64_t vote_bytes(const Layer& L) const { return (uint64_t) (L.blocks + basalt::kernels::kVoteSums) * 4; }
+    bool clear_votes(std::string& err);
+    bool refocus(const std::vector<Layer*>& Ls, const Drain& drain, std::string& err);
 };
 
 // the run's live files closed and removed (its records of the conversation in progress; parts stay)
@@ -187,6 +197,9 @@ void Tiers::State::close_live() {
 Tiers::State::~State() {
     close_live();
     cudaFree(d_pool);
+    for (auto& L : layers)
+        if (L) cudaFree(L->d_votes);
+    if (h_votes) cudaFreeHost(h_votes);
 }
 
 // Every buffer is allocated while the layers are built: an allocation later (a device or page-locked one) may wait for
@@ -644,7 +657,7 @@ bool Tiers::State::keep_current(const std::vector<Layer*>& Ls, int64_t cells, co
 
 // the choice for one layer (archived blocks, most wanted first): those not resident come back in place of the least
 // wanted resident archived blocks, and the block table follows
-bool Tiers::State::magnify_blocks(Layer& L, const int32_t* blocks, int64_t n, std::string& err) {
+bool Tiers::State::magnify_blocks(Layer& L, const int32_t* blocks, int64_t n, std::string& err, int64_t max_new) {
     if (n <= 0) return true;
     std::vector<uint8_t> want((size_t) L.blocks, 0);
     std::vector<int32_t> miss;
@@ -652,7 +665,7 @@ bool Tiers::State::magnify_blocks(Layer& L, const int32_t* blocks, int64_t n, st
         const int32_t b = blocks[i];
         if (b < 0 || b >= arch_hi) continue;
         want[(size_t) b] = 1;
-        if (!L.ring.resident(b)) miss.push_back(b);
+        if (!L.ring.resident(b) && (int64_t) miss.size() < max_new) miss.push_back(b);
     }
     if (!miss.empty() && L.ring.free_pages() < (int64_t) miss.size()) {
         const std::vector<int32_t> cand = clean_candidates(L, &want, (int64_t) miss.size() - L.ring.free_pages());
@@ -663,6 +676,59 @@ bool Tiers::State::magnify_blocks(Layer& L, const int32_t* blocks, int64_t n, st
     std::sort(miss.begin(), miss.end());
     if (!bring_back(L, miss, err)) return false;
     return upload(L, err);
+}
+
+// the counters of every layer to zero: a new answer starts without the last one's picks
+bool Tiers::State::clear_votes(std::string& err) {
+    windows = 0;
+    for (Layer* L : order)
+        if (L->d_votes != nullptr && cudaMemsetAsync(L->d_votes, 0, (size_t) vote_bytes(*L), stream) != cudaSuccess) break;
+    if (cudaStreamSynchronize(stream) != cudaSuccess || cudaGetLastError() != cudaSuccess) {
+        err = "magnifier: the picks' counters could not be cleared";
+        return false;
+    }
+    return true;
+}
+
+// The magnifier's choice while the model answers: the picks its windows counted since the last one, as a probe's votes.
+bool Tiers::State::refocus(const std::vector<Layer*>& Ls, const Drain& drain, std::string& err) {
+    if (arch_hi <= zone) return clear_votes(err);
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!drain(err)) return false;
+    const double drain_ms = ms_since(t0);
+    double choose_ms = 0, back_ms = 0;
+    int64_t rows = 0, picks = 0, faint = 0, fresh = 0;
+    for (Layer* L : Ls) {
+        if (L->d_votes == nullptr) continue;
+        const auto t1 = std::chrono::steady_clock::now();
+        if (cudaMemcpyAsync(h_votes, L->d_votes, (size_t) vote_bytes(*L), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            err = std::string("magnifier: the picks could not be read: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        const uint32_t* sum = h_votes + L->blocks;
+        rows += sum[basalt::kernels::kVoteRows];
+        picks += sum[basalt::kernels::kVotePicks];
+        faint += sum[basalt::kernels::kVotePacked];
+        if (sum[basalt::kernels::kVoteRows] == 0) continue;
+        const int64_t A = std::min(arch_hi, L->blocks);
+        std::vector<int32_t> votes((size_t) L->blocks, 0);
+        for (int64_t b = zone; b < A; ++b) votes[(size_t) b] = (int32_t) h_votes[b];
+        L->heat.add(votes, sum[basalt::kernels::kVoteRows]);
+        const std::vector<int32_t> want = L->heat.hottest(zone, A, std::min<int64_t>(A - zone, magnifier));
+        choose_ms += ms_since(t1);
+        const auto t2 = std::chrono::steady_clock::now();
+        const int64_t had = L->loaded;
+        if (!magnify_blocks(*L, want.data(), (int64_t) want.size(), err, refocus_max)) return false;
+        fresh += L->loaded - had;
+        back_ms += ms_since(t2);
+    }
+    basalt::log::info("basalt", "magnifier: chosen again after %lld windows: %lld rows a layer, %.1f%% of their picks read "
+                      "from the packed blocks, %lld blocks a layer back (wait %.1f ms, choice %.1f ms, bring back %.1f ms)",
+                      (long long) windows, (long long) (rows / (int64_t) Ls.size()),
+                      picks > 0 ? 100.0 * (double) faint / (double) picks : 0.0, (long long) (fresh / (int64_t) Ls.size()),
+                      drain_ms, choose_ms, back_ms);
+    return clear_votes(err);
 }
 
 Tiers::Tiers() : s_(std::make_unique<State>()) {}
@@ -712,6 +778,11 @@ Tiers::Packed Tiers::packed() const {
     p.blocks = s_->packed.blocks();
     p.tables = s_->codec.tables();
     return p;
+}
+
+uint32_t* Tiers::votes(int layer) const {
+    const Layer* L = s_->at(layer);
+    return L != nullptr ? L->d_votes : nullptr;
 }
 
 int Tiers::layer_index(int layer) const {
@@ -822,6 +893,16 @@ int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
     a.readers = a.readers && spec.packed;
     L->table.init(spec.table, spec.blocks, spec.slot_mul, L->ring);   // the card's table starts as this
     L->heat.init(spec.blocks, kDecay, kHold);
+    if (a.d_pool != nullptr && a.magnifier > 0 && (a.refocus_every = (int64_t) basalt::core::exp_flag("kv_refocus", 0)) > 0) {
+        a.refocus_max = (int64_t) basalt::core::exp_flag("kv_refocus_max", (double) a.refocus_max);
+        const size_t bytes = (size_t) a.vote_bytes(*L);
+        if (cudaMalloc((void**) &L->d_votes, bytes) != cudaSuccess || cudaMemset(L->d_votes, 0, bytes) != cudaSuccess ||
+            (a.h_votes == nullptr && cudaHostAlloc((void**) &a.h_votes, bytes, cudaHostAllocDefault) != cudaSuccess)) {
+            (void) cudaGetLastError();
+            err = "K/V archive: no room for the magnifier's counters";
+            return -1;
+        }
+    }
     if (!a.coded || a.exact_beside) {
         L->path = live_layer_path(a.dir, L->index);
         L->f = std::fopen(L->path.c_str(), "w+b");
@@ -842,6 +923,7 @@ void Tiers::remove_layer(int layer) {
     a.order.erase(std::remove(a.order.begin(), a.order.end(), L), a.order.end());
     for (size_t i = 0; i < a.order.size(); ++i) a.order[i]->index = (int) i;
     if (L->f) std::fclose(L->f);
+    cudaFree(L->d_votes);
     a.layers[(size_t) layer].reset();
 }
 
@@ -937,7 +1019,15 @@ bool Tiers::ensure(const std::vector<int>& layers, int64_t hi, const Drain& drai
     if (!on() || hi > a.end + 4096) return true;
     const std::vector<Layer*> Ls = a.of(layers);
     if (Ls.empty()) return true;
+    const bool first = !a.shown;
     if (!a.show_packed(true, drain, err)) return false;   // decode reads the packed blocks
+    if (a.refocus_every > 0 && a.shown) {
+        if (first) {
+            if (!a.clear_votes(err)) return false;
+        } else if (++a.windows >= a.refocus_every && !a.refocus(Ls, drain, err)) {
+            return false;
+        }
+    }
     if (hi <= a.end) return true;
     const int64_t n_blocks = Ls[0]->blocks, lo = a.end, to = hi + kAheadCells;
     const int64_t b_lo = std::min(lo / a.page, n_blocks), b_hi = std::min((to + a.page - 1) / a.page, n_blocks);

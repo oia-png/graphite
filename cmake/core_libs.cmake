@@ -111,6 +111,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/kitty_attn.cu
                         src/kernels/cuda/kitty_encode.cu
                         src/kernels/cuda/kv_pages.cu
+                        src/kernels/cuda/kv_votes.cu
                         src/kernels/cuda/kvtc.cu
                         src/kernels/cuda/kvtc_attn.cu
                         src/kernels/cuda/native_mmvq_mx.cu

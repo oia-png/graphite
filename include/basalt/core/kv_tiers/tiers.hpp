@@ -117,6 +117,9 @@ public:
         basalt::kernels::KvtcTables tables;
     };
     Packed packed() const;
+    /// Where a decode window counts the blocks its rows chose (kernels/kv_votes.hpp; device, packed().blocks counters
+    /// and the sums), or null: the magnifier chooses again from them every few windows (ensure).
+    uint32_t* votes(int layer) const;
     /// A layer's place in the codec's layer order (-1: none).
     int layer_index(int layer) const;
 

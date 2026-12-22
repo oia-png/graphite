@@ -18,6 +18,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/kernels/kv_votes.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_mid.hpp"
@@ -379,6 +380,11 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                           s, v_.attn_scratch_, v_.attn_, n, cs);
     }
     stamp(l, 13);
+    // the magnifier's votes: which blocks this window's rows chose (Tiers::ensure chooses again from them)
+    if (!v_.batch_rec_ && st.tier_layer >= 0)
+        if (uint32_t* votes = qsa_tiers::tiers().votes(st.tier_layer); votes != nullptr)
+            kv_votes_add(v_.sel_, v_.cap_, v_.step_, kStepCount, kStepWidth, kStepNKv, n, (int) s.page_size,
+                         st.page_table, votes, qsa_tiers::tiers().packed().blocks, cs);
     if ((st.kv_rot || st.kv_hybrid) && !chunk_attn && !gated_merge) fwht256_inplace_cuda(v_.attn_, (int64_t) n * NH, cs);   // back: H^-1 = H
     if (qhalf && !chunk_attn) cudaStreamWaitEvent(cs, v_.qev_[1], 0);
     if (gated_merge) {}   // the merge wrote attn32_
