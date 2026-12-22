@@ -3,6 +3,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/front/server.hpp"
 #include "basalt/front/tokens.hpp"
+#include "basalt/log.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -188,8 +189,7 @@ bool config_from_json(const Json& c, const std::string& path, const fs::path& he
                 }
                 cfg.port = port;
             } else if (python_server_option(n)) {
-                std::fprintf(stderr, "[server] warning: server.%s is not read by the native front, so it has no effect; "
-                                     "`basalt serve --python` has it\n", k.c_str());
+                log::warn("basalt serve", "server.%s is not read by the native front, so it has no effect; `basalt serve --python` has it", k.c_str());
             } else {
                 err = path + ": server." + k + ": not a server option (engine flags go under \"engine\")";
                 return false;

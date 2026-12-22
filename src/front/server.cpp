@@ -5,6 +5,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/front/machine.hpp"
 #include "basalt/front/qwen4.hpp"
+#include "basalt/log.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -2081,7 +2082,7 @@ bool Front::serve(std::string& err) {
     std::printf("[server] listening http://%s:%d/v1  model %s\n", cfg_.host.c_str(), server_.port(), cfg_.alias.c_str());
     std::fflush(stdout);
     if (const std::string bind = host_name(cfg_.host); cfg_.api_key.empty() && bind != "localhost" && !loopback_peer(bind))
-        std::fprintf(stderr, "[server] warning: no api key, open to the network (--api-key KEY)\n");
+        log::warn("basalt serve", "no api key, open to the network (--api-key KEY)");
     server_.serve([this](const http::Request& rq, http::Response& rs) { handle(rq, rs); },
                   [this](const http::Request& rq, http::Response& rs) { return admit(rq, rs); });
     std::lock_guard<std::mutex> lk(life_mu_);

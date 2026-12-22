@@ -1,5 +1,6 @@
 // src/front/http.cpp - the native front's HTTP server (include/basalt/front/http.hpp).
 #include "basalt/front/http.hpp"
+#include "basalt/log.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -432,14 +433,14 @@ void Server::serve(Handler h, Gate gate) {
                 try {
                     connection((intptr_t) c, peer);
                 } catch (const std::exception& e) {   // out of memory: this connection ends, not the server
-                    std::fprintf(stderr, "[server] error: a connection from %s ended: %s\n", peer.c_str(), e.what());
+                    log::error("basalt serve", "a connection from %s ended: %s", peer.c_str(), e.what());
                 }
                 CLOSE_SOCK(c);
                 --active_;
             }).detach();
         } catch (const std::exception& e) {   // no thread to be had
             --active_;
-            std::fprintf(stderr, "[server] error: no thread for a connection: %s\n", e.what());
+            log::error("basalt serve", "no thread for a connection: %s", e.what());
             turn_away(c);
         }
     }
