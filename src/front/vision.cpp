@@ -136,7 +136,7 @@ bool base64_decode(const std::string& in, std::string& out) {
     return true;
 }
 
-Vision::Vision() {
+Vision::Vision(uint64_t cache_bytes) : cache_bytes_(cache_bytes) {
     std::error_code ec;
     const fs::path d = fs::temp_directory_path(ec) / ("graphite-vision-" + random_tag());
     fs::create_directories(d, ec);
@@ -195,6 +195,21 @@ bool Vision::read(const Json& part, std::string& bytes, std::string& err, bool l
     return true;
 }
 
+void Vision::evict(const std::vector<std::string>& keep) {
+    uint64_t held = 0;
+    for (const auto& [key, e] : cache_) held += e.bytes;
+    while (held > cache_bytes_) {
+        auto oldest = cache_.end();
+        for (auto it = cache_.begin(); it != cache_.end(); ++it)
+            if (std::find(keep.begin(), keep.end(), it->first) == keep.end() && (oldest == cache_.end() || it->second.used < oldest->second.used)) oldest = it;
+        if (oldest == cache_.end()) return;
+        std::error_code ec;
+        fs::remove(oldest->second.path, ec);
+        held -= oldest->second.bytes;
+        cache_.erase(oldest);
+    }
+}
+
 bool Vision::encode(Engine& engine, const std::vector<std::string>& images, std::string& path, std::vector<int64_t>& counts,
                     std::string& err, bool& request_fault) {
     request_fault = false;
@@ -202,25 +217,23 @@ bool Vision::encode(Engine& engine, const std::vector<std::string>& images, std:
     std::vector<std::string> keys;
     std::vector<std::pair<std::string, std::string>> jobs;   // image file, part file
     std::vector<std::string> todo;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        for (const std::string& img : images) {
-            const std::string key = sha256_hex(img).substr(0, 32);
-            keys.push_back(key);
-            const auto it = cache_.find(key);
-            std::error_code ec;
-            if (it != cache_.end() && fs::exists(it->second.path, ec)) continue;
-            if (std::find(todo.begin(), todo.end(), key) != todo.end()) continue;
-            const std::string tag = random_tag();
-            const std::string in = (fs::path(dir_) / (key + "-" + tag + ".img")).string();
-            const std::string out = (fs::path(dir_) / (key + "-" + tag + ".part")).string();
-            if (!write_file(in, img)) {
-                err = "cannot write the image for the encoder";
-                return false;
-            }
-            todo.push_back(key);
-            jobs.emplace_back(in, out);
-        }
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const std::string& img : images) {
+        const std::string key = sha256_hex(img).substr(0, 32);
+        keys.push_back(key);
+        const auto it = cache_.find(key);
+        std::error_code ec;
+        if (it != cache_.end() && fs::exists(it->second.path, ec)) continue;
+        if (std::find(todo.begin(), todo.end(), key) != todo.end()) continue;
+        const std::string tag = random_tag();
+        const std::string in = (fs::path(dir_) / (key + "-" + tag + ".img")).string();
+        const std::string out = (fs::path(dir_) / (key + "-" + tag + ".part")).string();
+        todo.push_back(key);
+        jobs.emplace_back(in, out);
+        if (write_file(in, img)) continue;
+        for (const auto& job : jobs) fs::remove(job.first, ec);
+        err = "cannot write the image for the encoder";
+        return false;
     }
     if (!jobs.empty()) {
         std::vector<int64_t> n;
@@ -231,8 +244,8 @@ bool Vision::encode(Engine& engine, const std::vector<std::string>& images, std:
             if (ok) {
                 const std::string fin = (fs::path(dir_) / (todo[k] + ".sve")).string();
                 fs::rename(jobs[k].second, fin, ec);
-                std::lock_guard<std::mutex> lk(mu_);
-                cache_[todo[k]] = Entry{fin, n[k]};
+                const uintmax_t size = fs::file_size(fin, ec);
+                cache_[todo[k]] = Entry{fin, n[k], ec ? 0 : (uint64_t) size, 0};
             } else {
                 fs::remove(jobs[k].second, ec);
             }
@@ -243,11 +256,8 @@ bool Vision::encode(Engine& engine, const std::vector<std::string>& images, std:
     path = (fs::path(dir_) / ("req-" + random_tag() + ".sve")).string();
     std::ofstream f(path, std::ios::binary);
     for (const std::string& key : keys) {
-        Entry e;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            e = cache_[key];
-        }
+        Entry& e = cache_[key];
+        e.used = ++uses_;
         std::string blob;
         if (!read_file(e.path, blob)) {
             err = "an encoded image's file is gone";
@@ -256,10 +266,12 @@ bool Vision::encode(Engine& engine, const std::vector<std::string>& images, std:
         f.write(blob.data(), (std::streamsize) blob.size());
         counts.push_back(e.tokens);
     }
+    f.close();
     if (!f) {
         err = "cannot write the request's embeddings";
         return false;
     }
+    evict(keys);
     return true;
 }
 

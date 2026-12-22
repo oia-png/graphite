@@ -306,6 +306,52 @@ void too_long(const basalt::test::Scratch& dir, const std::string& pack, const s
     check(has(front.ask(responses(big)).body, "\"context_length_exceeded\""), "with its code");
 }
 
+// the files under `dir` whose name starts with `start` (all: empty) and ends in .sve
+int rows_files(const std::string& dir, const std::string& start = {}) {
+    int n = 0;
+    for (const auto& e : std::filesystem::recursive_directory_iterator(dir)) {
+        const std::string name = e.path().filename().string();
+        n += e.path().extension() == ".sve" && name.rfind(start, 0) == 0;
+    }
+    return n;
+}
+
+void image_files(const basalt::test::Scratch& dir, const std::string& engine, const Script& script) {
+    const std::string pack = basalt::test::tiny_pack(dir, "qwen3", "qwen4"), temp = dir.path("temp");
+    if (pack.empty()) return;
+    std::filesystem::create_directories(temp);
+    for (const char* name : {"TMP", "TEMP", "TMPDIR"}) basalt::platform::set_env(name, temp);   // where the front keeps the rows
+    script.set(R"("reply":"<think>\n</think>\n\nhello<|im_end|>","image_bytes":64)");
+    script.taken();
+    const std::string png = "\x89PNG\r\n\x1a\n";
+    {
+        const Running front(with_engine(dir, pack, engine));
+        const std::string image = R"([{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}},{"type":"text","text":"what?"}])";
+        const Answer a = front.ask(chat(image)), b = front.ask(chat(image, ",\"stream\":true"));
+        const std::string got = script.taken();
+        check(a.status == 200 && has(a.body, "hello") && b.status == 200 && count(got, "GENI ") == 2, "two requests with an image run", statuses(a) + got);
+        check(count(got, "ENC ") == 1 && rows_files(temp) == 1 && rows_files(temp, "req-") == 0, "the image is encoded once and kept, the requests' own files are not",
+              std::to_string(rows_files(temp)) + " files");
+    }
+    Vision vision(100);   // room for one image's rows
+    Engine e;
+    std::string err, path;
+    std::vector<int64_t> counts;
+    bool fault = false;
+    check(e.start(engine, {"--model", pack}, dir.path("engine2.log"), err), "an engine of its own starts", err);
+    const auto encode = [&](const std::vector<std::string>& images) {
+        const bool ok = vision.encode(e, images, path, counts, err, fault) && counts.size() == images.size() &&
+                        std::filesystem::file_size(path) == 64 * images.size();
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        return ok;
+    };
+    check(encode({png + "a"}) && rows_files(vision.dir()) == 1, "one image is kept");
+    check(encode({png + "b"}) && rows_files(vision.dir()) == 1, "the next takes its place when both do not fit");
+    check(encode({png + "a", png + "b", png + "a"}) && rows_files(vision.dir()) == 2, "a request's own images stay until it is served");
+    check(encode({png + "c"}) && rows_files(vision.dir()) == 1, "and go for the next");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -326,6 +372,7 @@ int main(int argc, char** argv) {
             unread_parts(front);
         }
         too_long(dir, pack, engine, script);
+        image_files(dir, engine, script);
     }
     std::printf("%d failed\n", basalt::test::fails);
     return basalt::test::fails ? 1 : 0;

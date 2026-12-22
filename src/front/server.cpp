@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <random>
 #include <set>
 #include <sstream>
@@ -2470,16 +2471,21 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
     Json live_t;
     const auto live_end = [&] { end_live(lane.id, live_t); };
     ScopeExit<decltype(live_end)> live_guard{live_end};
+    std::string embeddings;   // the images' rows for this request, deleted with it
+    const auto drop_embeddings = [&] {
+        std::error_code ec;
+        if (!embeddings.empty()) std::filesystem::remove(embeddings, ec);
+    };
+    ScopeExit<decltype(drop_embeddings)> embeddings_guard{drop_embeddings};
     if (!job.images.empty()) {   // the prompt as ids: each image's pad as many pads as it has tokens (serve/service.py _expand_images)
         std::vector<int32_t> ids, pad, start, literal;
         std::string e2;
         if (!vocab_.encode_spans(job.prompt, job.plain, ids, e2) || !vocab_.encode("<|image_pad|>", true, pad, e2) ||
             !vocab_.encode("<|vision_start|>", true, start, e2) || !vocab_.encode("<|image_pad|>", false, literal, e2) || pad.size() != 1)
             return fail(500, "the prompt could not be tokenized: " + e2);
-        std::string path;
         std::vector<int64_t> counts;
         bool fault = false;
-        if (!vision_.encode(engine_, job.images, path, counts, err, fault)) return fail(fault ? 400 : 500, err);
+        if (!vision_.encode(engine_, job.images, embeddings, counts, err, fault)) return fail(fault ? 400 : 500, err);
         std::vector<int32_t> out;
         size_t k = 0;
         for (size_t j = 0; j < ids.size(); ++j) {
@@ -2496,7 +2502,7 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
         if (ctx_.load() - kContextSlack - (int64_t) out.size() < 1) return too_long((int64_t) out.size());
         g.use_text = false;
         g.ids = std::move(out);
-        g.embeddings = path;
+        g.embeddings = embeddings;
         g.clip = false;
         g.max_new = std::min<int64_t>(job.want > 0 ? job.want : ctx_.load(), ctx_.load() - kContextSlack - (int64_t) g.ids.size());
     }
