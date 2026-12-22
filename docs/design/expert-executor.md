@@ -53,8 +53,18 @@ Today a doorbell visit computes a file expert from the mapped pack, by page faul
 - Steps, each behind the A/B gate: 1 visit reads, each layer's own places, the floor kept; 2 without the floor; 3 one
   pool of places; 4 the places of experts a card holds give way first.
 
-Not measured yet: no state of this path has been built. A decode fault comes first: on the models build Mistral's
-decode turns into NaN mid-answer (spec 0, automatic RAM budget), and no speed number counts until the text is clean.
+The decode fault this path removes: on the old path a window-late lookup gives a file expert the place of a least
+recently used expert and starts its read at once, while the window in flight may route to that expert and have the
+pool compute it from the place being overwritten (Mistral 5: NaN mid-answer at spec 0 with the automatic budget). With
+visit reads the visits own the places: the lookups move none, a visit takes a place only on the doorbell's thread and
+never one it uses, so the old path's layer locks are off (`--exp race-lock=0` brings the race back on the old path for
+the A/B, `--exp split-stage=1` the slow unbuffered refills that widened it). Test: expert_tier_visit_reads_test.
+
+`ExpertTierSpec::split_stage` says that a tier is one card's stage of a `--gpu-mode split` (its RAM share, refills
+around the file cache with no budget given); `profile_layers` alone only slices the expert profile. Mistral's spec 0
+set profile_layers and was taken for a split stage.
+
+Not measured yet: no state of this path has been built.
 
 ## The executor
 
