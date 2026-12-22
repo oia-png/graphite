@@ -430,6 +430,12 @@ inline int adaptive_bus_count(int pinned, int file, float share) {
     return n < 0 ? 0 : n > pinned ? pinned : n;
 }
 
+/// A split that no measurement moves, for runs that must repeat: `share` (0 to 1) of the `pinned` misses, rounded to the
+/// nearest, go over the bus; the CPU keeps the rest. 0 and 1 mean none and all of them.
+inline int fixed_bus_count(int pinned, float share) {
+    return pinned <= 0 ? 0 : std::clamp((int) ((float) pinned * std::clamp(share, 0.0f, 1.0f) + 0.5f), 0, pinned);
+}
+
 /// One fetch observation (the CPU share joined, the bus not awaited): the share shrinks when the bus was still busy,
 /// grows when it was idle, and always stays in [kBusShareMin, kBusShareMax]. The first kBusShareFastObs observations of
 /// a regime ramp by kBusShareFastStep so a short cold probe reaches the measured split quickly.

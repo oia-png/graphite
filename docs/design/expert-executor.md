@@ -109,6 +109,31 @@ What it can buy on Mistral 5 Nano, computed from the healthy trace (one LRU pool
 - The stream does not cross the end of a window: the tables take the places there, so settle waits for the blobs under
   way (one or two, since the visits take the rest back).
 
+## Bus copies in decode (built, off by default)
+
+`--exp expert-bus=1`: of a visit's experts in RAM places, the doorbell's host sends a share over the bus while the pool
+computes the rest. Each goes into a card slot the tier gives way (`ExpertTier::claim_now`, the copy stays for the next
+windows) or into one of 16 slots of the bus's own; the card computes them on a side stream once they landed and the
+merge leaves their pairs. The share is measured: it grows when the bus was idle as the pool joined and shrinks when it
+was still copying (`core::policy::update_bus_share`). File experts always stay the pool's.
+
+The two sides do not give the same bits. The card's kernel rounds an expert's inputs to Q8_1 and the pool's to Q8_0, and
+they add their sums in different orders; each stays within its rounding of the float reference (rel 2e-2 in
+native_expert_parity --gateless, which now holds them to that against each other too). So an answer depends on where
+each expert is computed, as it already does with the card's copies, and with a measured split it depends on timing:
+two greedy runs may part. The gate is therefore not equal text against the bus off, but:
+
+1. native_expert_parity_gateless passes on the card.
+2. With `bus-share=PERCENT` (the split stands, nothing measured) and a frozen placement, two runs give the same text: no
+   copy is read before it landed and no slot changes under a window.
+3. Fed the picks of a run without the bus, the top-1 agreement and the KLD per step are no worse than between two
+   placements without it (more card copies against fewer).
+
+What it can buy: the pool alone reads RAM at 27-32 GB/s, and one RAM module gives 32 to the pool and the copy engine
+together. Once the visits no longer fault the file in, about 190-210 RAM experts a token are 24-26 ms of the pool at
+27 GB/s and 20-22 at the module's limit, so the split itself saves about 4 ms a token at best, and nothing if the
+pool already runs at the limit. The copies that stay on the card (admission, S5) are the larger part of its worth.
+
 ## The executor
 
 `core::ExpertExecutor`, one per model instance, over the existing `ExpertTier`:
@@ -136,8 +161,8 @@ struct ExpertCall {            // one layer of one window
 
 1. **The file path (exact):** file experts read once, around the cache, into places of one pool; the card's experts'
    places reused. At about 81 MB a token and 3.5 GB/s the drive takes about 23 ms a token instead of about 170.
-2. **Bus copies in decode (exact):** then the token is bound by the pool's RAM experts (about 530 MB a token at
-   16 GB/s, 33 ms); part of them goes over the bus to spare card slots and the card computes them in the same window.
+2. **Bus copies in decode (exact weights, not the same bits):** then the token is bound by the pool's RAM experts;
+   part of them goes over the bus to card slots and the card computes them in the same window (above: about 4 ms at best).
 3. **Lookahead for file experts (exact):** the next layer's router on this layer's input predicts its experts; the
    predicted file experts are read a layer early (`docs/design/expert-lookahead.md`).
 4. **Admission:** every expert the pool computes is copied to the card for the next window (about ten points of

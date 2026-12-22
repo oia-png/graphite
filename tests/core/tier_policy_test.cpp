@@ -101,6 +101,19 @@ int main() {
     CHECK(adaptive_bus_count(2, 0, kBusShareMin) == 1);
     CHECK(adaptive_bus_count(10, 0, kBusShareMin) >= 1);  // the floor share still keeps a pinned miss on the bus
 
+    // a fixed split: none, all, the nearest count between, never past the pinned misses and never falling as it grows
+    CHECK(fixed_bus_count(10, 0.0f) == 0 && fixed_bus_count(10, 1.0f) == 10 && fixed_bus_count(10, 0.3f) == 3);
+    CHECK(fixed_bus_count(0, 1.0f) == 0 && fixed_bus_count(-1, 1.0f) == 0 && fixed_bus_count(1, 0.5f) == 1);
+    CHECK(fixed_bus_count(7, -2.0f) == 0 && fixed_bus_count(7, 9.0f) == 7);
+    for (int p = 0; p <= 24; ++p) {
+        int prev = 0;
+        for (int i = 0; i <= 100; ++i) {
+            const int b = fixed_bus_count(p, 0.01f * (float) i);
+            CHECK(b >= prev && b <= p);
+            prev = b;
+        }
+    }
+
     // one fetch observation nudges one step toward the idle side and the share never leaves the band
     CHECK(update_bus_share(kBusShareInit, true) == kBusShareInit - kBusShareStep);
     CHECK(update_bus_share(kBusShareInit, false) == kBusShareInit + kBusShareStep);

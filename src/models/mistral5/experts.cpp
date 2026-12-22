@@ -132,6 +132,7 @@ struct TierExperts::Impl {
     float bus_share[core::policy::kBusRegimes] = {core::policy::kBusShareInit, core::policy::kBusShareInit};
     uint32_t bus_obs[core::policy::kBusRegimes] = {};
     uint32_t bus_probe = 0;
+    float bus_fixed = -1.0f;                // --exp bus-share=PERCENT: the split stands there, so runs repeat; < 0: measured
     int64_t n_bus = 0, n_bus_pairs = 0, n_bus_layers = 0, n_observed = 0, n_busy = 0, n_claimed = 0, n_own = 0, n_staged = 0;
     uint64_t bus_bytes = 0;
     static constexpr int kFlagRing = 64;
@@ -464,7 +465,8 @@ struct TierExperts::Impl {
             const cudaError_t q = cudaEventQuery(bus_ev);
             if (q == cudaSuccess || q == cudaErrorNotReady) {
                 const int reg = core::policy::bus_regime(rows);
-                bus_share[reg] = core::policy::update_bus_share(bus_share[reg], q == cudaErrorNotReady, bus_obs[reg]++);
+                if (bus_fixed < 0)
+                    bus_share[reg] = core::policy::update_bus_share(bus_share[reg], q == cudaErrorNotReady, bus_obs[reg]++);
                 ++n_observed;
                 n_busy += q == cudaErrorNotReady;
             } else {
@@ -522,10 +524,11 @@ struct TierExperts::Impl {
     // are they, in that order.
     int choose(int rows, int nu) {
         for (int u = 0; u < nu; ++u) order[(size_t) u] = u;
-        int left = core::policy::adaptive_bus_count(nu, 0, bus_share[core::policy::bus_regime(rows)]);
+        int left = bus_fixed >= 0 ? core::policy::fixed_bus_count(nu, bus_fixed)
+                                  : core::policy::adaptive_bus_count(nu, 0, bus_share[core::policy::bus_regime(rows)]);
         // a layer whose every expert goes over the bus pairs no pool batch with it, which measures nothing: now and then
         // one stays on the pool
-        if (nu >= 2 && left >= nu && (bus_probe++ & 31u) == 0) left = nu - 1;
+        if (bus_fixed < 0 && nu >= 2 && left >= nu && (bus_probe++ & 31u) == 0) left = nu - 1;
         std::stable_sort(order.begin(), order.begin() + nu, [&](int a, int b) { return cnt[(size_t) a] > cnt[(size_t) b]; });
         return std::min(std::min(left, nu), kBusSlots);
     }
@@ -1003,6 +1006,10 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     // whose device the doorbell's thread runs on)
     if (core::exp_flag("expert-bus") > 0 && tier.peers().empty()) {
         p.bus_on = true;
+        if (const double pct = core::exp_flag("bus-share", -1); pct >= 0) {
+            p.bus_fixed = (float) (pct / 100.0);
+            std::fill(std::begin(p.bus_share), std::end(p.bus_share), p.bus_fixed);
+        }
         if (!p.open_bus(err)) return nullptr;
     }
     if (!p.place(nullptr, err) || cudaDeviceSynchronize() != cudaSuccess) {
