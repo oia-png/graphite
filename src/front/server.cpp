@@ -1501,6 +1501,8 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
     if (mistral5_) template_src_ = "mistral5 encoder (src/front/mistral5.cpp)";   // what /props names, as the Python front does
     for (size_t i = 0; i + 1 < cfg.engine_args.size(); ++i)
         if (cfg.engine_args[i] == "--max-context") configured_ctx_ = std::atoll(cfg.engine_args[i + 1].c_str());
+        else if (cfg.engine_args[i] == "--kv-window") window_ = std::atoll(cfg.engine_args[i + 1].c_str());
+    if (configured_ctx_ > 0 && window_ >= configured_ctx_) window_ = 0;
     images_ = std::find(cfg.engine_args.begin(), cfg.engine_args.end(), "--vision") != cfg.engine_args.end();
     {   // the model's line (serve/server.py model_line): its engine words and sampling defaults
         std::string line = "[server] " + cfg_.alias + " ";
@@ -2236,8 +2238,27 @@ bool Front::render(const Json& body, std::string& prompt, std::string& err, Json
     return render_messages(messages, tools, kwargs, prompt, err, tools_out, kwargs_out, plain);
 }
 
-bool Front::render_messages(const Json& messages, const Json& tools, Json kwargs, std::string& prompt, std::string& err, Json* tools_out,
+bool Front::render_messages(const Json& messages_in, const Json& tools, Json kwargs, std::string& prompt, std::string& err, Json* tools_out,
                             Json* kwargs_out, std::vector<std::pair<size_t, size_t>>* plain) {
+    // a conversation longer than the attention window: the pages the user's words ask for, read again in front of them
+    Json recalled;
+    if (window_ > 0 && cfg_.recall_tokens > 0) {
+        recalled = messages_in;
+        const auto count = [&](std::string_view s) {
+            std::vector<int32_t> ids;
+            std::string e;
+            return vocab_.encode(s, false, ids, e) ? (int64_t) ids.size() : (int64_t) s.size() / 4;
+        };
+        const double t0 = now_f();
+        const int64_t n = recall_.apply(recalled, window_, cfg_.recall_tokens, count);
+        if (n > 0) {
+            std::printf("[server] recall: %lld tokens of earlier pages read again (%.0f ms)\n", (long long) n, (now_f() - t0) * 1e3);
+            std::fflush(stdout);
+        } else {
+            recalled = Json();
+        }
+    }
+    const Json& messages = recalled.is_array() ? recalled : messages_in;
     // the server's default effort when the request names no effort and no thinking switch (serve/service.py thinking_kwargs)
     if (!cfg_.reasoning_effort.empty() && !kwargs.contains("reasoning_effort") && !kwargs.contains("enable_thinking")) {
         Json kw = Json::object();

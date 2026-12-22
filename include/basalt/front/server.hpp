@@ -9,6 +9,7 @@
 #include "basalt/front/jinja.hpp"
 #include "basalt/front/json.hpp"
 #include "basalt/front/literals.hpp"
+#include "basalt/front/recall.hpp"
 #include "basalt/front/tokens.hpp"
 #include "basalt/front/vision.hpp"
 
@@ -43,6 +44,7 @@ struct FrontConfig {
     int64_t reasoning_budget_tokens = 0;   ///< the default thinking budget (0: none)
     bool grammar = true;              ///< tools and JSON formats enforced by the engine's grammar (the config's grammar option)
     double idle_unload_s = 0;         ///< the model unloads after this long without a request (0: never)
+    int recall_tokens = 1024;         ///< with --kv-window: tokens of earlier pages read again in front of a user message (0: none)
 };
 
 /// A config file (version 2) as the front's settings: server host and port, the first model, its options and engine
@@ -159,6 +161,8 @@ private:
     std::atomic<int64_t> load_bytes_{0};
     int gpu_index_ = 0;                // the main card as nvidia-smi numbers it (the config's gpu, first of a list)
     int64_t configured_ctx_ = 0;       // the config's, before the first load
+    int64_t window_ = 0;               // the engine's attention window (--kv-window) when it is shorter than the context, else 0
+    Recall recall_;
     double started_at_ = 0;
     bool images_ = false;              // the engine encodes images (--vision)
     bool eos_merged_ = false;
