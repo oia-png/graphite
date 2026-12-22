@@ -97,6 +97,7 @@ struct TierExperts::Impl {
     // read the file experts themselves)
     std::mutex tier_mu;
     std::unique_ptr<std::mutex[]> layer_mu;
+    bool race_lock = true;                  // --exp race-lock=0: no layer lock, no redirect (the A/B that shows the race)
     std::vector<uint8_t> in_ram;            // [layer * n_expert + e] off the card in a RAM place of the tier
     std::vector<uint8_t> registered;        // [layer * n_expert + e] ... and that place is registered with the card
     std::vector<int32_t> ram_before;        // [n_expert] a layer's RAM places before learn's lookup
@@ -292,7 +293,8 @@ struct TierExperts::Impl {
         const int n = rows * k;
         const size_t base = (size_t) layer * n_expert;
         // the layer's RAM places stay as they are while the pool reads them (learn's file reads wait)
-        std::lock_guard<std::mutex> layer_lk(layer_mu[(size_t) layer]);
+        std::unique_lock<std::mutex> layer_lk(layer_mu[(size_t) layer], std::defer_lock);
+        if (race_lock) layer_lk.lock();
         // the second card's pairs first: it computes them from the same rows while the pool does the RAM ones
         core::PeerExperts* peer = tier->peer_for(layer);
         bool peer_on = false;
@@ -800,7 +802,8 @@ struct TierExperts::Impl {
             if (nu == 0) continue;
             // the window running now may be computing this layer from its RAM places: the lookup's file reads take places
             // once that visit is done, and the experts whose places they take are read from the file from then on
-            std::lock_guard<std::mutex> layer_lk(layer_mu[(size_t) l]);
+            std::unique_lock<std::mutex> layer_lk(layer_mu[(size_t) l], std::defer_lock);
+            if (race_lock) layer_lk.lock();
             std::lock_guard<std::mutex> tier_lk(tier_mu);
             const size_t base = (size_t) l * n_expert;
             const int32_t* ram = tier->ram_table().data() + base;
@@ -811,7 +814,7 @@ struct TierExperts::Impl {
             tier->promote(l, lk);
             tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), learn_uniq.data(), nu, before.data());
             ram = tier->ram_table().data() + base;
-            for (int e = 0; e < n_expert; ++e) {
+            for (int e = 0; e < n_expert && race_lock; ++e) {
                 if (ram_before[(size_t) e] < 0 || ram[e] >= 0) continue;
                 in_ram[base + (size_t) e] = 0;
                 registered[base + (size_t) e] = 0;
@@ -858,6 +861,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.blob.assign(tab_n, nullptr);
     p.in_ram.assign(tab_n, 0);
     p.layer_mu = std::make_unique<std::mutex[]>((size_t) n_layers);
+    p.race_lock = core::exp_flag("race-lock", 1) > 0;
     p.ram_before.assign((size_t) g.n_expert, -1);
     p.registered.assign(tab_n, 0);
     p.learn_uniq.assign((size_t) p.pairs, 0);
