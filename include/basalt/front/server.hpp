@@ -103,8 +103,8 @@ private:
     bool ensure_engine(std::string& err);
     std::string unload_engine();            // "unloaded", "not loaded" or "busy"
     // POST /sleep, /wake (serve/router.py sleep_control): the engine gives its expert cache's VRAM back between requests
-    // and takes it again; asleep, requests are refused until a wake. "asleep", "awake", "busy", "not loaded" or the
-    // engine's refusal
+    // and takes it again; asleep, requests are refused until a wake, also when the engine has ended meanwhile (an unload,
+    // a crash): the wake then loads it. "asleep", "awake", "busy", "not loaded" or "refused" (the engine's reason in `err`)
     std::string sleep_control(bool wake, std::string& err);
     // the control routes (serve/handler.py): /v1/load, /v1/unload, /models/load, /models/unload, /sleep, /wake,
     // /v1/vram, /v1/trace; true when `path` was one

@@ -1558,9 +1558,18 @@ bool Front::ensure_engine(std::string& err) {
 std::string Front::sleep_control(bool wake, std::string& err) {
     std::unique_lock<std::shared_mutex> g(gen_mu_, std::try_to_lock);   // between requests only
     if (!g.owns_lock()) return "busy";
+    bool live;
     {
         std::lock_guard<std::mutex> lk(life_mu_);
-        if (load_ != Load::Loaded || !engine_.alive()) return "not loaded";
+        live = load_ == Load::Loaded && engine_.alive();
+    }
+    if (!live) {
+        if (!wake || !asleep_) return "not loaded";
+        g.unlock();   // the load takes it itself
+        asleep_ = false;
+        if (ensure_engine(err)) return "awake";
+        asleep_ = true;   // a failed wake keeps the hold
+        return "not loaded";
     }
     if (asleep_ != wake) return wake ? "awake" : "asleep";   // already so
     std::string reply;
@@ -1679,7 +1688,7 @@ std::string Front::unload_engine() {
     lk.lock();
     load_ = Load::Unloaded;
     life_cv_.notify_all();
-    std::printf("[server] model unloaded, the next request loads it\n");
+    std::printf("[server] model unloaded, %s loads it\n", asleep_ ? "a wake" : "the next request");
     std::fflush(stdout);
     return "unloaded";
 }

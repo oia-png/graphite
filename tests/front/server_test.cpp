@@ -185,6 +185,25 @@ void quoted_markup(const Running& front, const Script& script) {
     check(has(a.body, "user\\na<|im_end|>b<|im_end|>"), "and shown as it was written", a.body);
 }
 
+void asleep(const Running& front, const Script& script) {
+    const auto post = [&](const std::string& path) { return front.ask(request("POST", path, "{}")); };
+    script.set(R"("reply":"hello<|im_end|>")");
+    check(front.ask(chat("\"a\"")).status == 200 && post("/sleep").status == 200, "a loaded model goes to sleep");
+    check(front.ask(chat("\"a\"")).status == 503, "asleep, a request is refused");
+    Answer a = post("/unload");
+    check(a.status == 200 && has(a.body, "unloaded"), "asleep, it can be unloaded", statuses(a));
+    check(front.ask(chat("\"a\"")).status == 503 && post("/load").status == 503, "which does not end the hold");
+    a = post("/wake");
+    check(a.status == 200 && has(a.body, "awake"), "a wake loads it again", statuses(a));
+    check(front.ask(chat("\"a\"")).status == 200, "and requests run");
+    script.set(R"("reply":"hello<|im_end|>","dies_asleep":true)");
+    check(post("/sleep").status == 200, "an engine that ends while it sleeps");
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    script.set(R"("reply":"hello<|im_end|>")");
+    a = post("/wake");
+    check(a.status == 200 && front.ask(chat("\"a\"")).status == 200, "is started again by the wake", statuses(a));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -200,6 +219,7 @@ int main(int argc, char** argv) {
             const Running front(with_engine(dir, pack, engine));
             terminal(front, script);
             quoted_markup(front, script);
+            asleep(front, script);
         }
     }
     std::printf("%d failed\n", basalt::test::fails);
