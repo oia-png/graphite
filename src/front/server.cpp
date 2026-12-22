@@ -2037,7 +2037,8 @@ bool Front::serve(std::string& err) {
     std::fflush(stdout);
     if (const std::string bind = host_name(cfg_.host); cfg_.api_key.empty() && bind != "localhost" && !loopback_peer(bind))
         std::fprintf(stderr, "[server] warning: no api key, open to the network (--api-key KEY)\n");
-    server_.serve([this](const http::Request& rq, http::Response& rs) { handle(rq, rs); });
+    server_.serve([this](const http::Request& rq, http::Response& rs) { handle(rq, rs); },
+                  [this](const http::Request& rq, http::Response& rs) { return admit(rq, rs); });
     std::lock_guard<std::mutex> lk(life_mu_);
     if (boot_failed_) {
         err = "the model could not be loaded: " + load_err_;
@@ -4412,7 +4413,39 @@ void Front::answer_now(const http::Request& req, http::Response& res, const Json
     json_reply(res, 200, out);
 }
 
-void Front::handle(const http::Request& req, http::Response& res) {
+namespace {
+
+// a route's path without the slashes at its end
+std::string route_of(const http::Request& req) {
+    std::string path = req.path;
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    return path;
+}
+
+// GET, or HEAD: the same answer without its body
+bool reads(const http::Request& req) { return req.method == "GET" || req.method == "HEAD"; }
+
+// the model controls, only for the server's own page (serve/handler.py OWN_PAGE_ROUTES)
+const std::set<std::string> CONTROL_ROUTES = {"/unload", "/load", "/v1/load", "/v1/unload", "/models/load", "/models/unload",
+                                              "/sleep", "/wake", "/v1/vram", "/v1/trace"};
+// Anthropic clients add /v1/messages to their base URL themselves: /v1/v1/messages is the same route
+const std::set<std::string> MODEL_ROUTES = {"/tokenize", "/detokenize", "/apply-template", "/v1/completions", "/completions",
+                                            "/v1/chat/completions", "/chat/completions", "/v1/messages", "/v1/v1/messages",
+                                            "/v1/messages/count_tokens", "/v1/v1/messages/count_tokens", "/v1/responses",
+                                            "/v1/answer_now"};
+
+bool post_route(const std::string& path) {
+    return MODEL_ROUTES.count(path) || CONTROL_ROUTES.count(path) || path.rfind("/v1/responses/", 0) == 0;
+}
+
+}  // namespace
+
+bool Front::admit(const http::Request& req, http::Response& res) {
+    const auto refuse = [&](int status, const std::string& message, const char* type = "invalid_request_error") {
+        error_reply(res, status, message, type);
+        return false;
+    };
+    const std::string path = route_of(req);
     // without an API key: the DNS-rebinding check on Host (serve/handler.py parse_request)
     if (cfg_.api_key.empty() && !host_allowed(req.header("host"), host_names_)) {
         const std::string host = req.header("host") ? *req.header("host") : "";
@@ -4421,9 +4454,11 @@ void Front::handle(const http::Request& req, http::Response& res) {
         e["error"] = Json::object();
         e["error"]["type"] = "forbidden";
         e["error"]["message"] = "Host '" + host + "' is not allowed (DNS rebinding protection); start the server with --api-key KEY";
-        return json_reply(res, 403, e);
+        json_reply(res, 403, e);
+        return false;
     }
-    if (!cfg_.api_key.empty() && req.method != "OPTIONS" && req.path != "/health") {
+    // a preflight carries no credentials, and a health check needs none (serve/handler.py)
+    if (!cfg_.api_key.empty() && req.method != "OPTIONS" && !(reads(req) && path == "/health")) {
         const std::string* auth = req.header("authorization");
         const std::string* xkey = req.header("x-api-key");
         // "Bearer" in any case, the key compared in constant time (serve/security.py)
@@ -4435,14 +4470,9 @@ void Front::handle(const http::Request& req, http::Response& res) {
         std::string bearer;
         if (auth && auth->size() > 7 && lower(auth->substr(0, 7)) == "bearer ") bearer = trim(auth->substr(7));
         const bool ok = (auth && same(bearer, cfg_.api_key)) || (xkey && same(trim(*xkey), cfg_.api_key));
-        if (!ok) return error_reply(res, 401, "a valid API key is required", "authentication_error");
+        if (!ok) return refuse(401, "a valid API key is required", "authentication_error");
     }
-    std::string path = req.path;
-    while (path.size() > 1 && path.back() == '/') path.pop_back();
-    if (req.method == "OPTIONS") {   // a preflight carries no credentials (serve/handler.py do_OPTIONS)
-        res.send(204, "text/plain", "");
-        return;
-    }
+    if (req.method == "OPTIONS") return true;
     // OpenAI families with no route here at all: 501 for the family and anything under it (unimplemented_family)
     static const char* const unserved[] = {"/v1/assistants", "/v1/audio", "/v1/batches", "/v1/chatkit", "/v1/containers", "/v1/conversations",
                                            "/v1/embeddings", "/v1/evals", "/v1/files", "/v1/fine-tunes", "/v1/fine_tuning", "/v1/images",
@@ -4456,9 +4486,54 @@ void Front::handle(const http::Request& req, http::Response& res) {
             e["error"]["param"] = Json();
             e["error"]["code"] = "unsupported_endpoint";
             e["error"]["message"] = std::string(f) + " is not implemented: this server serves /v1/chat/completions, /v1/completions, /v1/responses and /v1/messages";
-            return json_reply(res, 501, e);
+            json_reply(res, 501, e);
+            return false;
         }
-    if (req.method == "GET") {
+    if (reads(req)) return true;
+    if (req.method != "POST") return refuse(405, "method not allowed");
+    if (!post_route(path)) return refuse(404, "no route " + path);
+    // without an API key, another site's page may not use the model (_foreign_page): its Origin must be allowed, and a
+    // request with an Origin sends JSON; the controls only from the server's own page (_own_page)
+    const std::string* origin = req.header("origin");
+    const bool control = CONTROL_ROUTES.count(path) != 0;
+    if ((!control || path.rfind("/v1/", 0) == 0) && cfg_.api_key.empty() && origin && !origin->empty()) {
+        if (!origin_allowed(*origin, req.header("host"), host_names_)) {
+            std::fprintf(stderr, "[server] error: refused a request from web page '%s' (--api-key KEY)\n", origin->c_str());
+            Json e = Json::object();
+            e["error"] = Json::object();
+            e["error"]["type"] = "forbidden";
+            e["error"]["message"] = "web pages of " + *origin + " may not use this server without an API key; start the server with --api-key KEY";
+            json_reply(res, 403, e);
+            return false;
+        }
+        if (!json_content_type(req)) return refuse(415, "send application/json");
+    }
+    if (control) {
+        if ((path == "/unload" || path == "/load") && !json_content_type(req)) return refuse(415, "send application/json");
+        if (origin && !trim(*origin).empty()) {
+            std::string o = lower(trim(*origin));
+            while (!o.empty() && o.back() == '/') o.pop_back();
+            const std::string host = req.header("host") ? lower(trim(*req.header("host"))) : "";
+            const bool same = !host.empty() && (o == "http://" + host || o == "https://" + host);
+            if (!same)
+                return refuse(403, std::string(path == "/sleep" || path == "/wake" ? "the model can be put to sleep or woken"
+                                               : path == "/v1/vram" ? "the VRAM reserve can be changed"
+                                               : path == "/v1/trace" ? "a trace dump can be written"
+                                                                     : "the model can be loaded or unloaded") +
+                                       " only from the server's own page",
+                              "forbidden");
+        }
+    }
+    return true;
+}
+
+void Front::handle(const http::Request& req, http::Response& res) {
+    const std::string path = route_of(req);
+    if (req.method == "OPTIONS") {   // serve/handler.py do_OPTIONS
+        res.send(204, "text/plain", "");
+        return;
+    }
+    if (reads(req)) {
         if (path.rfind("/v1/models/", 0) == 0 || path.rfind("/models/", 0) == 0) {   // OpenAI's model retrieve
             const std::string name = path.substr(path.find("/models/") + 8);
             if (name != cfg_.alias) {
@@ -4521,41 +4596,6 @@ void Front::handle(const http::Request& req, http::Response& res) {
         }
         return error_reply(res, 404, "no route " + path);
     }
-    if (req.method != "POST") return error_reply(res, 405, "method not allowed");
-    // without an API key, another site's page may not use the model (_foreign_page): its Origin must be allowed, and a
-    // request with an Origin sends JSON; the controls only from the server's own page (_own_page)
-    const std::string* origin = req.header("origin");
-    const bool model_route = path.rfind("/v1/", 0) == 0 || path == "/tokenize" || path == "/detokenize" || path == "/chat/completions" ||
-                             path == "/completions" || path == "/apply-template";
-    if (model_route && cfg_.api_key.empty() && origin && !origin->empty()) {
-        if (!origin_allowed(*origin, req.header("host"), host_names_)) {
-            std::fprintf(stderr, "[server] error: refused a request from web page '%s' (--api-key KEY)\n", origin->c_str());
-            Json e = Json::object();
-            e["error"] = Json::object();
-            e["error"]["type"] = "forbidden";
-            e["error"]["message"] = "web pages of " + *origin + " may not use this server without an API key; start the server with --api-key KEY";
-            return json_reply(res, 403, e);
-        }
-        if (!json_content_type(req)) return error_reply(res, 415, "send application/json");
-    }
-    static const std::set<std::string> controls = {"/unload", "/load", "/v1/load", "/v1/unload", "/models/load", "/models/unload",
-                                                    "/sleep", "/wake", "/v1/vram", "/v1/trace"};
-    if (controls.count(path)) {   // (serve/handler.py OWN_PAGE_ROUTES)
-        if ((path == "/unload" || path == "/load") && !json_content_type(req)) return error_reply(res, 415, "send application/json");
-        if (origin && !trim(*origin).empty()) {
-            std::string o = lower(trim(*origin));
-            while (!o.empty() && o.back() == '/') o.pop_back();
-            const std::string host = req.header("host") ? lower(trim(*req.header("host"))) : "";
-            const bool same = !host.empty() && (o == "http://" + host || o == "https://" + host);
-            if (!same)
-                return error_reply(res, 403, std::string(path == "/sleep" || path == "/wake" ? "the model can be put to sleep or woken"
-                                                         : path == "/v1/vram" ? "the VRAM reserve can be changed"
-                                                         : path == "/v1/trace" ? "a trace dump can be written"
-                                                                               : "the model can be loaded or unloaded") +
-                                                 " only from the server's own page",
-                                   "forbidden");
-        }
-    }
     if (path == "/unload") {   // between requests (serve/handler.py): 409 while one runs
         Json out = Json::object();
         const std::string r = unload_engine();
@@ -4603,7 +4643,6 @@ void Front::handle(const http::Request& req, http::Response& res) {
     if (path == "/apply-template") return apply_template(res, body);
     if (path == "/v1/completions" || path == "/completions") return completions(req, res, body);
     if (path == "/v1/chat/completions" || path == "/chat/completions") return chat(req, res, body);
-    // Anthropic clients add /v1/messages to their base URL themselves: /v1/v1/messages is the same route
     if (path == "/v1/messages" || path == "/v1/v1/messages") return messages(req, res, body, false);
     if (path == "/v1/responses") return responses(req, res, body);
     if (path == "/v1/answer_now") return answer_now(req, res, body);

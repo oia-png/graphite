@@ -1,0 +1,119 @@
+// tests/front/server_test.cpp - the native front (include/basalt/front/server.hpp) over HTTP, on the tiny model:
+//   front_server_test [front_mock_engine]
+// who may ask what (the API key, the routes, another site's page) without an engine, and with the mock engine the
+// request path itself.
+#include "fixture.hpp"
+
+#include <functional>
+#include <memory>
+#include <thread>
+
+using namespace basalt::front;
+using basalt::test::Answer;
+using basalt::test::check;
+using basalt::test::Client;
+using basalt::test::request;
+
+namespace {
+
+// a front serving on a free port until it goes
+class Running {
+public:
+    explicit Running(FrontConfig cfg) {
+        cfg.port = free_port();
+        port_ = cfg.port;
+        std::string err;
+        const bool ok = front_->start(cfg, err);
+        check(ok, "the front starts", err);
+        if (!ok) return;
+        thread_ = std::thread([this] {
+            std::string e;
+            if (!front_->serve(e)) std::printf("serve: %s\n", e.c_str());
+        });
+        for (int i = 0; i < 200 && !Client(port_).connected(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ~Running() {
+        front_->request_stop();
+        if (thread_.joinable()) thread_.join();
+        front_->stop();
+    }
+    int port() const { return port_; }
+    Answer ask(const std::string& bytes, double seconds = 30, bool body = true) const {
+        Client c(port_);
+        c.send(bytes);
+        return c.answer(seconds, body);
+    }
+
+private:
+    // a port nobody listens on: bound for a moment, then let go
+    static int free_port() {
+        http::Server s;
+        std::string err;
+        s.listen("127.0.0.1", 0, err);
+        return s.port();
+    }
+    std::unique_ptr<Front> front_ = std::make_unique<Front>();
+    std::thread thread_;
+    int port_ = 0;
+};
+
+std::string statuses(const Answer& a) { return std::to_string(a.status) + " " + a.body; }
+
+void who_may_ask(const std::string& pack) {
+    // heads that announce a body and never send it: the answer must come from the head
+    const auto head_only = [](const std::string& path, const std::string& headers) {
+        return "POST " + path + " HTTP/1.1\r\nHost: localhost\r\n" + headers + "Content-Type: application/json\r\nContent-Length: 100000000\r\n\r\n";
+    };
+    FrontConfig cfg;
+    cfg.pack = pack;
+    cfg.alias = "tiny";
+    cfg.api_key = "secret";
+    {
+        const Running front(cfg);
+        const std::string key = "Authorization: Bearer secret\r\n";
+        const auto expect = [&](const char* what, const std::string& bytes, int status) {
+            const Answer a = front.ask(bytes, 10);
+            check(a.status == status, what, statuses(a));
+        };
+        expect("a health check needs no key", request("GET", "/health"), 200);
+        const Answer h = front.ask(request("HEAD", "/health"), 10, false);
+        check(h.status == 200 && h.head.find("Content-Length: ") != std::string::npos, "nor one by HEAD", h.head);
+        expect("anything else sent to /health does", head_only("/health", ""), 401);
+        expect("no key: refused before the body", head_only("/v1/chat/completions", ""), 401);
+        expect("a wrong key: the same", head_only("/v1/chat/completions", "Authorization: Bearer secre\r\n"), 401);
+        expect("no key: the routes are not told apart", head_only("/nope", ""), 401);
+        expect("with the key a route there is not: refused before the body", head_only("/nope", key), 404);
+        expect("and so is a method there is not", "PUT /tokenize HTTP/1.1\r\nHost: localhost\r\n" + key + "Content-Length: 100000000\r\n\r\n", 405);
+        expect("an OpenAI family without a route", head_only("/v1/embeddings", key), 501);
+        expect("the key in its other header", request("GET", "/v1/models", {}, "x-api-key: secret\r\n"), 200);
+        const Answer t = front.ask(request("POST", "/tokenize", R"({"content":"hello"})", key));
+        check(t.status == 200 && t.body == R"({"tokens":[259]})", "a request with the key", statuses(t));
+        expect("a body that is no JSON", request("POST", "/tokenize", "{", key), 400);
+    }
+    cfg.api_key.clear();
+    {
+        const Running front(cfg);
+        const auto expect = [&](const char* what, const std::string& bytes, int status) {
+            const Answer a = front.ask(bytes, 10);
+            check(a.status == status, what, statuses(a));
+        };
+        expect("without a key, another site's page is refused before the body", head_only("/v1/chat/completions", "Origin: https://example.com\r\n"), 403);
+        expect("also on the aliases without /v1", head_only("/chat/completions", "Origin: https://example.com\r\n"), 403);
+        expect("and on the controls", head_only("/unload", "Origin: https://example.com\r\n"), 403);
+        expect("another host's name is refused", "POST /tokenize HTTP/1.1\r\nHost: example.com\r\nContent-Length: 100000000\r\n\r\n", 403);
+        expect("its own page may ask", request("POST", "/tokenize", R"({"content":"hello"})", "Origin: http://localhost\r\n"), 200);
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const basalt::test::Scratch dir("front-server-test");
+    const std::string pack = basalt::test::tiny_pack(dir);
+    if (pack.empty()) return 1;
+    (void) argc;
+    (void) argv;
+    who_may_ask(pack);
+    std::printf("%d failed\n", basalt::test::fails);
+    return basalt::test::fails ? 1 : 0;
+}

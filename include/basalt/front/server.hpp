@@ -66,7 +66,10 @@ public:
     void request_stop() { server_.stop(); }
     void stop();
 
-    /// The routes, for tests and for a server that embeds the front.
+    /// Whether a request may go on, judged by its head before the body is read: the Host, the API key, a route there is,
+    /// and the Origin of a web page. False when it answered the request.
+    bool admit(const http::Request& req, http::Response& res);
+    /// The routes, for a request admit() let through.
     void handle(const http::Request& req, http::Response& res);
 
 private:
