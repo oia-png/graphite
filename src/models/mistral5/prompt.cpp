@@ -2,6 +2,7 @@
 // of the experts off the card (prompt.hpp).
 #include "models/mistral5/prompt.hpp"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -230,11 +231,13 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         windows = true;
         return true;
     };
-    if (tier->visit_reads()) {   // the pack is not mapped: only a visit reads a file expert, so the prompt reads in windows
+    // the pack is not mapped: only a visit reads a file expert, so the prompt reads in windows (--exp prompt-windows=1: that
+    // way always, so the old path and the visits' read a prompt alike, an exactness check)
+    if (tier->visit_reads() || core::exp_flag("prompt-windows") > 0) {
         static std::atomic<bool> told{false};
         if (!told.exchange(true))
-            basalt::log::info("basalt mistral5", "prompt path: the visits read the file experts (--exp file-path): prompts read in "
-                              "decode windows");
+            basalt::log::info("basalt mistral5", "prompt path: prompts read in decode windows (%s)",
+                              tier->visit_reads() ? "the visits read the file experts" : "--exp prompt-windows");
         free_all();
         if (!restore_tier(st, err)) return false;
         windows = true;
