@@ -20,4 +20,10 @@ enum KvVoteSum : int64_t {
 void kv_votes_add(const int32_t* ids, int64_t cap, const int32_t* steps, int step_stride, int width_at, int nkv_at,
                   int rows, int cell, const int32_t* table, uint32_t* votes, int64_t blocks, void* stream);
 
+/// A window's search vectors kept for the magnifier's next choice: row r of q [rows, dim], at position
+/// p = steps[r * step_stride + pos_at], goes to ring row p % ring_rows, its position to ring_pos there. A position
+/// computed again (a refused draft's) writes over its earlier row.
+void kv_rows_keep(const float* q, int dim, const int32_t* steps, int step_stride, int pos_at, int rows, float* ring,
+                  int32_t* ring_pos, int ring_rows, void* stream);
+
 }  // namespace basalt::kernels

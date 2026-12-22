@@ -83,6 +83,30 @@ void votes() {
     CHECK(v.size() == 8 && v[1] == 1 && v[5] == 2 && v[0] == 0);
 }
 
+// one row alone wants block 6, three rows share blocks 2 and 3: with two places the common vote drops 6, a row's best
+// keeps it
+void row_best() {
+    const int32_t ids[16] = {8, 9, 12, 13, 8, 9, 12, 13, 8, 9, 12, 13, 12, 13, 24, 25};
+    const int32_t width[4] = {4, 4, 4, 4}, n_kv[4] = {40, 40, 40, 40};
+    std::vector<int32_t> v;
+    const VoteCount c = count_votes(ids, 4, 4, width, n_kv, 4, 1, 8, v);
+    CHECK(c.probed == 4 && v[2] == 3 && v[3] == 4 && v[6] == 1);
+    Magnifier common;
+    common.init(8, 0.5f, 0.0f);
+    common.add(v, c.probed);
+    const std::vector<int32_t> a = common.hottest(1, 8, 2);
+    CHECK(a[0] == 3 && a[1] == 2);
+    const int32_t best[8] = {12, 13, 12, 13, 12, 13, 24, 25};   // a block a row
+    CHECK(add_row_best(best, 4, 2, 4, 1, 8, v) == 2);
+    CHECK(v[3] == 8 && v[6] == 5 && v[2] == 3);
+    Magnifier own;
+    own.init(8, 0.5f, 0.0f);
+    own.add(v, c.probed);
+    const std::vector<int32_t> b = own.hottest(1, 8, 2);
+    CHECK(b[0] == 3 && b[1] == 6);
+    CHECK(add_row_best(best, 4, 2, 4, 1, 4, v) == 1);   // out of the range: block 6 is left alone
+}
+
 void schedule() {
     ProbeSchedule s;
     // a long read: the zone at the first chunk, then every kZoneEvery tokens and at the last chunk; the own archive at
@@ -121,6 +145,7 @@ int main() {
     hottest_and_ties();
     held_margin();
     votes();
+    row_best();
     schedule();
     if (failures == 0) std::printf("magnifier_test: ok\n");
     return failures == 0 ? 0 : 1;

@@ -28,7 +28,25 @@ __global__ void kv_votes_kernel(const int32_t* __restrict__ ids, int64_t cap, co
     if (threadIdx.x == 0) atomicAdd(&votes[blocks + kVoteRows], 1u);
 }
 
+__global__ void kv_rows_keep_kernel(const float* __restrict__ q, int dim, const int32_t* __restrict__ steps,
+                                    int step_stride, int pos_at, float* __restrict__ ring, int32_t* __restrict__ ring_pos,
+                                    int ring_rows) {
+    const int r = blockIdx.x;
+    const int32_t p = steps[r * step_stride + pos_at];
+    if (p < 0) return;
+    const int64_t at = p % ring_rows;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) ring[at * dim + i] = q[(int64_t) r * dim + i];
+    if (threadIdx.x == 0) ring_pos[at] = p;
+}
+
 }  // namespace
+
+void kv_rows_keep(const float* q, int dim, const int32_t* steps, int step_stride, int pos_at, int rows, float* ring,
+                  int32_t* ring_pos, int ring_rows, void* stream) {
+    if (rows <= 0) return;
+    kv_rows_keep_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(q, dim, steps, step_stride, pos_at, ring,
+                                                                           ring_pos, ring_rows);
+}
 
 void kv_votes_add(const int32_t* ids, int64_t cap, const int32_t* steps, int step_stride, int width_at, int nkv_at,
                   int rows, int cell, const int32_t* table, uint32_t* votes, int64_t blocks, void* stream) {

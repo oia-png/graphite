@@ -1210,7 +1210,8 @@ ProbeSchedule::Due Tiers::probe_due(int layer, int64_t pos0, int64_t end, int64_
 }
 
 bool Tiers::magnify(int layer, const int32_t* ids, int64_t rows, int64_t stride, const int32_t* width,
-                    const int32_t* n_kv, int64_t p0, int64_t T, double probe_ms, bool log, std::string& err) {
+                    const int32_t* n_kv, int64_t p0, int64_t T, double probe_ms, bool log, std::string& err,
+                    const int32_t* best, int64_t best_cells) {
     State& a = *s_;
     Layer* L = a.at(layer);
     if (L == nullptr) return true;
@@ -1218,21 +1219,23 @@ bool Tiers::magnify(int layer, const int32_t* ids, int64_t rows, int64_t stride,
     const int64_t A = std::min(a.arch_hi, L->blocks), zone = a.zone;
     std::vector<int32_t> votes;
     const VoteCount c = count_votes(ids, rows, stride, width, n_kv, a.page, zone, A, votes);
+    const std::vector<int32_t> shared = votes;   // the picks alone, for the line below
+    const int64_t firsts = best != nullptr ? add_row_best(best, rows, best_cells, a.page, zone, A, votes) : 0;
     L->heat.add(votes, c.probed);
     const int64_t keep = std::min<int64_t>(std::max<int64_t>(0, A - zone), a.magnifier);
     const std::vector<int32_t> order = L->heat.hottest(zone, A, keep);
     int64_t kept_votes = 0;
-    for (int32_t b : order) kept_votes += votes[(size_t) b];
+    for (int32_t b : order) kept_votes += shared[(size_t) b];
     const double choose_ms = ms_since(t0);
     const auto t1 = std::chrono::steady_clock::now();
     if (!a.magnify_blocks(*L, order.data(), (int64_t) order.size(), err)) return false;
     if (log)
         basalt::log::info("basalt", "magnifier: layer %d chunk @%lld+%lld: archive %lld blocks, %lld probe rows wanted "
-                          "%.1f%% of their picks from it, %lld blocks back hold %.1f%% of those (probe %.1f ms, bring "
-                          "back %.1f ms)", L->index, (long long) p0, (long long) T, (long long) a.arch_hi,
+                          "%.1f%% of their picks from it, %lld blocks back hold %.1f%% of those, %lld of them a row's "
+                          "best (probe %.1f ms, bring back %.1f ms)", L->index, (long long) p0, (long long) T, (long long) a.arch_hi,
                           (long long) c.probed, c.picks > 0 ? 100.0 * (double) c.wanted / (double) c.picks : 0.0,
                           (long long) keep, c.wanted > 0 ? 100.0 * (double) kept_votes / (double) c.wanted : 100.0,
-                          probe_ms + choose_ms, ms_since(t1));
+                          (long long) firsts, probe_ms + choose_ms, ms_since(t1));
     return true;
 }
 

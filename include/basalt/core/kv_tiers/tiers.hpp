@@ -154,9 +154,11 @@ public:
     ProbeSchedule::Due probe_due(int layer, int64_t pos0, int64_t end, int64_t p0, int64_t T);
     /// The own archive's choice from the probe rows' selections (count_votes's arguments): the hottest archived blocks
     /// come back exact in place of the least wanted ones. The caller's stream must be idle. `log` writes the chunk's
-    /// line (with the caller's probe time).
+    /// line (with the caller's probe time). `best` (or null): the rows' few best archived cells, `best_cells` a row
+    /// (add_row_best): they come first.
     bool magnify(int layer, const int32_t* ids, int64_t rows, int64_t stride, const int32_t* width, const int32_t* n_kv,
-                 int64_t p0, int64_t T, double probe_ms, bool log, std::string& err);
+                 int64_t p0, int64_t T, double probe_ms, bool log, std::string& err, const int32_t* best = nullptr,
+                 int64_t best_cells = 0);
     /// The zone's choice: the parts' blocks the R probe rows (scored by `score`) want most come into the zone.
     bool zone_probe(int layer, int64_t R, const ScoreKeys& score, std::string& err);
 

@@ -23,7 +23,8 @@ namespace qsa_tiers {
 kv_tiers::Tiers& tiers();
 
 /// Before the sessions are built: the window in cells (0: off), the magnifier's cells per layer, the block (page) in
-/// cells, the folder, a KVTC calibration (empty or "none": exact records), the MEMORY mode's cells on the card (0: off).
+/// cells, the folder, a KVTC calibration (empty or "none": exact records), the MEMORY mode's cells on the card (0: off),
+/// exact records beside the calibration's.
 void configure(int64_t window_cells, int64_t magnifier_cells, int64_t page_cells, const std::string& dir,
                const std::string& codec, int64_t memory_cells, bool exact);
 bool on();
@@ -54,7 +55,15 @@ int64_t read_chunk_max();
 bool read_group_fits(int64_t chunk, int64_t group);
 /// A decode window writing [lo, hi): a rewind into what the archive holds (kv_tiers::Tiers::rewind_window).
 bool rewind_window(SessionState& s, int64_t lo, int64_t hi, const kv_tiers::Drain& drain, std::string& err);
-/// A decode window ending at `hi` (kv_tiers::Tiers::ensure).
+/// Where a decode window keeps its rows' indexer queries (kernels/kv_votes.hpp, kv_rows_keep), or null: with
+/// --exp kv_follow=N the magnifier chooses again every N answered positions, from the queries the answer itself made.
+struct AnswerRows {
+    float* q = nullptr;
+    int32_t* pos = nullptr;
+    int rows = 0;
+};
+AnswerRows answer_rows(int tier_layer);
+/// A decode window ending at `hi` (kv_tiers::Tiers::ensure), and the magnifier following the answer when it is due.
 bool ensure(SessionState& s, int64_t hi, const kv_tiers::Drain& drain, std::string& err);
 
 int64_t zone_max();
