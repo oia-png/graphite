@@ -8,15 +8,17 @@
 // Meta format 2: "2 first end record_bytes layers key_dim records_bytes keys_bytes"; record b sits at
 // (b - first) * record_bytes. Format 1, the first parts: "first end record_bytes layers key_dim"; record b at
 // b * record_bytes. A part of another layout (another codec calibration, another model) stays on disk but is not searched;
-// so does a part whose codec mark names another codec. A part without a mark (written before marks) is adopted: marked
-// with the codec of the first start that reads it.
+// so does a part whose codec mark names another codec, and a part without a mark (written before marks: its codec is
+// not known; a part-<id>.codec naming the codec it was made with makes it searchable).
 //
 // Every part-* file counts against the disk budget; over it the parts this run cannot search go first, then the oldest.
-// One engine per folder is the intended use; a second one is not locked out but cannot clobber the first: each process
-// keeps its records of the conversation in progress in its own live-<pid>.kvtc (exact records: live-<pid>-L<layer>.bin),
-// removed at its normal exit and at a later start once that process is gone; a part file no meta claims is only
-// removed once it is older than a minute (it may be another process's write in progress).
+// One engine per folder: the first to open it holds <dir>/parts/.lock until it closes, and a second runs without parts.
+// Each process keeps its records of the conversation in progress in its own live-<pid>.kvtc (exact records:
+// live-<pid>-L<layer>.bin), removed at its normal exit and at a later start once that process is gone; a part file no
+// meta claims is only removed once it is older than a minute (it may be another process's write in progress).
 #pragma once
+#include "basalt/platform/file.hpp"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -53,8 +55,15 @@ public:
     /// The folder `dir` (created with <dir>/parts), the layout parts must have to be searched and the disk budget of the
     /// parts in bytes. Stale live files of processes that ended are removed. False with `err` when the folder cannot
     /// be made.
+    /// False with `err` as well when another engine holds the folder (its lock).
     bool open(const std::string& dir, const PartLayout& layout, uint64_t budget_bytes, std::string& err);
     bool is_open() const { return !dir_.empty(); }
+    /// Lets the folder go (its lock); open() may follow.
+    void close();
+    PartStore() = default;
+    ~PartStore() { close(); }
+    PartStore(const PartStore&) = delete;
+    PartStore& operator=(const PartStore&) = delete;
 
     /// This process's file of live records (the conversation in progress, format 2 offsets).
     const std::string& live_path() const { return live_; }
@@ -80,7 +89,9 @@ private:
     PartLayout layout_;
     uint64_t budget_ = 0;
     int64_t next_id_ = 1;
+    int64_t unmarked_ = 0;   // the parts without a codec mark the last scan found (said once a change)
     std::vector<PartInfo> parts_;
+    basalt::platform::FileLock lock_;
 
     std::string path(int64_t id, const char* ext) const;
     uint64_t record_offset(const PartInfo& p, int64_t block) const;

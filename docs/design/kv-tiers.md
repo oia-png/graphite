@@ -144,7 +144,9 @@ bytes E2M1 nibbles (value j the low nibble of byte j, j + 16 the high one); valu
   `none` is exact records.
 - Codec identity: `Codec::id()` = FNV-1a 64 of the calibration file. A part gets the mark `part-<id>.codec`; the meta
   stays format 2 (the 0.7.0-based build reads such parts and leaves the mark). A part marked by another codec is not
-  searched; a part without a mark is adopted under the codec of the first start that reads it (logged).
+  searched, nor is a part without a mark (its codec is not known; a warning names the folder, and a part-<id>.codec
+  holding the id of the codec it was made with makes it searchable). One engine per parts folder: the first holds
+  `parts/.lock`, a second runs without parts (a warning).
 
 ## Flags (one set, every model that implements the hooks)
 
