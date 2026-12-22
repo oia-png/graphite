@@ -67,7 +67,6 @@ int main() {
         spec.range = core::FileRange(path, 0, data.size());
         spec.diag_tier_ram = kRam;   // the rest of the experts stay in the file
         spec.diag_tier_vram = kSlots;
-        spec.diag_tier_frozen = true;   // no promotion: only the visits' reads move bytes
         spec.visit_reads = true;
         spec.diag_layer_places = !pool;
         core::ExpertTier tier(spec);
@@ -131,6 +130,43 @@ int main() {
             CHECK(tier.ram_table()[(size_t) o] < 0);
             if (!pool) CHECK(o / kExperts == layer);
         }
+        for (int l = 0; l < kLayers; ++l) CHECK(places_hold(l));
+
+        // a promotion and a visit's reads want the same place: a RAM expert of layer 2 earns a card slot, its copy queued
+        // behind the window (the place is its source); a visit's reads that need every place then must leave that one,
+        // and once the copy goes out the card holds the expert's own bytes
+        const int lp = 2;
+        int src = -1;
+        for (int e = 0; e < kExperts && src < 0; ++e)
+            if (tier.ram_table()[(size_t) lp * kExperts + e] >= 0 && !tier.locate(lp, e).dev) src = e;
+        CHECK(src >= 0);
+        const int32_t src_place = tier.ram_table()[(size_t) lp * kExperts + (size_t) src];
+        for (int u = 0; u < 12; ++u) {   // policy::kPromoteUses CPU uses earn the slot
+            tier.begin_token(1);
+            CHECK(tier.lookup(lp, &src, 1, lk, err));
+            tier.promote(lp, lk);
+        }
+        std::vector<int32_t> all_file;
+        for (int e = 0; e < kExperts; ++e)
+            if (tier.ram_table()[(size_t) lp * kExperts + e] < 0 && !tier.locate(lp, e).dev) all_file.push_back(e);
+        std::vector<const uint8_t*> hosts(all_file.size(), nullptr);
+        tier.read_visit(lp, all_file.data(), (int) all_file.size(), all_file.data(), (int) all_file.size(), hosts.data());
+        CHECK(tier.await_reads(err));
+        CHECK(tier.ram_table()[(size_t) lp * kExperts + (size_t) src] == src_place);   // the copy's source kept its place
+        for (const int32_t o : tier.visit_evicted()) CHECK(o != lp * kExperts + src);
+        cudaEvent_t ev = nullptr;
+        CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess);
+        CHECK(cudaEventRecord(ev, nullptr) == cudaSuccess);
+        tier.issue_after(lp, ev);
+        tier.settle();
+        if (const uint8_t* dev = tier.locate(lp, src).dev) {
+            std::vector<uint8_t> back(blob);
+            CHECK(cudaMemcpy(back.data(), dev, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+            CHECK(std::memcmp(back.data(), expected(lp, src), blob) == 0);
+        } else {
+            std::printf("expert_tier_visit_reads_test: no promotion (pool %d): the card copy not checked\n", (int) pool);
+        }
+        cudaEventDestroy(ev);
         for (int l = 0; l < kLayers; ++l) CHECK(places_hold(l));
         cudaFreeHost(h_rows);
     }
