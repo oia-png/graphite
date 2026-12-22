@@ -85,6 +85,7 @@ struct AttnArgs {
     void* xq;                  // non-null (with the gated output): the gated rows' q8_1 blocks
     int n_rows = 0;            // verify_attn without SEG: the rows (all of one sequence)
     bool rot = false;          // the pools hold rotated K/V: un-turn each head's output before the gate
+    bool packed = false;       // verify_attn: chunk n_chunks - 1 is the packed cells' partial (kernels/kvtc_attn.hpp)
 };
 
 // k8 of the row's dimensions [d0, d0+8) as the reference's load8 computes them

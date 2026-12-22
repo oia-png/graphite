@@ -1,6 +1,7 @@
 # KVTC calibrated in the engine, read natively by the kernels, and the MEMORY mode: design
 
-Status: (a) the calibrator is built; (b) and (c) are the design for the next step. It builds on the K/V tiers
+Status: (a) the calibrator is built; (b) decode and (c) the MEMORY mode on the card are built; the prompt path's reading
+of packed blocks and the zone of packed part blocks are the next step. It builds on the K/V tiers
 ([kv-tiers.md](kv-tiers.md): window, archive, magnifier, parts, the block table) and the KVTC codec
 (`core/kv_tiers/kvtc_codec.hpp`, file KVTCQW40 v1).
 
@@ -63,22 +64,31 @@ scores every block from the indexer's keys (kept on the card for the whole conte
 selected, a hidden one (`-3`) cannot. Kernels that do not read the packed form treat a negative entry as weight 0
 (upstream's rule), so a layer without it loses those cells, never reads out of the pool.
 
-**Decode** (`qsa_dec_fused*`, `qsa_decode_attn*`): a selection's cells split into exact cells (today's path) and packed
-cells, read in coefficient space, and the two softmax partials merge (log-sum-exp, as the Kitty split pass does).
-With the layer's slices `B_K[c]`, `B_V[c]` (`[kept][2 heads][256]`) and the query brought out of the Hadamard domain
-once per token:
+**Decode** (built: `kernels/kvtc_attn.hpp`, folded into the verify windows' merge `qsa_dec_attn`): a selection's cells
+split into exact cells (today's chunks; a packed entry is negative, so they skip it) and packed cells, read in
+coefficient space as one more chunk of the merge (log-sum-exp in the log2 domain, as the exact chunks). With the
+layer's slices `B_K[c]`, `B_V[c]` (`[kept][2 heads][256]`) and the query brought out of the Hadamard domain once per
+row:
 
 - keys, split at the rotation: `q . k = q_pass . (mu_pass + Y B_pass) + q_rot . R(pos) (mu_rot + Y B_rot)`. The pass
-  part (192 dims a head) is the coefficients times `P = B_pass q_pass` (`[kept][24]`, once per token); the rotated
-  part (64 dims a head) is rebuilt per cell (`Y B_rot`, `[kept][128]`) and turned by the cell's own position. One GEMM
-  `Y [cells][kept] x [P | B_rot] [kept][24 + 128]` on the tensor cores (fp16 operands, fp32 sums), coefficients
-  unpacked into shared memory with a per-component bit-offset table.
-- values in coefficient space: `z = sum_j a_j y_j` (`A [24][cells] x Y_V [cells][kept]`), then once per token
-  `out = mu_V + z B_V` with `B_V` taken into the Hadamard domain at load, so the output joins the exact partial as is.
-- the bound at a whole selection of packed cells (2048, 1 bit, about 3000 components kept): about 2.5 MiB read and
+  part (192 dims a head) is the coefficients times `P = B_pass q_pass` (`[kept][16]`, once per row); the rotated part
+  (64 dims a head) is rebuilt once per window for the union of the rows' blocks (`Y B_rot`, `[kept][128]`) and turned
+  by each cell's own position.
+- values in coefficient space: `z = sum_j p_j y_j` (`P [16][cells] x Y_V [cells][kept]`), then once per row
+  `out = l (mu_V + (z / l) B_V)` with `B_V` taken into the Hadamard domain at load, so the partial joins the exact
+  ones as they are (`z / l` keeps the fp16 operand in range).
+- every product is a tensor-core GEMM (fp16 operands, fp32 sums) whose loader unpacks the coefficients from the pool's
+  records into shared memory, eight components at a time: a group's symbols are contiguous within a position, so a
+  table of each group's first bit and widths and one of each component's levels is all it reads besides the record.
+  No unpacked copy of a record is stored.
+- a row's arithmetic is fixed by its own cells (bit for bit the same alone as in its window); the union holds every
+  row's blocks of a window, so none is dropped.
+- the bound at a whole selection of packed cells (2048, 1 bit, about 2400 components kept): about 2.5 MiB read and
   2 GFLOP per layer per token (exact NVFP4: 1.1 MiB). Only packed cells pay it.
 
-**Prompt** (`qsa_prompt_attn*`, the union kernels): a chunk's rows share their blocks, so rebuilding is cheaper than
+**Prompt** (next step; today a prompt chunk reads packed blocks as hidden, so packed cells serve decode only: a prompt
+sees the window, the blocks the magnifier restored and the zone) (`qsa_prompt_attn*`, the union kernels): a chunk's
+rows share their blocks, so rebuilding is cheaper than
 projecting each row: the union of packed blocks a chunk's selections name is decoded once per chunk and layer into
 scratch slots (the codec's decode path: GEMM, RoPE at the block's position, Hadamard, NVFP4), their table entries point
 there for the chunk, and the prompt kernels run unchanged. A union past the scratch reads its coldest blocks as hidden.
@@ -97,10 +107,14 @@ window. It needs `--kv-window`, `--kv nvfp4` and `--kv-archive-codec`.
 1. **archive**: the record into the live records and, at the conversation's end, a part (RAM cache, disk), as now;
 2. **card**: the same bytes into a slot of the packed pool; the block's entries become packed instead of hidden.
 
-**On the card.** The packed pool holds up to `C = N / 4` records (1 bit: 5120 B a block, 1.25 GiB per 1M tokens; 0.5 bit
-half that), reserved at start before the expert cache is sized, and logged. The pool is a ring: past `N` the oldest
-packed block leaves the card (hidden again), its record stays in the archive. A start that cannot place the pool is
-refused with the largest `N` that fits.
+**On the card** (built). The packed pool holds up to `C = N / 4` records (1 bit: 5120 B a block, 1.25 GiB per 1M
+tokens; 0.5 bit half that), allocated while the layers are built, so before the expert cache is sized from what is
+left, and logged with its rate and size per 1M cells. The rate is the calibration file's: both copies are the same
+bytes. The pool is a ring (`core/kv_tiers/packed_ring.hpp`): past `N` the oldest packed block leaves the card (hidden
+again), its record stays in the archive; a rewind drops the copies of the stale blocks, a new conversation empties it.
+The table shows a packed block as packed to decode (`Tiers::ensure`) and as hidden to the prompt path
+(`Tiers::prepare`). A start that cannot place the pool is refused with the largest `N` that fits. The verify windows'
+scratch for the packed path is counted with their arena before the cache is sized.
 
 **Earlier conversations.** A record has no position (its keys are stored without RoPE; the kernel applies the cell's),
 so a part's block placed in the memory zone is just a table entry and its indexer keys turned to the zone's position.
@@ -134,6 +148,6 @@ disk.
 
 1. The calibrator and a calibration on NVFP4 pages. Done.
 2. The packed pool and its table entries for QSA layers; decode reads packed cells (coefficient path) with the parity
-   tests; `--memory N` with both copies; prompts read packed blocks as hidden.
+   tests; `--memory N` with both copies; prompts read packed blocks as hidden. Done.
 3. Prompt unions decode their packed blocks; the zone of packed part blocks.
 4. Measurements, then defaults.

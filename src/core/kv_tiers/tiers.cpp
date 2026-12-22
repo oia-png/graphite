@@ -13,6 +13,7 @@
 #include <cmath>
 #include <filesystem>
 #include <map>
+#include <set>
 
 namespace basalt::core::kv_tiers {
 namespace {
@@ -115,6 +116,7 @@ struct Tiers::State {
     PartStore store;                           // the parts folder: earlier conversations
     std::vector<std::vector<uint16_t>> pool;   // searched blocks' keys per layer [n][key_dim] (RoPE removed)
     std::vector<int32_t> src_part, src_block;  // each searched block's part (index into store.parts()) and block
+    std::set<int64_t> bad_parts;               // parts whose records could not be read: left out of the zone
     uint16_t* d_half = nullptr;                // the parts' scoring scratch
     __half* d_keys = nullptr;
     float* d_scores = nullptr;
@@ -160,8 +162,8 @@ struct Tiers::State {
         return L.ring.coldest(std::max<int64_t>(1, zone), arch_hi, &L.heat.heat(), keep, k);
     }
     bool bring_back(Layer& L, std::vector<int32_t>& blocks, std::string& err);
-    bool place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo, int64_t b_hi, const Drain& drain, bool& synced,
-               std::string& err);
+    bool place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo, int64_t b_hi, int64_t b_keep, const Drain& drain,
+               bool& synced, std::string& err);
     bool search_parts();
     bool keep_part(int64_t first, int64_t end_b, int64_t& id, std::string& why);
     bool keep_current(const std::vector<Layer*>& Ls, int64_t cells, const Drain& drain, std::string& err);
@@ -479,9 +481,10 @@ bool Tiers::State::bring_back(Layer& L, std::vector<int32_t>& blocks, std::strin
 }
 
 // slots for blocks [b_lo, b_hi) in every layer: the window's blocks older than lo - window go to the archive first,
-// then the coldest archived blocks give their slots up; a chunk larger than the margin archives more of the window
-bool Tiers::State::place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo, int64_t b_hi, const Drain& drain,
-                         bool& synced, std::string& err) {
+// then the coldest archived blocks give their slots up; a chunk larger than the margin archives more of the window.
+// Nothing from block b_keep on is archived: no layer has written it yet (a group of chunks prepared before its layers)
+bool Tiers::State::place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo, int64_t b_hi, int64_t b_keep,
+                         const Drain& drain, bool& synced, std::string& err) {
     bool short_any = false;
     for (Layer* L : Ls) short_any |= L->ring.free_pages() < L->ring.missing(b_lo, b_hi);
     if (short_any) {
@@ -489,7 +492,7 @@ bool Tiers::State::place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo
             if (!drain(err)) return false;
             synced = true;
         }
-        const int64_t lo_b = lo / page;
+        const int64_t lo_b = std::min(lo / page, b_keep);
         const int64_t boundary = std::min(lo_b, std::max<int64_t>(0, lo - window) / page);
         if (!archive_to(boundary, err)) return false;
         int64_t extra = 0;
@@ -513,7 +516,7 @@ bool Tiers::State::place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo
         }
         if (L->ring.free_pages() < need) {
             err = "K/V archive: the ring of " + std::to_string(ring) + " slots cannot hold " + std::to_string(need) +
-                  " more blocks";
+                  " more blocks" + (b_keep < b_lo ? " (a group of prompt chunks that no layer has written yet)" : "");
             return false;
         }
         for (int64_t b = b_lo; b < b_hi; ++b)
@@ -552,6 +555,7 @@ bool Tiers::State::search_parts() {
         }
     }
     for (Layer* L : order) L->part_heat.init((int64_t) src_part.size(), kDecay, kHold);
+    bad_parts.clear();
     return true;
 }
 
@@ -671,8 +675,27 @@ void Tiers::configure(const Config& c) {
 
 bool Tiers::on() const { return s_->window > 0; }
 int64_t Tiers::ring_slots() const { return s_->ring; }
+int64_t Tiers::read_chunk_max() const { return kMarginCells; }
+bool Tiers::read_group_fits(int64_t chunk, int64_t group) const {
+    return chunk <= kMarginCells && (group - 1) * chunk <= s_->window;
+}
 int64_t Tiers::magnifier_blocks() const { return s_->magnifier; }
 int64_t Tiers::archived() const { return s_->arch_hi; }
+
+Tiers::Packed Tiers::packed() const {
+    Packed p;
+    if (s_->d_pool == nullptr) return p;
+    p.pool = s_->d_pool;
+    p.rec_bytes = s_->codec.record_bytes();
+    p.blocks = s_->packed.blocks();
+    p.tables = s_->codec.tables();
+    return p;
+}
+
+int Tiers::layer_index(int layer) const {
+    const Layer* L = s_->at(layer);
+    return L != nullptr ? L->index : -1;
+}
 
 int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
     State& a = *s_;
@@ -696,17 +719,26 @@ int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
             // the MEMORY mode's pool: a record for each block of up to --memory cells, on the card
             const int64_t slots = std::min((a.memory_cells + a.page - 1) / a.page, spec.blocks);
             const uint64_t bytes = (uint64_t) slots * (uint64_t) a.codec.record_bytes();
-            if (cudaMalloc((void**) &a.d_pool, (size_t) bytes) != cudaSuccess) {
+            if (cudaMalloc((void**) &a.d_pool, (size_t) bytes + basalt::kernels::kKvtcPoolTail) != cudaSuccess) {
                 (void) cudaGetLastError();
                 a.d_pool = nullptr;
+                size_t fr = 0, total = 0;
+                (void) cudaMemGetInfo(&fr, &total);
+                const size_t spare = (size_t) 64 << 20;   // the start's later buffers
+                const int64_t fits = fr > spare ? (int64_t) ((fr - spare) / (size_t) a.codec.record_bytes()) * a.page : 0;
                 err = "K/V memory: no room on the card for " + std::to_string(bytes >> 20) + " MiB of records (" +
-                      std::to_string(slots * a.page) + " cells): a smaller --memory";
+                      std::to_string(slots * a.page) + " cells): at most --memory " + std::to_string(fits);
                 return -1;
             }
             a.packed.init(spec.blocks, slots);
-            basalt::log::info("basalt", "K/V memory: %lld cells past the window coded on the card, %lld records of %lld "
-                              "bytes (%.0f MiB)", (long long) (slots * a.page), (long long) slots,
-                              (long long) a.codec.record_bytes(), (double) bytes / 1048576.0);
+            if (!a.codec.prepare_reading(err)) return -1;
+            // the rate: the calibration's bits a K or V value (one record holds both tables of every layer)
+            const basalt::kernels::KvtcTables& t = a.codec.tables();
+            const double rate = (double) t.payload_bits / (2.0 * (double) t.dims);
+            basalt::log::info("basalt", "K/V memory: %lld cells past the window coded on the card at %.2f bits a value, "
+                              "%lld records of %lld bytes (%.0f MiB; %.0f MiB per 1M cells)", (long long) (slots * a.page),
+                              rate, (long long) slots, (long long) a.codec.record_bytes(), (double) bytes / 1048576.0,
+                              (double) a.codec.record_bytes() * (1048576.0 / (double) a.page) / 1048576.0);
         }
         a.zrecs.assign((size_t) (kvtc::Codec::kBatch * a.codec.record_bytes()), 0);
         // the parts' scoring scratch (allocated while the layers are built)
@@ -761,6 +793,10 @@ int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
     L->rope_base = spec.rope_base;
     L->ring.init(spec.blocks, a.ring);
     a.readers = a.readers && spec.packed;
+    if (a.d_pool != nullptr && !spec.packed) {
+        err = "K/V memory: --memory needs every attention layer to read packed blocks in decode; this one does not";
+        return -1;
+    }
     L->table.init(spec.table, spec.blocks, spec.slot_mul, L->ring);   // the card's table starts as this
     L->heat.init(spec.blocks, kDecay, kHold);
     if (!a.coded) {
@@ -786,7 +822,8 @@ void Tiers::remove_layer(int layer) {
     a.layers[(size_t) layer].reset();
 }
 
-bool Tiers::prepare(const std::vector<int>& layers, int64_t lo, int64_t hi, const Drain& drain, std::string& err) {
+bool Tiers::prepare(const std::vector<int>& layers, int64_t lo, int64_t hi, const Drain& drain, std::string& err,
+                    int64_t unwritten) {
     State& a = *s_;
     if (!on() || hi <= lo) return true;
     const auto t0 = std::chrono::steady_clock::now();
@@ -853,7 +890,8 @@ bool Tiers::prepare(const std::vector<int>& layers, int64_t lo, int64_t hi, cons
         a.disk_hi = std::max(a.arch_hi, std::min(a.disk_hi, b_lo));
         a.drop_packed_from(a.disk_hi);
     }
-    if (!a.place(Ls, lo, b_lo, b_hi, drain, synced, err)) return false;
+    const int64_t b_keep = unwritten >= 0 && unwritten < lo ? unwritten / a.page : b_lo;
+    if (!a.place(Ls, lo, b_lo, b_hi, b_keep, drain, synced, err)) return false;
     for (Layer* L : Ls)
         if (!a.upload(*L, err)) return false;
     a.end = hi;
@@ -871,6 +909,14 @@ bool Tiers::prepare(const std::vector<int>& layers, int64_t lo, int64_t hi, cons
     return true;
 }
 
+bool Tiers::rewind_window(const std::vector<int>& layers, int64_t lo, int64_t hi, const Drain& drain,
+                          std::string& err) {
+    State& a = *s_;
+    if (!on() || lo <= 0 || lo >= a.end || lo / a.page >= a.disk_hi) return true;
+    if (!prepare(layers, lo, std::max(hi, lo + 1), drain, err)) return false;
+    return a.show_packed(true, drain, err);   // prepare() hid them for a prompt; decode reads them
+}
+
 bool Tiers::ensure(const std::vector<int>& layers, int64_t hi, const Drain& drain, std::string& err) {
     State& a = *s_;
     if (!on() || hi > a.end + 4096) return true;
@@ -881,7 +927,7 @@ bool Tiers::ensure(const std::vector<int>& layers, int64_t hi, const Drain& drai
     const int64_t n_blocks = Ls[0]->blocks, lo = a.end, to = hi + kAheadCells;
     const int64_t b_lo = std::min(lo / a.page, n_blocks), b_hi = std::min((to + a.page - 1) / a.page, n_blocks);
     bool synced = false;
-    if (!a.place(Ls, lo, b_lo, b_hi, drain, synced, err)) return false;
+    if (!a.place(Ls, lo, b_lo, b_hi, b_lo, drain, synced, err)) return false;
     for (Layer* L : Ls)
         if (!a.upload(*L, err)) return false;
     a.end = to;
@@ -971,6 +1017,8 @@ int64_t Tiers::begin_conversation(const std::vector<int>& layers, int64_t cells,
     a.disk_hi = a.zone;
     for (Layer* L : Ls) {
         L->ring.reset();
+        L->heat.clear();        // the last conversation's votes are not this one's
+        L->part_heat.clear();
         L->zone_src.assign((size_t) a.zone, -1);
         L->zone_half.assign((size_t) (a.zone * a.key_dim), 0);
         if (!a.upload(*L, err)) return -1;
@@ -1057,9 +1105,17 @@ bool Tiers::zone_probe(int layer, int64_t R, const ScoreKeys& score, std::string
     });
     const auto pt2 = std::chrono::steady_clock::now();
     const int64_t rec = a.codec.record_bytes();
+    // a part whose records cannot be read (deleted or cut while the engine runs) is left out of the zone, said once:
+    // never an error of the request
+    incoming.erase(std::remove_if(incoming.begin(), incoming.end(),
+                                  [&](int32_t g) {
+                                      return a.bad_parts.count(a.store.parts()[(size_t) a.src_part[(size_t) g]].id) != 0;
+                                  }),
+                   incoming.end());
+    size_t next_slot = 0;
     for (size_t at = 0; at < incoming.size(); at += (size_t) kvtc::Codec::kBatch) {
         const size_t m = std::min<size_t>((size_t) kvtc::Codec::kBatch, incoming.size() - at);
-        std::vector<int32_t> slots(m), phys(m);
+        std::vector<uint8_t> ok(m, 1);
         // the batch's records, one read pass per part
         std::map<int32_t, std::vector<size_t>> by_part;
         for (size_t i = 0; i < m; ++i) by_part[a.src_part[(size_t) incoming[at + i]]].push_back(i);
@@ -1069,22 +1125,31 @@ bool Tiers::zone_probe(int layer, int64_t R, const ScoreKeys& score, std::string
             std::vector<uint8_t> got(idx.size() * (size_t) rec);
             for (size_t k = 0; k < idx.size(); ++k) blocks[k] = a.src_block[(size_t) incoming[at + idx[k]]];
             if (!a.store.read_records(p, blocks.data(), (int64_t) blocks.size(), got.data())) {
-                err = "K/V archive: reading the records of part " + std::to_string(p.id) + " failed";
-                return false;
+                if (a.bad_parts.insert(p.id).second)
+                    basalt::log::warn("basalt", "K/V archive: the records of part %lld cannot be read: left out of the "
+                                      "memory zone", (long long) p.id);
+                for (size_t k : idx) ok[k] = 0;
+                continue;
             }
             for (size_t k = 0; k < idx.size(); ++k)
                 std::copy(got.begin() + k * rec, got.begin() + (k + 1) * rec, a.zrecs.begin() + idx[k] * rec);
         }
+        // the readable blocks, their records moved down in turn, into the next free slots
+        std::vector<int32_t> slots, phys;
         for (size_t i = 0; i < m; ++i) {
-            const int32_t g = incoming[at + i];
-            slots[i] = free_slots[at + i];
-            phys[i] = L->ring.page_of(slots[i]);
-            L->zone_src[(size_t) slots[i]] = g;
+            if (!ok[i]) continue;
+            const size_t n = slots.size();
+            if (n != i) std::copy(a.zrecs.begin() + i * rec, a.zrecs.begin() + (i + 1) * rec, a.zrecs.begin() + n * rec);
+            const int32_t g = incoming[at + i], z = free_slots[next_slot++];
+            slots.push_back(z);
+            phys.push_back(L->ring.page_of(z));
+            L->zone_src[(size_t) z] = g;
             std::copy(pool.begin() + (int64_t) g * dim, pool.begin() + ((int64_t) g + 1) * dim,
-                      L->zone_half.begin() + (int64_t) slots[i] * dim);
+                      L->zone_half.begin() + (int64_t) z * dim);
         }
-        if (!a.codec.decompress(a.pools_of(0), a.pools_of(1), L->index, slots.data(), phys.data(), (int64_t) m,
-                                L->cos_tab, L->sin_tab, a.zrecs.data(), a.stream, err))
+        if (!slots.empty() && !a.codec.decompress(a.pools_of(0), a.pools_of(1), L->index, slots.data(), phys.data(),
+                                                  (int64_t) slots.size(), L->cos_tab, L->sin_tab, a.zrecs.data(),
+                                                  a.stream, err))
             return false;
     }
     if (!incoming.empty()) {

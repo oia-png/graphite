@@ -401,11 +401,15 @@ __global__ void __launch_bounds__(THREADS) verify_attn_merge(AttnArgs a) {
     const float* part_m = part_acc + (size_t) a.n_chunks * a.n_kv_heads * G * HD;
     const float* part_l = part_m + (size_t) a.n_chunks * a.n_kv_heads * G;
     const int n_ids = __ldg(a.steps + (size_t) qi * kStepCount + kStepWidth);
-    const int nc = min(a.n_chunks, (n_ids + VSPAN - 1) / VSPAN);
+    // the spans the row's width reaches, then the packed cells' chunk when there is one
+    const int ne = a.n_chunks - (a.packed ? 1 : 0);
+    const int nce = min(ne, (n_ids + VSPAN - 1) / VSPAN);
+    const int nc = nce + (a.packed ? 1 : 0);
+    auto chunk_of = [&](int j) { return j < nce ? j : a.n_chunks - 1; };
     const int kvh = h / G, hl = h % G;
     float mx = -INFINITY;
     for (int c = d; c < nc; c += THREADS) {
-        const int slot = kvh * a.n_chunks + c;
+        const int slot = kvh * a.n_chunks + chunk_of(c);
         const float m = part_m[slot * G + hl], l = part_l[slot * G + hl];
         s_w[c] = m;
         s_l[c] = l;
@@ -416,7 +420,7 @@ __global__ void __launch_bounds__(THREADS) verify_attn_merge(AttnArgs a) {
     const size_t cs = (size_t) G * HD;
     float xp[PRE];
 #pragma unroll
-    for (int j = 0; j < PRE; ++j) xp[j] = j < nc ? pa[(size_t) j * cs] : 0.0f;
+    for (int j = 0; j < PRE; ++j) xp[j] = j < nc ? pa[(size_t) chunk_of(j) * cs] : 0.0f;
     mx = warp_max(mx);
     if ((d & 31) == 0) s_red[d >> 5] = mx;
     __syncthreads();
@@ -438,7 +442,7 @@ __global__ void __launch_bounds__(THREADS) verify_attn_merge(AttnArgs a) {
         const float w = s_w[c];
         if (w == 0.0f) continue;
         L = fmaf(s_l[c], w, L);
-        acc = fmaf(pa[(size_t) c * cs], w, acc);
+        acc = fmaf(pa[(size_t) chunk_of(c) * cs], w, acc);
     }
     const int n_head = a.n_kv_heads * G;
     float o = L > 0.0f ? acc / L : 0.0f;
@@ -504,7 +508,7 @@ template <int KIND> void opt_in_merge(void (*kernel)(AttnArgs), size_t bytes) {
 constexpr int VNW_ONE = 8, VSTG_ONE = 4;
 constexpr int VRP_WIDE = 2, VNW_WIDE = 2 * VRP_WIDE, VSTG_WIDE = 1;
 template <bool SEG, bool FP4 = false> void verify_attn_launch(AttnArgs a, int n_rows, cudaStream_t st, void* merge_after) {
-    a.n_chunks = v_spans(a.cap);
+    a.n_chunks = v_spans(a.cap) + (a.packed ? 1 : 0);
     const dim3 grid((unsigned) v_spans(a.cap), (unsigned) a.n_kv_heads, (unsigned) n_rows);
     if (n_rows == 1) {
         constexpr auto k = verify_attn<1, VNW_ONE, VSTG_ONE, SEG, FP4>;

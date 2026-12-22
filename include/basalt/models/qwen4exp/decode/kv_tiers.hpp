@@ -36,8 +36,16 @@ bool attach(QsaState& st, const std::vector<std::pair<uint8_t*, uint64_t>>& arra
             const basalt::kernels::QsaShapes& s, std::string& err);
 void release(QsaState& st);
 
-/// The prompt chunk [lo, hi) of the session's sequence gets its slots (kv_tiers::Tiers::prepare).
-bool prepare(SessionState& s, int64_t lo, int64_t hi, const kv_tiers::Drain& drain, std::string& err);
+/// The prompt chunk [lo, hi) of the session's sequence gets its slots (kv_tiers::Tiers::prepare); `unwritten` (-1: lo)
+/// the first position no layer has written yet (a layered group's first chunk).
+bool prepare(SessionState& s, int64_t lo, int64_t hi, const kv_tiers::Drain& drain, std::string& err,
+             int64_t unwritten = -1);
+/// The longest prompt chunk and whether a layered group of `group` chunks of `chunk` fits the tiers' ring
+/// (kv_tiers::Tiers::read_chunk_max, read_group_fits).
+int64_t read_chunk_max();
+bool read_group_fits(int64_t chunk, int64_t group);
+/// A decode window writing [lo, hi): a rewind into what the archive holds (kv_tiers::Tiers::rewind_window).
+bool rewind_window(SessionState& s, int64_t lo, int64_t hi, const kv_tiers::Drain& drain, std::string& err);
 /// A decode window ending at `hi` (kv_tiers::Tiers::ensure).
 bool ensure(SessionState& s, int64_t hi, const kv_tiers::Drain& drain, std::string& err);
 

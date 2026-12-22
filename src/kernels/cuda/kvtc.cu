@@ -1,6 +1,7 @@
 // src/kernels/cuda/kvtc.cu - see include/basalt/kernels/kvtc.hpp.
 #include "basalt/kernels/kvtc.hpp"
 #include "basalt/kernels/kv_fp4.cuh"
+#include "basalt/kernels/kvtc_dev.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -32,32 +33,7 @@ __device__ __forceinline__ void store_fp4(float x, int lane, uint8_t* slot) {
     if (lane < 16) slot[2 + lane] = (uint8_t) (qc | (qhi << 4));
 }
 
-// one 256-value row in one warp, 8 values a lane (element i * 32 + lane): the orthonormal Hadamard (its own inverse)
-__device__ __forceinline__ void fwht_regs(float (&reg)[8], int lane) {
-#pragma unroll
-    for (int h = 1; h < 32; h *= 2) {
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const float v = reg[j], v2 = __shfl_xor_sync(0xffffffffu, v, h);
-            reg[j] = (lane & h) == 0 ? v + v2 : v2 - v;
-        }
-    }
-#pragma unroll
-    for (int h = 32; h < HD; h *= 2) {
-        const int st = h / 32;
-#pragma unroll
-        for (int j = 0; j < 8; j += 2 * st) {
-#pragma unroll
-            for (int k = 0; k < st; ++k) {
-                const float x = reg[j + k], y = reg[j + k + st];
-                reg[j + k] = x + y;
-                reg[j + k + st] = x - y;
-            }
-        }
-    }
-#pragma unroll
-    for (int j = 0; j < 8; ++j) reg[j] *= 0.0625f;
-}
+using kvtc_dev::fwht_regs;
 
 // NEOX RoPE over the first 64 dimensions: pairs (i, i + 32), i < 32 = element i of register 0 and of register 1
 // (lane i). sign +1 rotates forward, -1 back.

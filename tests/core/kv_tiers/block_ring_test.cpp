@@ -1,5 +1,6 @@
 // The slot bookkeeping of the K/V tiers (block_ring.hpp): a fresh ring holds the first blocks on their own pages and
-// hands out the rest in order, give_up/take keep the map both ways, the dirty range covers exactly the touched blocks,
+// hands out the rest in order, the lowest free page first (a follow-up turn stays on backed pages), give_up/take keep
+// the map both ways, the dirty range covers exactly the touched blocks,
 // the coldest blocks come by heat then age and skip the kept ones, pages popped for a failed read go back, and a long
 // random run never loses or doubles a page.
 #include "basalt/core/kv_tiers/block_ring.hpp"
@@ -54,9 +55,9 @@ void give_take_and_dirty() {
     CHECK(r.dirty() && r.dirty_lo() == 2 && r.dirty_hi() == 4);
     r.mark_clean();
     CHECK(!r.dirty());
-    const int32_t p = r.take(9);   // the page given up last comes first
-    CHECK(p == 4 && r.page_of(9) == 4 && r.block_on(4) == 9);
-    CHECK(r.take(10) == 2);
+    const int32_t p = r.take(9);   // the lowest free page comes first
+    CHECK(p == 2 && r.page_of(9) == 2 && r.block_on(2) == 9);
+    CHECK(r.take(10) == 4);
     CHECK(r.dirty_lo() == 9 && r.dirty_hi() == 10);
     CHECK(r.missing(0, 16) == 16 - 6);
     CHECK(r.resident_in(0, 16) == 6);
@@ -98,6 +99,18 @@ void failed_read_gives_pages_back() {
     CHECK(again == got);   // the same pages in the same order
     for (size_t i = 0; i < again.size(); ++i) r.assign(8 + (int64_t) i, again[i]);
     CHECK(r.consistent() && r.resident(8) && r.resident(10) && r.dirty_hi() == 10);
+}
+
+// A follow-up turn never puts a block on a page past the cells backed for it: the ring starts on the identity, a decode
+// window holds the pages of its look-ahead (blocks past the written end, past the backing), the next turn gives back
+// the blocks from its start up and takes pages for its own lowest first.
+void follow_up_stays_backed() {
+    BlockRing r;
+    r.init(4096, 1024);
+    const int64_t written = 700, backed = 702, ahead_end = 956;   // blocks
+    for (int64_t b = written - 10; b < ahead_end; ++b) r.give_up(b);   // a rewind into the last answer
+    for (int64_t b = written - 10; b < written + 2; ++b) CHECK(r.take(b) < backed);
+    CHECK(r.consistent());
 }
 
 void random_run_keeps_every_page() {
@@ -143,6 +156,7 @@ int main() {
     give_take_and_dirty();
     coldest_order();
     failed_read_gives_pages_back();
+    follow_up_stays_backed();
     random_run_keeps_every_page();
     if (failures) {
         std::fprintf(stderr, "block_ring_test: %d failures\n", failures);

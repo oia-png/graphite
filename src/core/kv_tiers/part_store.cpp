@@ -131,6 +131,11 @@ bool PartStore::open(const std::string& dir, const PartLayout& layout, uint64_t 
         err = "K/V archive: cannot create " + dir + "/parts";
         return false;
     }
+    close();
+    if (!basalt::platform::try_lock_file(dir + "/parts/.lock", lock_)) {
+        err = "K/V archive: another engine keeps its parts in " + dir;
+        return false;
+    }
     dir_ = dir;
     parts_dir_ = dir + "/parts";
     live_ = live_records_path(dir);
@@ -139,6 +144,15 @@ bool PartStore::open(const std::string& dir, const PartLayout& layout, uint64_t 
     remove_stale_live_files(dir);
     scan();
     return true;
+}
+
+void PartStore::close() {
+    basalt::platform::unlock_file(lock_);
+    lock_ = basalt::platform::FileLock{};
+    dir_.clear();
+    parts_dir_.clear();
+    live_.clear();
+    parts_.clear();
 }
 
 void PartStore::scan() {
@@ -161,6 +175,7 @@ void PartStore::scan() {
         s.newest = std::max(s.newest, f.mtime);
     }
     const int64_t now = basalt::platform::file_time_now();
+    int64_t unmarked = 0;
     for (auto& [id, s] : stems) {
         next_id_ = std::max(next_id_, id + 1);
         int format = 0;
@@ -178,20 +193,20 @@ void PartStore::scan() {
         s.usable = have_rec >= want_rec && have_keys >= want_keys &&
                    (format == 1 || (have_rec == rec_bytes && have_keys == key_bytes));
         s.info = {id, first, end, format};
-        // the codec mark: another codec's records are not searched; an unmarked part is adopted by this codec
+        // the codec mark: another codec's records are not searched, nor are a part's without a mark (its codec is not
+        // known: decoded with another basis they would be wrong K/V under the right keys)
         if (s.usable && layout_.codec != 0) {
             uint64_t mark = 0;
             const int m = read_mark(path(id, ".codec"), mark);
-            if (m == 0) {
-                const std::string text = mark_text(layout_.codec);
-                if (write_all(path(id, ".codec"), text.data(), text.size()))
-                    basalt::log::info("basalt", "K/V archive: part %lld had no codec mark: marked as made with codec "
-                                      "%016llx", (long long) id, (unsigned long long) layout_.codec);
-            } else if (m < 0 || mark != layout_.codec) {
-                s.usable = false;
-            }
+            if (m == 0) ++unmarked;
+            if (m <= 0 || mark != layout_.codec) s.usable = false;
         }
     }
+    if (unmarked > 0 && unmarked != unmarked_)
+        basalt::log::warn("basalt", "K/V archive: %lld parts in %s have no codec mark (made before marks): not searched; "
+                          "a part-<id>.codec holding the id of the codec they were made with makes one searchable",
+                          (long long) unmarked, parts_dir_.c_str());
+    unmarked_ = unmarked;
     uint64_t bytes = 0;
     for (const auto& [id, s] : stems) bytes += s.bytes;
     auto remove_stem = [&](int64_t id, const Stem& s) {

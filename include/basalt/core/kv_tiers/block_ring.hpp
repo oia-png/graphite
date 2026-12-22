@@ -30,13 +30,15 @@ public:
     /// The block page `p` holds, -1 when it is free.
     int32_t block_on(int64_t p) const { return block_on_[(size_t) p]; }
 
-    /// A free page for block `b`, which holds none; the ring must have a free page.
+    /// The lowest free page for block `b`, which holds none; the ring must have a free page. Lowest first, a page past
+    /// the cells a sequence has written is taken only when every lower one is held: the caller backs the pages up to
+    /// its end (a rewind's freed pages and a decode window's look-ahead are not handed to a lower block before them).
     int32_t take(int64_t b);
     /// Block `b` gives its page back (nothing when it holds none).
     void give_up(int64_t b);
 
-    /// `n` free pages taken off the free list for blocks the caller fills first (a read from disk); each then goes to
-    /// its block with assign(), or back with put_back() when the fill fails.
+    /// The `n` lowest free pages, ascending, taken off the free list for blocks the caller fills first (a read from
+    /// disk); each then goes to its block with assign(), or back with put_back() when the fill fails.
     std::vector<int32_t> pop_free(size_t n);
     void assign(int64_t b, int32_t page);
     void put_back(const std::vector<int32_t>& pages);
@@ -64,7 +66,7 @@ private:
 
     std::vector<int32_t> page_of_;    // block -> page, -1: none
     std::vector<int32_t> block_on_;   // page -> block, -1: free
-    std::vector<int32_t> free_;       // the next page taken is the last one
+    std::vector<int32_t> free_;       // a min-heap: the next page taken is the lowest free one
     int64_t dirty_lo_ = INT64_MAX, dirty_hi_ = -1;
 };
 

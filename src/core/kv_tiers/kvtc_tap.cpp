@@ -1,5 +1,6 @@
 // src/core/kv_tiers/kvtc_tap.cpp - see include/basalt/core/kv_tiers/kvtc_tap.hpp.
 #include "basalt/core/kv_tiers/kvtc_tap.hpp"
+#include "basalt/log.hpp"
 
 #include <cuda_runtime.h>
 
@@ -100,22 +101,39 @@ bool Tap::add(const basalt::kernels::KvtcPools& kp, const basalt::kernels::KvtcP
     const int L = g_.layers;
     std::vector<int32_t> sb, sp, hb, hp;
     std::vector<float> rows[2];
+    auto upload = [&](const std::vector<int32_t>& b, const std::vector<int32_t>& p) {
+        return cudaMemcpyAsync(d_blocks_, b.data(), b.size() * 4, cudaMemcpyHostToDevice, cs) == cudaSuccess &&
+               cudaMemcpyAsync(d_phys_, p.data(), p.size() * 4, cudaMemcpyHostToDevice, cs) == cudaSuccess;
+    };
     for (int64_t at = 0; at < n; at += kBatch) {
         const int64_t m = std::min(kBatch, n - at);
+        // a block whose keys are all exactly zero holds pages nothing wrote: counted and left out of the sums and the
+        // held-out rows (a read that archived blocks before writing them would otherwise calibrate on empty pages)
+        std::vector<uint8_t> empty((size_t) m, 0);
+        {
+            const std::vector<int32_t> ab(blocks + at, blocks + at + m), ap(phys + at * L, phys + (at + m) * L);
+            if (!upload(ab, ap)) break;
+            if (!gather_host(kp, true, m, cos_tab, sin_tab, stream, rows[0], err)) return false;
+            const size_t per = (size_t) (kCells * dims_);
+            for (int64_t i = 0; i < m; ++i) {
+                const float* r = rows[0].data() + (size_t) i * per;
+                empty[(size_t) i] = std::all_of(r, r + per, [](float v) { return v == 0.0f; }) ? 1 : 0;
+            }
+        }
         sb.clear();
         sp.clear();
         hb.clear();
         hp.clear();
         for (int64_t i = 0; i < m; ++i) {
+            if (empty[(size_t) i]) {
+                ++empty_;
+                continue;
+            }
             const bool held = next_random(rng_) % kHeldOneIn == 0;
             (held ? hb : sb).push_back(blocks[at + i]);
             std::vector<int32_t>& p = held ? hp : sp;
             p.insert(p.end(), phys + (at + i) * L, phys + (at + i + 1) * L);
         }
-        auto upload = [&](const std::vector<int32_t>& b, const std::vector<int32_t>& p) {
-            return cudaMemcpyAsync(d_blocks_, b.data(), b.size() * 4, cudaMemcpyHostToDevice, cs) == cudaSuccess &&
-                   cudaMemcpyAsync(d_phys_, p.data(), p.size() * 4, cudaMemcpyHostToDevice, cs) == cudaSuccess;
-        };
         if (!sb.empty()) {
             const int64_t ms = (int64_t) sb.size();
             if (!upload(sb, sp)) break;
@@ -193,6 +211,11 @@ bool Tap::flush(void* stream, std::string& err) {
 }
 
 bool Tap::write(const std::string& path, void* stream, std::string& err) {
+    if (empty_ > empty_said_) {
+        basalt::log::warn("basalt", "KVTC tap: %lld blocks with empty pages (nothing had written them) left out",
+                          (long long) empty_);
+        empty_said_ = empty_;
+    }
     if (!ready_ || n_ < 2) return true;
     if (!flush(stream, err)) return false;
     const cudaStream_t cs = (cudaStream_t) stream;

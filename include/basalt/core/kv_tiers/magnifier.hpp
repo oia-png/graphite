@@ -49,7 +49,7 @@ class ProbeSchedule {
 public:
     static constexpr int64_t kZoneEvery = 16384;   ///< tokens read between two choices of the memory zone
     static constexpr int64_t kOwnEvery = 8192;     ///< tokens read between two choices of the own archive
-    static constexpr int64_t kZoneMinRead = 64;    ///< a read shorter than this keeps the zone it has
+    static constexpr int64_t kZoneMinRead = 64;    ///< a later read shorter than this keeps the zone it has
 
     struct Due {
         bool zone = false;
@@ -61,6 +61,7 @@ public:
 
 private:
     int64_t zone_at_ = -1, zone_epoch_ = -1;
+    bool zone_short_ = false;   // the zone was chosen by a read shorter than kZoneMinRead
     int64_t own_at_ = -1, own_epoch_ = -1;
 };
 

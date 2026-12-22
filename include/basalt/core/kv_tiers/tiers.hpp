@@ -92,13 +92,37 @@ public:
 
     /// A prompt chunk writes positions [lo, hi) of the sequence in `layers`: every block there gets a slot (window
     /// blocks older than lo - window go to the archive, the coldest archived blocks give their slots up). lo below
-    /// the last end: the sequence was cut back to lo.
-    bool prepare(const std::vector<int>& layers, int64_t lo, int64_t hi, const Drain& drain, std::string& err);
+    /// the last end: the sequence was cut back to lo. `unwritten` (-1: lo): the first position no layer has written
+    /// yet, the start of a group of chunks prepared before their layers run; nothing from its block on is archived or
+    /// gives its slot up, and a chunk the ring cannot then hold is refused.
+    bool prepare(const std::vector<int>& layers, int64_t lo, int64_t hi, const Drain& drain, std::string& err,
+                 int64_t unwritten = -1);
+    /// The longest prompt chunk the ring holds beside a whole window, and whether a group of `group` chunks of
+    /// `chunk` positions may be prepared before their layers run (each chunk's window then starts at or below the
+    /// group's first position, so none of the group is archived).
+    int64_t read_chunk_max() const;
+    bool read_group_fits(int64_t chunk, int64_t group) const;
+    /// A decode window that writes [lo, hi) (a short read folded into the windows): when lo lies inside what the
+    /// archive holds (a rewind past the window), as prepare() does for a prompt chunk from lo: the stale records and
+    /// packed copies go and the window below lo comes back. Nothing otherwise (a decode window after the last one).
+    bool rewind_window(const std::vector<int>& layers, int64_t lo, int64_t hi, const Drain& drain, std::string& err);
     /// Before a decode window that ends at `hi`: slots for the blocks up to it (and a little past). Ignored when `hi` is
     /// far past the last end (a prompt's admission: its chunks prepare their own).
     bool ensure(const std::vector<int>& layers, int64_t hi, const Drain& drain, std::string& err);
     /// Blocks [0, archived()) are in the archive.
     int64_t archived() const;
+
+    /// The MEMORY mode's pool that decode attention reads (pool null: the mode is off): the records, their size, the
+    /// codec's tables and the blocks of a layer's table.
+    struct Packed {
+        const uint8_t* pool = nullptr;
+        int64_t rec_bytes = 0;
+        int64_t blocks = 0;
+        basalt::kernels::KvtcTables tables;
+    };
+    Packed packed() const;
+    /// A layer's place in the codec's layer order (-1: none).
+    int layer_index(int layer) const;
 
     /// The magnifier of a prompt chunk [p0, p0 + T) of a read [pos0, end): what to choose now (the zone and the own
     /// archive), by core's schedule.
