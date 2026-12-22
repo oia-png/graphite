@@ -1,6 +1,7 @@
 // src/program/serve/request_parse.cpp - request parse operations.
 #include "request.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/protocol.hpp"
 #include "../cli/tokens.hpp"
 #include "logprobs.hpp"
 
@@ -73,9 +74,10 @@ Flow Request::parse() {
     req_clip = 0;   // clip=1: the cap follows the room left after tokenizing or respelling the prompt
     auto req_script_filter = runtime_.o.script_filter;
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
-                             // embedding file path is the first token without an =
+                             // embedding file path is the first token without an =, or in quotes
         for (;;) {
             while (*endp == ' ') ++endp;
+            if (geni && *endp == '"') break;
             const char* start = endp;
             while (*endp != '\0' && *endp != ' ') ++endp;
             if (endp == start) break;
@@ -199,9 +201,18 @@ Flow Request::parse() {
 
     if (geni && endp != nullptr) {
         while (*endp == ' ') ++endp;
-        // the path may contain spaces; the ids after it are one comma-separated token, so the last space separates them
-        char* gap = std::strrchr(endp, ' ');
-        if (gap != nullptr) { emb_path.assign(endp, (size_t) (gap - endp)); endp = gap; }
+        if (*endp == '"') {
+            const char* path_at = endp;
+            if (!basalt::protocol::take_quoted_path(path_at, emb_path)) {
+                std::printf("ERR bad request: the embeddings file's quotes do not close\n");
+                return Flow::next;
+            }
+            endp = const_cast<char*>(path_at);
+        } else {
+            // a path as it is may contain spaces; the ids after it are one comma-separated token, so the last space separates them
+            char* gap = std::strrchr(endp, ' ');
+            if (gap != nullptr) { emb_path.assign(endp, (size_t) (gap - endp)); endp = gap; }
+        }
     }
 
     ids_ok = false;

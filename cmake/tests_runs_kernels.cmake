@@ -687,6 +687,15 @@ target_include_directories(kv_tiers_group_test PRIVATE ${_gpu_include_directorie
 target_link_libraries(kv_tiers_group_test PRIVATE kv_tiers ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_tiers_group_test COMMAND kv_tiers_group_test)
 set_tests_properties(kv_tiers_group_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+# exact records beside the codec's (--kv-archive-exact): what the magnifier brings back is what was archived, bit for bit;
+# without them it is not (the same calibration file as below; skipped without one)
+add_executable(kv_tiers_exact_test tests/core/kv_tiers/tiers_exact_test.cpp)
+target_include_directories(kv_tiers_exact_test PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_tiers_exact_test PRIVATE kv_tiers ${_gpu_runtime_target})
+foreach(_beside 0 1)
+  basalt_gpu_test(NAME kv_tiers_exact_test_${_beside} COMMAND kv_tiers_exact_test "${BASALT_KVTC_CALIBRATION}" ${_beside})
+  set_tests_properties(kv_tiers_exact_test_${_beside} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endforeach()
 # the MEMORY mode's prompt path: a chunk's packed blocks decoded into the reserved slots as Codec::decompress decodes
 # them, every entry back after; over the slots the rest hidden (a calibration file: -DBASALT_KVTC_CALIBRATION=FILE)
 add_executable(kv_tiers_union_test tests/core/kv_tiers/tiers_union_test.cpp)

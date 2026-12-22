@@ -3,8 +3,10 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/front/server.hpp"
 #include "basalt/front/tokens.hpp"
+#include "basalt/log.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -24,6 +26,31 @@ std::string config_name(const std::string& key) {
     for (char c : key) n += c == '_' ? '-' : (char) std::tolower((unsigned char) c);
     while (n.rfind("--", 0) == 0) n.erase(0, 2);
     return n;
+}
+
+// the options of the `server` block this front does not read and --python's server does (docs/configuration/index.md)
+bool python_server_option(const std::string& name) {
+    static const char* const names[] = {
+        "allowed-host", "cors-origin", "cost-cache-hit", "cost-cache-write", "cost-in", "cost-out", "debug", "dynatemp-exponent",
+        "dynatemp-max", "dynatemp-min", "force-call-on-reopen", "gbnf-grammar", "health-loading", "image-dir", "image-remote-only",
+        "image-url-host", "lazy", "max-loaded-models", "max-payload-mib", "max-queue", "mock-engine", "model-cache-mib",
+        "more-samplers", "open", "pool-spread", "queue-timeout", "request-lines", "script", "session-headers", "smoothing-curve",
+        "smoothing-factor", "tfs", "thinking-temperature", "tokenizer", "top-a", "totals-file", "totals-reset", "typical", "web-host",
+        "web-port", "xtc-probability", "xtc-threshold"};
+    return std::any_of(std::begin(names), std::end(names), [&](const char* n) { return name == n; });
+}
+
+// a key in a file that is shared or shown is a leaked one: refused in every section, however it is spelled
+bool no_api_key(const Json& section, std::string& err) {
+    for (const auto& [k, v] : section.members()) {
+        std::string letters;
+        for (const char c : k)
+            if (std::isalpha((unsigned char) c)) letters += (char) std::tolower((unsigned char) c);
+        if (letters.rfind("apikey", 0) != 0) continue;
+        err = "api-key can't be set in a config file; pass --api-key or --api-key-file on the command line";
+        return false;
+    }
+    return true;
 }
 
 std::string value_text(const Json& v) {
@@ -135,13 +162,36 @@ bool config_from_json(const Json& c, const std::string& path, const fs::path& he
         err = path + ": a version 1 config; convert it to version 2";
         return false;
     }
-    if (const Json* server = c.get("server"); server && server->is_object())
+    for (const char* block : {"server", "engine"})
+        if (const Json* section = c.get(block)) {
+            if (!section->is_object()) {
+                err = path + ": \"" + block + "\" must be an object";
+                return false;
+            }
+            if (!no_api_key(*section, err)) return false;
+        }
+    if (const Json* server = c.get("server"))
         for (const auto& [k, v] : server->members()) {
             const std::string n = config_name(k);
-            if (n == "host" && v.is_string()) cfg.host = v.str();
-            else if (n == "port" && v.is_number()) cfg.port = (int) v.as_int();
-            else if (n == "api-key") {
-                err = "api-key can't be set in a config file; pass --api-key on the command line";
+            if (n == "host") {
+                if (!v.is_string() || v.str().empty()) {
+                    err = path + ": server.host: expected an address";
+                    return false;
+                }
+                cfg.host = v.str();
+            } else if (n == "port") {
+                const std::string t = v.is_string() ? v.str() : v.is_int() ? std::to_string(v.as_int()) : std::string();
+                int port = -1;
+                const auto r = std::from_chars(t.data(), t.data() + t.size(), port);
+                if (t.empty() || r.ec != std::errc() || r.ptr != t.data() + t.size() || port < 0 || port > 65535) {
+                    err = path + ": server.port: expected a port number";
+                    return false;
+                }
+                cfg.port = port;
+            } else if (python_server_option(n)) {
+                log::warn("basalt serve", "server.%s is not read by the native front, so it has no effect; `basalt serve --python` has it", k.c_str());
+            } else {
+                err = path + ": server." + k + ": not a server option (engine flags go under \"engine\")";
                 return false;
             }
         }
@@ -165,6 +215,7 @@ bool config_from_json(const Json& c, const std::string& path, const fs::path& he
     if (const Json* shared = c.get("engine"); shared && shared->is_object())
         for (const auto& [k, v] : shared->members()) merged[config_name(k)] = v;
     const Json& entry = models->at(0);
+    if (!no_api_key(entry, err)) return false;
     for (const auto& [k, v] : entry.members()) merged[config_name(k)] = v;
     std::string model = merged.get_string("model");
     if (model.empty()) {
@@ -182,6 +233,11 @@ bool config_from_json(const Json& c, const std::string& path, const fs::path& he
     cfg.alias = merged.get_string("alias", fs::path(model).stem().string());
     for (const auto& [n, v] : merged.members()) {
         if (n == "model" || n == "alias") continue;
+        if (n == "host" || n == "port" || python_server_option(n)) {
+            err = path + ": " + n + " is an option of the server, not of a model" +
+                  (python_server_option(n) ? "; the native front does not read it, `basalt serve --python` does" : "; set it under \"server\"");
+            return false;
+        }
         if (is_model_option(n)) {
             if (n == "gpu") cfg.engine_args.insert(cfg.engine_args.end(), {"--gpu", value_text(v)});
             else if (n == "max-running" && v.is_number() && v.as_int() > 0) {
@@ -253,6 +309,47 @@ bool config_from_json(const Json& c, const std::string& path, const fs::path& he
 }
 
 }  // namespace
+
+bool api_key_of(const std::string& value, std::string& key, std::string& err) {
+    const char* const space = " \t\r\n";
+    const size_t a = value.find_first_not_of(space);
+    if (a == std::string::npos) {
+        err = "the API key is empty: give a key, or leave --api-key out";
+        return false;
+    }
+    key = value.substr(a, value.find_last_not_of(space) + 1 - a);
+    return true;
+}
+
+bool api_key_from_file(const std::string& path, std::string& key, std::string& err) {
+    const std::string where = "--api-key-file " + path + ": ";
+    std::string line(4096, '\0');
+    std::ifstream f(path, std::ios::binary);
+    if (f) f.read(line.data(), (std::streamsize) line.size());
+    if (f.bad() || (!f.eof() && f.fail())) {
+        err = where + "cannot be read";
+        return false;
+    }
+    line.resize((size_t) f.gcount());
+    const bool whole = f.eof();
+    const size_t nl = line.find('\n');
+    if (nl == std::string::npos && !whole) {
+        err = where + "its first line is too long for a key";
+        return false;
+    }
+    line.resize(std::min(nl, line.size()));
+    if (line.rfind("\xEF\xBB\xBF", 0) == 0) line.erase(0, 3);
+    if (line.find('\0') != std::string::npos || utf8_clean(line, nullptr) != line) {
+        err = where + "not UTF-8 text";
+        return false;
+    }
+    std::string none;
+    if (!api_key_of(line, key, none)) {
+        err = where + "no key in its first line";
+        return false;
+    }
+    return true;
+}
 
 bool load_config(const std::string& path, FrontConfig& cfg, std::string& err) {
     std::ifstream f(path, std::ios::binary);

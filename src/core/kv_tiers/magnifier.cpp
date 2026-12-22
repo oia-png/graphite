@@ -70,6 +70,20 @@ VoteCount count_votes(const int32_t* ids, int64_t rows, int64_t stride, const in
     return c;
 }
 
+int64_t add_row_best(const int32_t* ids, int64_t rows, int64_t cells, int64_t block_cells, int64_t lo, int64_t hi,
+                     std::vector<int32_t>& votes) {
+    std::vector<int32_t> best;
+    hi = std::min<int64_t>(hi, (int64_t) votes.size());
+    for (int64_t j = 0; j < rows * cells; ++j) {
+        const int64_t b = ids[j] / block_cells;
+        if (b >= lo && b < hi) best.push_back((int32_t) b);
+    }
+    std::sort(best.begin(), best.end());
+    best.erase(std::unique(best.begin(), best.end()), best.end());
+    for (int32_t b : best) votes[(size_t) b] += (int32_t) rows;
+    return (int64_t) best.size();
+}
+
 ProbeSchedule::Due ProbeSchedule::at(int64_t pos0, int64_t end, int64_t p0, int64_t T, int64_t epoch, bool has_zone,
                                      bool has_own) {
     Due d;

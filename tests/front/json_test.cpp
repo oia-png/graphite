@@ -2,6 +2,7 @@
 // and writers that match Python's json.dumps byte for byte (the expected strings are what CPython 3 prints).
 #include "basalt/front/json.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <string>
 
@@ -63,6 +64,29 @@ int main() {
     }
     // duplicate keys: the last value, the first place (as a Python dict)
     expect("duplicate key", round(R"({"a":1,"b":2,"a":3})", false, false), R"({"a":3,"b":2})");
+    // the same past the first members, where an index finds the names
+    {
+        std::string text = "{", want = "{";
+        for (int k = 0; k < 100; ++k) {
+            text += "\"k" + std::to_string(k) + "\":" + std::to_string(k) + ",";
+            want += "\"k" + std::to_string(k) + "\":" + (k == 3 ? "-3" : k == 70 ? "-70" : std::to_string(k)) + ",";
+        }
+        text += "\"k70\":-70,\"k3\":-3,\"last\":1}";
+        want += "\"last\":1}";
+        expect("duplicate keys, large object", round(text, false, false), want);
+    }
+    // an object of many names is read in about the time of its length, not of its square
+    {
+        std::string text = "{";
+        for (int k = 0; k < 300000; ++k) text += (k ? ",\"" : "\"") + std::to_string(k) + "\":0";
+        text += "}";
+        Json v;
+        std::string err;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = Json::parse(text, v, err) && v.size() == 300000;
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        expect("many names", ok && s < 10.0 ? "fast" : "slow or wrong: " + std::to_string(s) + " s", "fast");
+    }
     // building
     {
         Json o = Json::object();
@@ -82,6 +106,12 @@ int main() {
         std::string deep(300, '[');
         deep += std::string(300, ']');
         expect("depth limit", rejects(deep) ? "rejected" : "accepted", "rejected");
+    }
+    {
+        Json v;
+        std::string err;
+        expect("values limit, under", Json::parse("[0,0,0]", v, err, 256, 4) ? "accepted" : err, "accepted");
+        expect("values limit, over", Json::parse("[0,0,0,0]", v, err, 256, 4) ? "accepted" : "rejected", "rejected");
     }
     std::printf("%s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;

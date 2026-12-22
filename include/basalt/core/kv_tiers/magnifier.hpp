@@ -44,6 +44,12 @@ struct VoteCount {
 VoteCount count_votes(const int32_t* ids, int64_t rows, int64_t stride, const int32_t* width, const int32_t* n_kv,
                       int64_t block_cells, int64_t lo, int64_t hi, std::vector<int32_t>& votes);
 
+/// A probe row's few best blocks, so that what one word of a question asks for is not outvoted by what all its words ask
+/// for a little. Every distinct block of [lo, hi) among the rows' best cells (ids[r * cells + j], `cells` a row,
+/// ascending) gets `rows` more votes: more than the common picks can add up to in one probe. Returns how many did.
+int64_t add_row_best(const int32_t* ids, int64_t rows, int64_t cells, int64_t block_cells, int64_t lo, int64_t hi,
+                     std::vector<int32_t>& votes);
+
 /// When a prompt read probes, per layer.
 class ProbeSchedule {
 public:

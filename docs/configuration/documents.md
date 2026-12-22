@@ -1,5 +1,8 @@
 # Documents
 
+Documents need the Python server (`basalt serve --python`). The default C++ server reads text and images; it answers a
+request with a document, a file or a video with a 400 that names the part ([native front](../design/native-front.md)).
+
 A message can carry a document, as on the hosted APIs: a PDF, an Office file or a text file, in a user turn or in a tool result. The model reads it on
 every model and every API. Claude Code's Read tool sends a PDF this way, so asking Claude Code to read a paper, a datasheet or a spec
 works against Basalt.

@@ -3,6 +3,7 @@
 
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
+#include "basalt/protocol.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -74,8 +75,8 @@ std::string last_error(const std::string& log_path) {
 
 // a request's fault (HTTP 400) rather than the engine's (500)
 bool request_error(const std::string& e) {
-    static const char* prefixes[] = {"prompt (", "bad request:", "sampling ", "logit_bias:", "grammar:", "ppl:", "context_overflow",
-                                     "context_no_room", "a token id is outside the vocabulary",
+    static const char* prefixes[] = {"prompt (", "bad request:", "sampling ", "logit_bias:", "grammar:", "ppl:", "context_overflow ",
+                                     "context_no_room ", "context_kv_room ", "a token id is outside the vocabulary",
                                      "this engine was started without --vision", "the prompt cannot end in an image"};
     for (const char* p : prefixes)
         if (starts(e, p)) return true;
@@ -84,6 +85,42 @@ bool request_error(const std::string& e) {
 
 }  // namespace
 
+std::optional<ContextRefusal> ContextRefusal::of(const std::string& err) {
+    const size_t colon = err.find(": ");
+    if (colon == std::string::npos) return std::nullopt;
+    const std::vector<std::string> words = split_ws(err.substr(0, colon));
+    if (words.empty() || (words[0] != "context_overflow" && words[0] != "context_no_room" && words[0] != "context_kv_room")) return std::nullopt;
+    ContextRefusal r;
+    for (size_t i = 1; i < words.size(); ++i) {
+        const size_t eq = words[i].find('=');
+        const int64_t n = eq == std::string::npos ? 0 : std::atoll(words[i].c_str() + eq + 1);
+        const std::string key = words[i].substr(0, eq);
+        if (key == "prompt") r.prompt = n;
+        else if (key == "max_new") r.max_new = n;
+        else if (key == "context") r.context = n;
+    }
+    if (words[0] == "context_kv_room") r.why = err.substr(colon + 2);
+    return r;
+}
+
+std::string ContextRefusal::text() const {
+    const std::string start = "request exceeds the context window: ";
+    if (context == 0) return start + why + "; requests are never truncated";
+    const std::string tokens = "prompt (" + std::to_string(prompt) + " tokens)", in = "the context (" + std::to_string(context) + ")";
+    if (max_new == 0) return start + tokens + " leaves no room to answer in " + in + "; requests are never truncated";
+    return start + tokens + " + max tokens (" + std::to_string(max_new) + ") exceeds " + in + "; requests are never truncated. Send a smaller " +
+           "max_tokens (at most " + std::to_string(std::max<int64_t>(0, context - kContextSlack - prompt)) + " here)";
+}
+
+std::string ContextRefusal::anthropic_text() const {
+    if (context == 0) return text();
+    const int64_t maximum = context - kContextSlack - 1;
+    if (max_new == 0 || prompt > maximum)
+        return "prompt is too long: " + std::to_string(prompt) + " tokens > " + std::to_string(maximum) + " maximum; " + text();
+    return "input length and `max_tokens` exceed context limit: " + std::to_string(prompt) + " + " + std::to_string(max_new) + " > " +
+           std::to_string(context - kContextSlack) + "; " + text();
+}
+
 Engine::~Engine() { close(5000); }
 
 bool Engine::start(const std::string& exe, const std::vector<std::string>& args, const std::string& log_path, std::string& err,
@@ -91,7 +128,8 @@ bool Engine::start(const std::string& exe, const std::vector<std::string>& args,
     auto* pc = new platform::PipedChild();
     std::vector<std::string> argv{exe, "--serve"};
     argv.insert(argv.end(), args.begin(), args.end());
-    if (!platform::spawn_piped(argv, log_path, *pc, err)) {
+    // off the terminal: Ctrl+C is this server's to handle, which ends the engine with QUIT so it writes what it holds
+    if (!platform::spawn_piped(argv, log_path, *pc, err, /*off_terminal=*/true)) {
         delete pc;
         err = "the engine could not be started: " + err;
         return false;
@@ -243,7 +281,7 @@ bool Engine::send_request(const GenRequest& r, int slot) {
     std::string ids;
     for (size_t i = 0; i < r.ids.size(); ++i) ids += (i ? "," : "") + std::to_string(r.ids[i]);
     const std::string cmd = r.embeddings.empty() ? (slot >= 0 ? "BGEN " : "GEN ") : (slot >= 0 ? "BGENI " : "GENI ");
-    const std::string emb = r.embeddings.empty() ? "" : " " + r.embeddings;
+    const std::string emb = r.embeddings.empty() ? "" : " " + protocol::path_field(r.embeddings);
     return send_line(cmd + at + std::to_string(r.max_new) + keys + emb + " " + ids + "\n");
 }
 
@@ -259,7 +297,19 @@ bool Engine::generate(const GenRequest& r, const std::function<bool(const GenEve
         return false;
     }
     // the control stream is one request's at a time: a solo run's whole, a slot's admission (the slots then run beside)
-    std::unique_lock<std::mutex> ctl(ctl_mu_);
+    std::unique_lock<std::timed_mutex> ctl(ctl_mu_, std::defer_lock);
+    const auto take_control = [&] {   // false: the caller gave the request up while it waited
+        const auto wait = std::chrono::milliseconds((int64_t) (beat_s * 1000));
+        while (!ctl.try_lock_for(wait)) {
+            GenEvent e;
+            e.kind = GenEvent::Kind::Heartbeat;
+            if (on_event(e)) continue;
+            err = "the request was cancelled while it waited for the engine";
+            return false;
+        }
+        return true;
+    };
+    if (!take_control()) return false;
     for (bool admitted = false; !admitted;) {
         {   // lines left from an earlier request (a drained one) are not this one's
             std::lock_guard<std::mutex> lk(mu_);
@@ -281,8 +331,12 @@ bool Engine::generate(const GenRequest& r, const std::function<bool(const GenEve
         // a heartbeat every beat_s whatever the engine says (the caller checks its client there, as the Python front's
         // watcher does), not only after a quiet spell: during a long prompt read the engine talks twice a second
         const auto heartbeat = [&]() {
-            if (stopped || std::chrono::duration<double>(Clock::now() - beat).count() < beat_s) return;
+            if (std::chrono::duration<double>(Clock::now() - beat).count() < beat_s) return;
             beat = Clock::now();
+            if (stopped) {   // again: the engine drops a STOP that came before it took the request up
+                send_line("STOP\n");
+                return;
+            }
             GenEvent e;
             e.kind = GenEvent::Kind::Heartbeat;
             if (!on_event(e)) stop();
@@ -390,7 +444,7 @@ bool Engine::generate(const GenRequest& r, const std::function<bool(const GenEve
                 return false;
             }
             lk.unlock();
-            ctl.lock();
+            if (!take_control()) return false;
         }
     }
     ctl.unlock();
@@ -481,7 +535,7 @@ bool Engine::command(const std::string& line, const std::vector<std::string>& re
         err = "the engine is not running";
         return false;
     }
-    std::lock_guard<std::mutex> ctl(ctl_mu_);   // its reply comes on the control stream
+    std::lock_guard<std::timed_mutex> ctl(ctl_mu_);   // its reply comes on the control stream
     {
         std::lock_guard<std::mutex> lk(mu_);
         lines_.clear();
@@ -526,13 +580,13 @@ bool Engine::encode_images(const std::vector<std::pair<std::string, std::string>
         err = "the engine is not running";
         return false;
     }
-    std::lock_guard<std::mutex> ctl(ctl_mu_);   // its replies come on the control stream
+    std::lock_guard<std::timed_mutex> ctl(ctl_mu_);   // its replies come on the control stream
     {
         std::lock_guard<std::mutex> lk(mu_);
         lines_.clear();
     }
     std::string cmd = "ENC";
-    for (const auto& [in, out] : jobs) cmd += " " + in + " " + out;
+    for (const auto& [in, out] : jobs) cmd += " " + protocol::path_field(in) + " " + protocol::path_field(out);
     if (!send_line(cmd + "\n")) {
         err = "the engine is gone";
         return false;

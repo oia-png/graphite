@@ -41,6 +41,7 @@ struct Config {
     std::string dir;               ///< --kv-archive-dir (empty: the temporary folder)
     std::string codec;             ///< --kv-archive-codec (empty: exact records)
     int64_t memory_cells = 0;      ///< --memory: cells past the window kept coded on the card (0: off; needs a codec)
+    bool exact = false;            ///< --kv-archive-exact: with a codec, exact records beside its own (blocks come back exact)
 };
 
 /// What a model registers per layer (its hooks as data).
@@ -142,6 +143,9 @@ public:
         basalt::kernels::KvtcTables tables;
     };
     Packed packed() const;
+    /// Where a decode window counts the blocks its rows chose (kernels/kv_votes.hpp; device, packed().blocks counters
+    /// and the sums), or null: the magnifier chooses again from them every few windows (ensure).
+    uint32_t* votes(int layer) const;
     /// A layer's place in the codec's layer order (-1: none).
     int layer_index(int layer) const;
 
@@ -150,9 +154,11 @@ public:
     ProbeSchedule::Due probe_due(int layer, int64_t pos0, int64_t end, int64_t p0, int64_t T);
     /// The own archive's choice from the probe rows' selections (count_votes's arguments): the hottest archived blocks
     /// come back exact in place of the least wanted ones. The caller's stream must be idle. `log` writes the chunk's
-    /// line (with the caller's probe time).
+    /// line (with the caller's probe time). `best` (or null): the rows' few best archived cells, `best_cells` a row
+    /// (add_row_best): they come first.
     bool magnify(int layer, const int32_t* ids, int64_t rows, int64_t stride, const int32_t* width, const int32_t* n_kv,
-                 int64_t p0, int64_t T, double probe_ms, bool log, std::string& err);
+                 int64_t p0, int64_t T, double probe_ms, bool log, std::string& err, const int32_t* best = nullptr,
+                 int64_t best_cells = 0);
     /// The zone's choice: the parts' blocks the R probe rows (scored by `score`) want most come into the zone.
     bool zone_probe(int layer, int64_t R, const ScoreKeys& score, std::string& err);
 

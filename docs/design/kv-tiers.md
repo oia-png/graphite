@@ -103,10 +103,19 @@ Built, one object per model instance (`Tiers`, no global inside core):
   between slots and records, the parts searched and the memory zone. `ArchiveStore`, `Mover` and `Zone` of the end state
   are still inside it; they separate when the dense far tier joins (step 4).
 
+### Exact copies beside a codec
+
+With a codec a layer's exact records are written too (`--kv-archive-exact on`, the default): `live-<pid>-L<layer>.bin`
+beside `live-<pid>.kvtc`. The two serve different readers. The coded record is what attention reads in place in the
+MEMORY mode, what a part keeps and what the memory zone loads; the exact record is what the magnifier and a rewind bring
+back, so a block that returns to a slot holds the bytes it had. Records on disk cost bandwidth, not VRAM, so the codec's
+rate can be chosen for the faint view alone. `off` keeps only the coded records, and blocks come back with the codec's
+error. The exact files live as long as the conversation: parts stay coded.
+
 ### Live files
 
 A run writes its records of the conversation in progress to live files named by its process: `live-<pid>.kvtc` (KVTC)
-or `live-<pid>-L<layer>.bin` (exact records). The engine's normal exit (`Engine::at_exit`, after the shutdown's parts
+and `live-<pid>-L<layer>.bin` (exact records). The engine's normal exit (`Engine::at_exit`, after the shutdown's parts
 are kept) closes and removes them; a start removes the live files of processes that have ended (a run killed without its
 exit), and the unnamed live files of earlier builds once they are a minute old. Parts stay, bounded by their disk
 budget. The dense far tier's `graphite-far-<id>.bin` (one per run, never removed: test runs left tens of GB) follows the
@@ -151,7 +160,7 @@ bytes E2M1 nibbles (value j the low nibble of byte j, j + 16 the high one); valu
 ## Flags (one set, every model that implements the hooks)
 
 `--kv-window N`, `--kv-magnifier-cells N`, `--kv-archive-dir DIR`, `--kv-archive-codec FILE|none`,
-`--kv-archive-memory on|off` (parts and the memory zone), `--kv-packed kitty|off` (the packed form, step 3). Rows in
+`--kv-archive-exact on|off` (exact records beside the codec's), `--kv-archive-memory on|off` (parts and the memory zone), `--kv-packed kitty|off` (the packed form, step 3). Rows in
 `data/flags.toml` for the models that implement the hooks. No environment variables.
 
 ## Tests
@@ -168,7 +177,8 @@ Built:
   `kv_tiers_group_test` (a layered group past the window refused before anything is archived; a rewind inside the
   window), `kv_tiers_union_test` (the MEMORY mode's prompt path: a chunk's packed blocks decoded into the reserved
   slots byte for byte as `Codec::decompress` decodes them, every entry back after; past the slots nothing changed, or
-  when asked the most chosen decoded and the rest hidden).
+  when asked the most chosen decoded and the rest hidden), `kv_tiers_exact_test` (blocks the magnifier brings back
+  against what was archived: byte for byte with the exact records, not without them).
 
 Step 3: GQA decode, decode MMA, window and prompt (f16, i8) with blocks exact by identity, exact in a ring slot, packed,
 hidden and host, at head widths 64, 128 and 256; the packed form against a CPU reference over the decoded pages

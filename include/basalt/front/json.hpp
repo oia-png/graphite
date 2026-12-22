@@ -1,5 +1,5 @@
 // include/basalt/front/json.hpp - the native front's JSON value (docs/design/native-front.md): objects keep their
-// members in order, numbers keep whether they were integers, a strict parser with a depth limit, and writers that match
+// members in order, numbers keep whether they were integers, a strict parser with limits, and writers that match
 // Python's json.dumps (the chat templates' tojson renders through it, so prompts stay byte-equal to jinja2's).
 #pragma once
 
@@ -77,8 +77,9 @@ public:
     double get_number(std::string_view key, double def = 0.0) const;
     bool get_bool(std::string_view key, bool def = false) const;
 
-    /// Strict JSON (RFC 8259) of at most `max_depth` levels; false with `err` (and the byte offset) on bad input.
-    static bool parse(std::string_view text, Json& out, std::string& err, int max_depth = 256);
+    /// Strict JSON (RFC 8259) of at most `max_depth` levels and `max_values` values (a value takes many times the bytes
+    /// of its text); false with `err` (and the byte offset) on bad input.
+    static bool parse(std::string_view text, Json& out, std::string& err, int max_depth = 256, size_t max_values = (size_t) 4 << 20);
 
     /// Compact (no spaces), as JSON APIs answer; `ascii`: non-ASCII as \u escapes.
     std::string dump(bool ascii = false) const;

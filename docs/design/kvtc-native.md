@@ -96,8 +96,9 @@ out of the pool and decoded exactly as the magnifier restores a block (`Codec::d
 block's position, Hadamard, NVFP4) into slots the ring reserves at its end (2048 a layer), and their table entries point
 there for the attention, then every entry goes back. The prompt kernels run unchanged and never meet a packed entry.
 A chunk's rows choose more packed blocks than the slots hold once the read is long, so the attention runs in row
-groups: a group whose blocks do not fit is halved (nearby queries share most blocks), down to a tile of eight rows;
-only a tile that still does not fit decodes its most chosen blocks, hides the rest and selects again. The log line at
+groups: a group whose blocks do not fit is halved (nearby queries share most blocks), down to a quarter of the chunk
+or a tile of eight rows (rows far apart share few blocks: smaller groups would decode the same blocks many times); a
+group of that size that still does not fit decodes its most chosen blocks, hides the rest and selects again. The log line at
 each prepare counts the groups and the hidings. The reserved slots are used once the whole ring is backed (else the
 chunk hides its packed blocks).
 

@@ -4,6 +4,7 @@
 #include "session_runtime.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/protocol.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -105,8 +106,11 @@ struct Harness {
         rt->conversations = basalt::core::ConversationCache(1 << 20, 4);
     }
 
-    Flow run_geni(const std::filesystem::path& path, const std::vector<int64_t>& ids) {
-        std::string line = "GENI 1 " + path.string() + " ";
+    Flow run_geni(const std::filesystem::path& path, const std::vector<int64_t>& ids) { return run_geni_field(path.string(), ids); }
+
+    // `file`: the path as it stands on the line
+    Flow run_geni_field(const std::string& file, const std::vector<int64_t>& ids) {
+        std::string line = "GENI 1 " + file + " ";
         for (size_t i = 0; i < ids.size(); ++i) {
             if (i > 0) line.push_back(',');
             line += std::to_string(ids[i]);
@@ -300,6 +304,31 @@ int main() {
             CHECK(h.sess->embeds[0].pos == 1 && h.sess->embeds[0].n_rows == 3);
             CHECK(h.sess->embeds[1].pos == 4 && h.sess->embeds[1].n_rows == 2);
         }
+    }
+
+    // 10. The file's path in quotes may hold what separates fields and keys; without quotes it may hold spaces.
+    {
+        const auto odd = dir / "a=b c", spaced = dir / "b c";
+        std::filesystem::create_directories(odd);
+        std::filesystem::create_directories(spaced);
+        write_sve(odd / "one.sve", {{4, 1.0f}});
+        write_sve(spaced / "one.sve", {{4, 1.0f}});
+        const std::vector<int64_t> ids = {1, 10, 10, 10, 10, 4};
+        const std::string quoted = basalt::protocol::path_field((odd / "one.sve").string());
+        CHECK(quoted.front() == '"' && basalt::protocol::path_field("one.sve") == "one.sve");
+        const auto runs = [&](const std::string& file) {
+            Harness h;
+            CHECK(h.run_geni_field(file, ids) == Flow::next);
+            return h.sess->embeds.size() == 1 && h.sess->decode_calls == 1;
+        };
+        CHECK(runs(quoted));
+        CHECK(runs("temperature=0 " + quoted));
+        CHECK(runs((spaced / "one.sve").string()));
+        CHECK(!runs(quoted.substr(0, quoted.size() - 1)));   // the quotes do not close
+        std::string path;
+        const char* at = "\"a \\\"b\\\" \\\\c\" 1,2";
+        CHECK(basalt::protocol::take_quoted_path(at, path) && path == "a \"b\" \\c" && std::string(at) == " 1,2");
+        CHECK(basalt::protocol::path_field(path) == "\"a \\\"b\\\" \\\\c\"");
     }
 
     if (g_fail) {

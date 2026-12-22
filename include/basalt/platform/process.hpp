@@ -41,9 +41,11 @@ struct PipedChild {
 /// Starts `argv` (argv[0] is the program path) with its standard input and output piped to this process and its
 /// standard error written to the file at `stderr_path`, which is created or truncated and can be read while the child
 /// runs. The ends this process does not use are not inherited, so a closed end is seen as such on the other side.
+/// `off_terminal`: what the terminal sends its programs (Ctrl+C, a closed window) does not reach the child, so only this
+/// process ends it, with whatever the child has to write first; without it both get the same Ctrl+C at once.
 /// False with `err` filled in when something could not be set up.
 bool spawn_piped(const std::vector<std::string>& argv, const std::string& stderr_path, PipedChild& out,
-                 std::string& err);
+                 std::string& err, bool off_terminal = false);
 
 /// Writes all of `n` bytes to a pipe descriptor, over short writes and interrupted calls. False when the other end is
 /// gone.
