@@ -99,10 +99,18 @@ void schedule() {
     }
     CHECK(zones == 4);   // 2048, 18432, 34816 and the end
     CHECK(owns == 6);    // 2048, 10240, 18432, 26624, 34816 and the end
-    // a new conversation is fresh at once; a short read keeps the zone, without an own archive nothing is chosen
+    // a new conversation's first read chooses the zone at any length, after a reused prefix too; its later short reads
+    // (the reply's header, the wrap-up) keep it; the first longer read chooses again (a short opener, then the
+    // question), later ones only when due; without an own archive nothing of it is chosen
     ProbeSchedule t;
-    CHECK(!t.at(100, 120, 100, 20, 2, true, false).zone);
-    CHECK(t.at(0, 120, 0, 120, 2, true, false).zone);
+    CHECK(t.at(100, 120, 100, 20, 2, true, false).zone);
+    CHECK(!t.at(120, 125, 120, 5, 2, true, false).zone);
+    CHECK(!t.at(125, 140, 125, 15, 2, true, false).zone);
+    CHECK(t.at(140, 300, 140, 160, 2, true, false).zone);
+    CHECK(!t.at(300, 310, 300, 10, 2, true, false).zone);
+    CHECK(!t.at(310, 500, 310, 190, 2, true, false).zone);
+    CHECK(!t.at(0, 40, 0, 40, 2, true, false).zone);   // a short read after a rewind keeps it
+    CHECK(t.at(0, 100, 0, 100, 2, true, false).zone);   // a longer one chooses again
     CHECK(!t.at(0, 120, 0, 120, 2, false, false).own);
     CHECK(t.at(0, 120, 0, 120, 3, true, false).zone);
 }

@@ -75,14 +75,20 @@ ProbeSchedule::Due ProbeSchedule::at(int64_t pos0, int64_t end, int64_t p0, int6
     Due d;
     const int64_t at = p0 + T;
     if (has_zone) {
-        const bool counts = end - pos0 >= kZoneMinRead;
-        const bool fresh = zone_at_ < 0 || zone_epoch_ != epoch || at < zone_at_;   // a new conversation
-        const bool due = !fresh && at - zone_at_ >= kZoneEvery;
+        // a conversation's first read chooses its zone whatever its length (a short first question too); a read of
+        // kZoneMinRead or more chooses again when the choice came from a shorter one (a short opener, then the real
+        // question), after a rewind, every kZoneEvery tokens and at the end of a long read; a shorter later read keeps
+        // it (a turn is read in parts: the question, the reply's header, the wrap-up after thinking)
+        const bool first = zone_at_ < 0 || zone_epoch_ != epoch;
+        const bool longer = end - pos0 >= kZoneMinRead;
+        const bool rewind = !first && at < zone_at_;
+        const bool due = !first && at - zone_at_ >= kZoneEvery;
         const bool long_end = at >= end && end - pos0 >= kZoneEvery;
-        if (counts && (fresh || due || long_end)) {
+        if (first || (longer && (zone_short_ || rewind || due || long_end))) {
             d.zone = true;
             zone_at_ = at;
             zone_epoch_ = epoch;
+            zone_short_ = !longer;
         }
     }
     if (has_own) {
