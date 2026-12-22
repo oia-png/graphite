@@ -728,6 +728,9 @@ private:
     int64_t archive_begin(int b, int64_t cells, std::string& e);
     bool archive_keep(int b, int64_t cells, std::string& e);
     basalt::model::Result archive_ensure(int b, int64_t positions);
+    /// A decode window that writes [lo, hi) of slot b (engine positions): a rewind into what the archive holds is
+    /// handled as a prompt chunk from lo would be (kv_tiers::Tiers::rewind_window).
+    basalt::model::Result archive_rewind(int b, int64_t lo, int64_t hi);
     std::vector<int64_t> slot_off_;
     int64_t cells_cap_ = 0;
     basalt::model::Result slot_kv_back(int b, int64_t positions);

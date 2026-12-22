@@ -2,7 +2,8 @@
 // keys and records (format 2, records from the part's first block), a format 1 part reads its records at their
 // absolute offsets, parts of another layout and cut parts are left out of the search but kept on disk, a part whose
 // pool is cut is left out, ids go above every part file in the folder, the budget drops the unusable parts first and
-// then the oldest, a fresh store reads the same parts back, the codec marks are written, adopted and checked, and the
+// then the oldest, a second store is refused while the first holds the folder, a fresh store reads the same parts back,
+// the codec marks are written and checked (an unmarked part is not searched), and the
 // live files of ended processes go while this process's stay until its exit.
 #include "basalt/core/kv_tiers/part_store.hpp"
 #include "basalt/platform/file.hpp"
@@ -71,6 +72,10 @@ int main() {
     PartStore s;
     CHECK(s.open(dir, kLayout, 1ull << 30, err));
     CHECK(s.parts().empty());
+    {   // one engine per folder: a second store is refused while the first holds it
+        PartStore other;
+        CHECK(!other.open(dir, kLayout, 1ull << 30, err) && err.find("another engine") != std::string::npos);
+    }
 
     // a conversation of blocks [4, 10) kept from the live file
     CHECK(write_file(s.live_path(), records(4, 10, 4)));
@@ -124,20 +129,22 @@ int main() {
     CHECK(s.keep(0, 3, keys_of(3, 7), id, err));
     CHECK(id == 10);
 
-    // a fresh store reads the same parts
+    // a fresh store reads the same parts (once the first has let the folder go)
+    s.close();
     PartStore t;
     CHECK(t.open(dir, kLayout, 1ull << 30, err));
     CHECK(t.parts().size() == 3);
 
     // over the budget: the unusable parts go first, then the oldest
+    t.close();
     PartStore u;
     CHECK(u.open(dir, kLayout, 300, err));
     CHECK(!basalt::platform::file_size(dir + "/parts/part-6.meta", sz));   // another layout, unusable: gone
     CHECK(!basalt::platform::file_size(dir + "/parts/part-7.meta", sz));   // cut: gone
     CHECK(!u.parts().empty() && u.parts().back().id == 10);                // the newest stays
 
-    // codec marks: a kept part is marked, an unmarked part is adopted by the codec that reads it first, a part marked by
-    // another codec stays on disk unsearched, and the budget deletes a part's mark with it
+    // codec marks: a kept part is marked; an unmarked part (its codec unknown) and a part marked by another codec stay
+    // on disk unsearched, and the budget deletes a part's mark with it
     {
         const std::string d2 = dir + "-marks";
         std::filesystem::remove_all(d2, ec);
@@ -161,15 +168,17 @@ int main() {
         CHECK(write_text(d2 + "/parts/part-21.codec", "0000000000000001\n"));
         CHECK(write_text(d2 + "/parts/part-21.meta", "2 0 2 16 2 4 32 32\n"));
         m.scan();
-        CHECK(m.parts().size() == 2);   // the kept part and the adopted part 20
-        CHECK(!m.parts().empty() && m.parts().back().id == 20);
-        CHECK(basalt::platform::file_size(d2 + "/parts/part-20.codec", sz));   // adopted: marked now
+        CHECK(m.parts().size() == 1);   // the kept part only
+        CHECK(!basalt::platform::file_size(d2 + "/parts/part-20.codec", sz));  // unmarked: not adopted, no mark written
+        CHECK(basalt::platform::file_size(d2 + "/parts/part-20.meta", sz));    // kept on disk, not searched
         CHECK(basalt::platform::file_size(d2 + "/parts/part-21.meta", sz));    // another codec: kept, not searched
         // a store without a codec reads every part of its layout and writes no mark
+        m.close();
         PartStore n;
         CHECK(n.open(d2, kLayout, 1ull << 30, err));
         CHECK(n.parts().size() == 3);
         // over the budget the unsearchable part goes first, its mark with it
+        n.close();
         PartStore o;
         CHECK(o.open(d2, lm, 100, err));
         CHECK(!basalt::platform::file_size(d2 + "/parts/part-21.codec", sz));

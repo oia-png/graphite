@@ -202,13 +202,24 @@ const int32_t* Session::batch_draw(const basalt::model::BatchView& v, int i, std
 }
 
 Result Session::decode_window(const basalt::model::DecodeRequest& r0) {
+    std::string err;
+    // under the K/V tiers a sequence that starts in a decode window (a short read folded into the windows) begins a new
+    // conversation as a prompt read from 0 does (prefill_chunk): the one before becomes a part, the new one gets its
+    // zone, and its state is zeroed here (its shifted position is no longer 0, so the windows would not zero it)
+    if (r0.pos == 0 && basalt::core::qsa_tiers::on()) {
+        if (!e_.commit_settle(err)) return {Status::Error, err};
+        if (Result br = begin_if_new(0); !br.ok()) return br;
+        if (!e_.zero_slot(b_, err)) return {Status::Error, err};
+    }
     basalt::model::DecodeRequest r = r0;
     r.pos += off_;   // the engine's position (the memory zone first)
+    // a read folded into the windows that goes back into what the archive holds: handled as a prompt chunk would be
+    if (r0.pos > 0)
+        if (Result ar = e_.archive_rewind(b_, r.pos, r.pos + r.n_tokens); !ar.ok()) return ar;
     // the conversation ends where its last write ends: a rewind or rejected drafts move the end back (a high-water mark
     // would make the next conversation's part reach blocks the rewind gave up)
     seq_end_ = r.pos + r.n_tokens;
     Session* self = this;
-    std::string err;
     // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one
     solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
     if (solo_win_ || r0.pos == 0) clear_drawn();
@@ -704,7 +715,7 @@ std::vector<size_t> Session::park_prefault_sizes(int64_t positions) const {
 
 Result Session::save_park_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
                                   basalt::core::ConversationSegmentPool* pool) {
-    if (basalt::core::qsa_tiers::on()) return {Status::Error, kArchiveKeepsNoSnapshots};
+    if (basalt::core::qsa_tiers::on()) return {Status::NotImplemented, kArchiveKeepsNoSnapshots};
     std::string err;
     if (!e_.slot_save_cells(b_, kv, positions, err, pool)) return {Status::Error, err};
     return {};
@@ -712,14 +723,14 @@ Result Session::save_park_cells(std::vector<basalt::core::ConversationKv>& kv, i
 
 Result Session::save_reusing_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
                                      basalt::core::ConversationKvReuse& reuse, size_t* reused_bytes) {
-    if (basalt::core::qsa_tiers::on()) return {Status::Error, kArchiveKeepsNoSnapshots};
+    if (basalt::core::qsa_tiers::on()) return {Status::NotImplemented, kArchiveKeepsNoSnapshots};
     std::string err;
     if (!e_.slot_save_cells(b_, kv, positions, err, nullptr, &reuse, reused_bytes)) return {Status::Error, err};
     return {};
 }
 
 Result Session::restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
-    if (basalt::core::qsa_tiers::on()) return {Status::Error, kArchiveKeepsNoSnapshots};
+    if (basalt::core::qsa_tiers::on()) return {Status::NotImplemented, kArchiveKeepsNoSnapshots};
     clear_drawn();
     std::string err;
     if (!e_.slot_restore_cells(b_, kv, positions, err)) return {Status::Error, err};
@@ -783,7 +794,7 @@ Result Session::copy_idle_end(basalt::model::ModelSession& from, int64_t positio
 bool Session::streams_cells() const { return e_.n_stages <= 1 && !basalt::core::qsa_tiers::on(); }
 
 Result Session::cells_source(std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions) {
-    if (basalt::core::qsa_tiers::on()) return {Status::Error, kArchiveKeepsNoSnapshots};
+    if (basalt::core::qsa_tiers::on()) return {Status::NotImplemented, kArchiveKeepsNoSnapshots};
     std::string err;
     if (!streams_cells()) return {Status::NotImplemented, "a layer split's cells are copied"};
     if (!e_.slot_cells_source(b_, kv, positions, err)) return {Status::Error, err};
@@ -792,7 +803,7 @@ Result Session::cells_source(std::vector<basalt::core::ConversationKvSource>& kv
 
 Result Session::restore_cells_read(const std::vector<basalt::core::ConversationKv>& shapes,
                                       basalt::core::ConversationKvRead& kv, int64_t positions) {
-    if (basalt::core::qsa_tiers::on()) return {Status::Error, kArchiveKeepsNoSnapshots};
+    if (basalt::core::qsa_tiers::on()) return {Status::NotImplemented, kArchiveKeepsNoSnapshots};
     clear_drawn();
     std::string err;
     if (!streams_cells()) return {Status::NotImplemented, "a layer split's cells are copied"};
@@ -867,6 +878,12 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r0) {
     if (Result br = begin_if_new(r0.pos); !br.ok()) return br;
     basalt::model::PrefillRequest r = r0;
     r.pos += off_;   // the engine's position (the memory zone first)
+    std::vector<basalt::model::PrefillImageSpan> spans;   // the pictures' positions shifted with it
+    if (off_ != 0 && r0.n_images > 0) {
+        spans.assign(r0.images, r0.images + r0.n_images);
+        for (basalt::model::PrefillImageSpan& sp : spans) sp.pos += off_;
+        r.images = spans.data();
+    }
     if (r0.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;

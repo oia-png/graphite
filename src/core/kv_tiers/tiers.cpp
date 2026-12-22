@@ -14,6 +14,7 @@
 #include <cmath>
 #include <filesystem>
 #include <map>
+#include <set>
 
 namespace basalt::core::kv_tiers {
 namespace {
@@ -120,6 +121,7 @@ struct Tiers::State {
     PartStore store;                           // the parts folder: earlier conversations
     std::vector<std::vector<uint16_t>> pool;   // searched blocks' keys per layer [n][key_dim] (RoPE removed)
     std::vector<int32_t> src_part, src_block;  // each searched block's part (index into store.parts()) and block
+    std::set<int64_t> bad_parts;               // parts whose records could not be read: left out of the zone
     uint16_t* d_half = nullptr;                // the parts' scoring scratch
     __half* d_keys = nullptr;
     float* d_scores = nullptr;
@@ -591,6 +593,7 @@ bool Tiers::State::search_parts() {
         }
     }
     for (Layer* L : order) L->part_heat.init((int64_t) src_part.size(), kDecay, kHold);
+    bad_parts.clear();
     return true;
 }
 
@@ -891,6 +894,10 @@ int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
     L->rope_base = spec.rope_base;
     L->ring.init(spec.blocks, a.ring);
     a.readers = a.readers && spec.packed;
+    if (a.d_pool != nullptr && !spec.packed) {
+        err = "K/V memory: --memory needs every attention layer to read packed blocks in decode; this one does not";
+        return -1;
+    }
     L->table.init(spec.table, spec.blocks, spec.slot_mul, L->ring);   // the card's table starts as this
     L->heat.init(spec.blocks, kDecay, kHold);
     if (a.d_pool != nullptr && a.magnifier > 0 && (a.refocus_every = (int64_t) basalt::core::exp_flag("kv_refocus", 0)) > 0) {
@@ -1014,6 +1021,14 @@ bool Tiers::prepare(const std::vector<int>& layers, int64_t lo, int64_t hi, cons
     return true;
 }
 
+bool Tiers::rewind_window(const std::vector<int>& layers, int64_t lo, int64_t hi, const Drain& drain,
+                          std::string& err) {
+    State& a = *s_;
+    if (!on() || lo <= 0 || lo >= a.end || lo / a.page >= a.disk_hi) return true;
+    if (!prepare(layers, lo, std::max(hi, lo + 1), drain, err)) return false;
+    return a.show_packed(true, drain, err);   // prepare() hid them for a prompt; decode reads them
+}
+
 bool Tiers::ensure(const std::vector<int>& layers, int64_t hi, const Drain& drain, std::string& err) {
     State& a = *s_;
     if (!on() || hi > a.end + 4096) return true;
@@ -1122,6 +1137,8 @@ int64_t Tiers::begin_conversation(const std::vector<int>& layers, int64_t cells,
     a.disk_hi = a.zone;
     for (Layer* L : Ls) {
         L->ring.reset();
+        L->heat.clear();        // the last conversation's votes are not this one's
+        L->part_heat.clear();
         L->zone_src.assign((size_t) a.zone, -1);
         L->zone_half.assign((size_t) (a.zone * a.key_dim), 0);
         if (!a.upload(*L, err)) return -1;
@@ -1208,9 +1225,17 @@ bool Tiers::zone_probe(int layer, int64_t R, const ScoreKeys& score, std::string
     });
     const auto pt2 = std::chrono::steady_clock::now();
     const int64_t rec = a.codec.record_bytes();
+    // a part whose records cannot be read (deleted or cut while the engine runs) is left out of the zone, said once:
+    // never an error of the request
+    incoming.erase(std::remove_if(incoming.begin(), incoming.end(),
+                                  [&](int32_t g) {
+                                      return a.bad_parts.count(a.store.parts()[(size_t) a.src_part[(size_t) g]].id) != 0;
+                                  }),
+                   incoming.end());
+    size_t next_slot = 0;
     for (size_t at = 0; at < incoming.size(); at += (size_t) kvtc::Codec::kBatch) {
         const size_t m = std::min<size_t>((size_t) kvtc::Codec::kBatch, incoming.size() - at);
-        std::vector<int32_t> slots(m), phys(m);
+        std::vector<uint8_t> ok(m, 1);
         // the batch's records, one read pass per part
         std::map<int32_t, std::vector<size_t>> by_part;
         for (size_t i = 0; i < m; ++i) by_part[a.src_part[(size_t) incoming[at + i]]].push_back(i);
@@ -1220,22 +1245,31 @@ bool Tiers::zone_probe(int layer, int64_t R, const ScoreKeys& score, std::string
             std::vector<uint8_t> got(idx.size() * (size_t) rec);
             for (size_t k = 0; k < idx.size(); ++k) blocks[k] = a.src_block[(size_t) incoming[at + idx[k]]];
             if (!a.store.read_records(p, blocks.data(), (int64_t) blocks.size(), got.data())) {
-                err = "K/V archive: reading the records of part " + std::to_string(p.id) + " failed";
-                return false;
+                if (a.bad_parts.insert(p.id).second)
+                    basalt::log::warn("basalt", "K/V archive: the records of part %lld cannot be read: left out of the "
+                                      "memory zone", (long long) p.id);
+                for (size_t k : idx) ok[k] = 0;
+                continue;
             }
             for (size_t k = 0; k < idx.size(); ++k)
                 std::copy(got.begin() + k * rec, got.begin() + (k + 1) * rec, a.zrecs.begin() + idx[k] * rec);
         }
+        // the readable blocks, their records moved down in turn, into the next free slots
+        std::vector<int32_t> slots, phys;
         for (size_t i = 0; i < m; ++i) {
-            const int32_t g = incoming[at + i];
-            slots[i] = free_slots[at + i];
-            phys[i] = L->ring.page_of(slots[i]);
-            L->zone_src[(size_t) slots[i]] = g;
+            if (!ok[i]) continue;
+            const size_t n = slots.size();
+            if (n != i) std::copy(a.zrecs.begin() + i * rec, a.zrecs.begin() + (i + 1) * rec, a.zrecs.begin() + n * rec);
+            const int32_t g = incoming[at + i], z = free_slots[next_slot++];
+            slots.push_back(z);
+            phys.push_back(L->ring.page_of(z));
+            L->zone_src[(size_t) z] = g;
             std::copy(pool.begin() + (int64_t) g * dim, pool.begin() + ((int64_t) g + 1) * dim,
-                      L->zone_half.begin() + (int64_t) slots[i] * dim);
+                      L->zone_half.begin() + (int64_t) z * dim);
         }
-        if (!a.codec.decompress(a.pools_of(0), a.pools_of(1), L->index, slots.data(), phys.data(), (int64_t) m,
-                                L->cos_tab, L->sin_tab, a.zrecs.data(), a.stream, err))
+        if (!slots.empty() && !a.codec.decompress(a.pools_of(0), a.pools_of(1), L->index, slots.data(), phys.data(),
+                                                  (int64_t) slots.size(), L->cos_tab, L->sin_tab, a.zrecs.data(),
+                                                  a.stream, err))
             return false;
     }
     if (!incoming.empty()) {

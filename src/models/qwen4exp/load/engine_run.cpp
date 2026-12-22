@@ -311,6 +311,19 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
         basalt::core::qsa_tiers::configure(o.kv_window, o.kv_magnifier, qs.page_size, o.kv_archive_dir,
                                             o.kv_archive_codec, o.memory);
+        // a new chat that shares a system prompt would resume from its root checkpoint, a rewind of the conversation
+        // before: with parts every new chat reads from 0 instead, so the one before is kept as a part and the new one
+        // gets its own zone
+        if (coded && o.kv_archive_memory && o.prompt_cache_root > 0) {
+            o.prompt_cache_root = 0;
+            basalt::log::info("basalt generate", "K/V archive with parts: no root checkpoint, each new chat is read from "
+                              "its start");
+        }
+        // the conversation cache parks conversations as images of their cells; under the tiers the far cells are in
+        // the archive and an ended conversation becomes a part instead, so the cache holds none of this model's
+        if (o.conversation_cache_mib > 0 || o.conversation_cache_disk_mib > 0)
+            basalt::log::warn("basalt generate", "--kv-window: the conversation cache keeps no conversation of this "
+                              "model (ended ones are kept as parts with --kv-archive-codec)");
     } else if (o.memory > 0) {
         basalt::log::error("basalt generate", "--memory needs --kv-window");
         return 2;

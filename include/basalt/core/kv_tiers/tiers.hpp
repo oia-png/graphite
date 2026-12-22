@@ -102,6 +102,10 @@ public:
     /// group's first position, so none of the group is archived).
     int64_t read_chunk_max() const;
     bool read_group_fits(int64_t chunk, int64_t group) const;
+    /// A decode window that writes [lo, hi) (a short read folded into the windows): when lo lies inside what the
+    /// archive holds (a rewind past the window), as prepare() does for a prompt chunk from lo: the stale records and
+    /// packed copies go and the window below lo comes back. Nothing otherwise (a decode window after the last one).
+    bool rewind_window(const std::vector<int>& layers, int64_t lo, int64_t hi, const Drain& drain, std::string& err);
     /// Before a decode window that ends at `hi`: slots for the blocks up to it (and a little past). Ignored when `hi` is
     /// far past the last end (a prompt's admission: its chunks prepare their own).
     bool ensure(const std::vector<int>& layers, int64_t hi, const Drain& drain, std::string& err);

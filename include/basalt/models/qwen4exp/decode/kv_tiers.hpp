@@ -44,6 +44,8 @@ bool prepare(SessionState& s, int64_t lo, int64_t hi, const kv_tiers::Drain& dra
 /// (kv_tiers::Tiers::read_chunk_max, read_group_fits).
 int64_t read_chunk_max();
 bool read_group_fits(int64_t chunk, int64_t group);
+/// A decode window writing [lo, hi): a rewind into what the archive holds (kv_tiers::Tiers::rewind_window).
+bool rewind_window(SessionState& s, int64_t lo, int64_t hi, const kv_tiers::Drain& drain, std::string& err);
 /// A decode window ending at `hi` (kv_tiers::Tiers::ensure).
 bool ensure(SessionState& s, int64_t hi, const kv_tiers::Drain& drain, std::string& err);
 
