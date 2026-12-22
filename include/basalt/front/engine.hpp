@@ -13,6 +13,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -42,6 +43,23 @@ struct GenDone {
     int64_t drafts_accepted = 0, drafts_offered = 0, windows = 0;
     std::vector<std::string> fields;   ///< every field as sent
 };
+
+/// A request refused because the prompt, or the prompt with its answer, does not fit: the counts, for the sentence each
+/// API's clients act on (serve/prompt.py ContextOverflow).
+struct ContextRefusal {
+    int64_t prompt = 0;    ///< the prompt's tokens
+    int64_t max_new = 0;   ///< the answer's, when the prompt alone would have fitted; 0: it leaves no room
+    int64_t context = 0;   ///< the context's tokens; 0: the context fits it, the KV pool has no room (`why`)
+    std::string why;
+
+    /// From an ERR line's text: `context_overflow`, `context_no_room` or `context_kv_room` (basalt/protocol.hpp).
+    static std::optional<ContextRefusal> of(const std::string& err);
+    std::string text() const;
+    /// As Anthropic's API words it: a client shortens its conversation, or lowers max_tokens, on these words.
+    std::string anthropic_text() const;
+};
+/// Positions the engine keeps free: prompt + max_new + this <= context.
+constexpr int64_t kContextSlack = 8;
 
 struct GenEvent {
     enum class Kind { Counted, Progress, Resume, Token, Heartbeat } kind = Kind::Heartbeat;

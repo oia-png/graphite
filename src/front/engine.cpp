@@ -74,8 +74,8 @@ std::string last_error(const std::string& log_path) {
 
 // a request's fault (HTTP 400) rather than the engine's (500)
 bool request_error(const std::string& e) {
-    static const char* prefixes[] = {"prompt (", "bad request:", "sampling ", "logit_bias:", "grammar:", "ppl:", "context_overflow",
-                                     "context_no_room", "a token id is outside the vocabulary",
+    static const char* prefixes[] = {"prompt (", "bad request:", "sampling ", "logit_bias:", "grammar:", "ppl:", "context_overflow ",
+                                     "context_no_room ", "context_kv_room ", "a token id is outside the vocabulary",
                                      "this engine was started without --vision", "the prompt cannot end in an image"};
     for (const char* p : prefixes)
         if (starts(e, p)) return true;
@@ -83,6 +83,42 @@ bool request_error(const std::string& e) {
 }
 
 }  // namespace
+
+std::optional<ContextRefusal> ContextRefusal::of(const std::string& err) {
+    const size_t colon = err.find(": ");
+    if (colon == std::string::npos) return std::nullopt;
+    const std::vector<std::string> words = split_ws(err.substr(0, colon));
+    if (words.empty() || (words[0] != "context_overflow" && words[0] != "context_no_room" && words[0] != "context_kv_room")) return std::nullopt;
+    ContextRefusal r;
+    for (size_t i = 1; i < words.size(); ++i) {
+        const size_t eq = words[i].find('=');
+        const int64_t n = eq == std::string::npos ? 0 : std::atoll(words[i].c_str() + eq + 1);
+        const std::string key = words[i].substr(0, eq);
+        if (key == "prompt") r.prompt = n;
+        else if (key == "max_new") r.max_new = n;
+        else if (key == "context") r.context = n;
+    }
+    if (words[0] == "context_kv_room") r.why = err.substr(colon + 2);
+    return r;
+}
+
+std::string ContextRefusal::text() const {
+    const std::string start = "request exceeds the context window: ";
+    if (context == 0) return start + why + "; requests are never truncated";
+    const std::string tokens = "prompt (" + std::to_string(prompt) + " tokens)", in = "the context (" + std::to_string(context) + ")";
+    if (max_new == 0) return start + tokens + " leaves no room to answer in " + in + "; requests are never truncated";
+    return start + tokens + " + max tokens (" + std::to_string(max_new) + ") exceeds " + in + "; requests are never truncated. Send a smaller " +
+           "max_tokens (at most " + std::to_string(std::max<int64_t>(0, context - kContextSlack - prompt)) + " here)";
+}
+
+std::string ContextRefusal::anthropic_text() const {
+    if (context == 0) return text();
+    const int64_t maximum = context - kContextSlack - 1;
+    if (max_new == 0 || prompt > maximum)
+        return "prompt is too long: " + std::to_string(prompt) + " tokens > " + std::to_string(maximum) + " maximum; " + text();
+    return "input length and `max_tokens` exceed context limit: " + std::to_string(prompt) + " + " + std::to_string(max_new) + " > " +
+           std::to_string(context - kContextSlack) + "; " + text();
+}
 
 Engine::~Engine() { close(5000); }
 

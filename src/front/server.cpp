@@ -10,7 +10,9 @@
 #include <cctype>
 #include <functional>
 #include <map>
+#include <initializer_list>
 #include <memory>
+#include <optional>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -2287,6 +2289,7 @@ void Front::completions(const http::Request& req, http::Response& res, const Jso
     }, done, err, err_request);
     if (client_gone) return;
     if (ok && engine_end_error(done.finish)) err = engine_end_error(done.finish);
+    if (const auto refusal = ContextRefusal::of(err)) err = refusal->text();
     if (!ok || engine_end_error(done.finish)) return fail(err_request ? 400 : 500, err, err_request ? "invalid_request_error" : "server_error");
     if (!stopped_by_text && (finish != "stop" || eos)) {   // the run's own end, or its end token: what is held is text
         std::string rest = detok.flush() + stops.flush();
@@ -2348,6 +2351,7 @@ struct Front::ChatOutcome {
     bool ok = true, started = false, gone = false, err_request = false;
     int status = 0;                   // an error before the reply started: its HTTP status
     std::string err;
+    std::optional<ContextRefusal> refusal;   // the request does not fit the context (err says so in plain words)
     std::string finish = "length";    // stop or length
     std::string stop_matched;         // the stop string that ended the answer
     int64_t prompt_tokens = 0, generated = 0;
@@ -2364,6 +2368,10 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
         o.err = e;
         o.err_request = status == 400;
         return o;
+    };
+    const auto too_long = [&](int64_t prompt) {   // its answer would have no room; the engine keeps its slack (serve/prompt.py CTX_SLACK)
+        o.refusal = ContextRefusal{prompt, 0, ctx_.load(), {}};
+        return fail(400, o.refusal->text());
     };
     std::string err;
     GenRequest g;
@@ -2485,13 +2493,12 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
             }
         }
         if (k != counts.size()) return fail(400, "the prompt and its images do not match");
-        // the engine keeps 8 positions of slack (serve/prompt.py CTX_SLACK): prompt + max_new + 8 <= context
-        if (ctx_.load() - 8 - (int64_t) out.size() < 1) return fail(400, "the prompt with its images does not fit the context");
+        if (ctx_.load() - kContextSlack - (int64_t) out.size() < 1) return too_long((int64_t) out.size());
         g.use_text = false;
         g.ids = std::move(out);
         g.embeddings = path;
         g.clip = false;
-        g.max_new = std::min<int64_t>(job.want > 0 ? job.want : ctx_.load(), ctx_.load() - 8 - (int64_t) g.ids.size());
+        g.max_new = std::min<int64_t>(job.want > 0 ? job.want : ctx_.load(), ctx_.load() - kContextSlack - (int64_t) g.ids.size());
     }
     // a forced call with thinking off: the prompt ends with its opening; with a grammar the engine is told where the
     // prompt ends (gprompt)
@@ -2510,8 +2517,8 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
                 const int64_t want_cap = g.clip ? ctx_.load() : g.max_new;
                 g.use_text = false;
                 g.clip = false;
-                g.max_new = std::min<int64_t>(want_cap, ctx_.load() - 8 - (int64_t) ids.size());
-                if (g.max_new < 1) return fail(400, "the prompt does not fit the context");
+                g.max_new = std::min<int64_t>(want_cap, ctx_.load() - kContextSlack - (int64_t) ids.size());
+                if (g.max_new < 1) return too_long((int64_t) ids.size());
             }
             g.ids = std::move(ids);
         } else if (g.use_text) {
@@ -2777,7 +2784,8 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
     }
     if (!ok && !sink.gone) {
         o.ok = false;
-        o.err = err;
+        o.refusal = ContextRefusal::of(err);
+        o.err = o.refusal ? o.refusal->text() : err;
         o.err_request = err_request;
         return o;
     }
@@ -3335,16 +3343,17 @@ void Front::messages(const http::Request& req, http::Response& res, const Json& 
     const ChatOutcome o = run_chat(job, sink);
     if (!o.ok) {
         const int status = o.status ? o.status : o.err_request ? 400 : 500;
+        const std::string message = o.refusal ? o.refusal->anthropic_text() : o.err;
         if (res.streaming()) {
             Json e = Json::object();
             e["type"] = "error";
             e["error"] = Json::object();
             e["error"]["type"] = status == 400 ? "invalid_request_error" : "api_error";
-            e["error"]["message"] = o.err;
+            e["error"]["message"] = message;
             res.sse_data(e.dump(), "error");
             return;
         }
-        return error_reply(res, status, o.err, status == 400 ? "invalid_request_error" : "server_error");
+        return error_reply(res, status, message, status == 400 ? "invalid_request_error" : "server_error");
     }
     if (o.gone) return;
     if (!open_kind.empty()) close_block();

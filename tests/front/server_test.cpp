@@ -283,6 +283,29 @@ void unread_parts(const Running& front) {
     refused("one as a function's output", responses(R"([{"type":"function_call","call_id":"c","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"c","output":[)" + file + "]}]"), "input_file");
 }
 
+void too_long(const basalt::test::Scratch& dir, const std::string& pack, const std::string& engine, const Script& script) {
+    script.set(R"("context":100,"reply":"hello<|im_end|>","kv_room":"refuse me")");
+    const Running front(with_engine(dir, pack, engine));
+    const std::string big = "\"" + std::string(200, 'x') + "\"";   // a token a letter
+    const auto refused = [&](const char* what, const std::string& bytes, const std::string& words) {
+        const Answer a = front.ask(bytes);
+        Json e;
+        std::string err;
+        Json::parse(a.body, e, err);
+        const std::string message = e.get("error") ? e.get("error")->get_string("message") : "";
+        check(a.status == 400 && message.rfind(words, 0) == 0 && has(a.body, "\"invalid_request_error\""), what, statuses(a));
+    };
+    check(front.ask(chat("\"a\"")).status == 200, "a prompt that fits");
+    refused("chat: a prompt over the context", chat(big), "request exceeds the context window: prompt (2");
+    refused("chat: a prompt and its answer over the context", chat("\"a\"", ",\"max_tokens\":1000"), "request exceeds the context window: prompt (");
+    refused("messages: a prompt over the context, as Anthropic says it", messages(big, ",\"max_tokens\":10"), "prompt is too long: 2");
+    refused("messages: a prompt and its answer, the same", messages("\"a\"", ",\"max_tokens\":1000"), "input length and `max_tokens` exceed context limit: ");
+    refused("chat: no room in the KV pool is the request's fault", chat("\"refuse me\""), "request exceeds the context window: prompt (");
+    refused("messages: the same", messages("\"refuse me\"", ",\"max_tokens\":10"), "request exceeds the context window: prompt (");
+    refused("responses: a prompt over the context", responses(big), "request exceeds the context window: prompt (2");
+    check(has(front.ask(responses(big)).body, "\"context_length_exceeded\""), "with its code");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -302,6 +325,7 @@ int main(int argc, char** argv) {
             queued(front, script);
             unread_parts(front);
         }
+        too_long(dir, pack, engine, script);
     }
     std::printf("%d failed\n", basalt::test::fails);
     return basalt::test::fails ? 1 : 0;
