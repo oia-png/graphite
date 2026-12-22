@@ -13,6 +13,9 @@ PCA basis `[kept][dims]`, each component quantized uniformly with its own bit wi
 symbols packed LSB first. A record holds a block's 4 positions; at 1 bit a value it is 5120 bytes for every layer
 (exact NVFP4: 23040). Coding the layers together is what compresses: one head's 256 dims alone keep most of their energy
 in 140 to 216 components.
+Every reader takes a symbol back with one rounding, `fma(s, step, lo + step / 2)`: the codec's unpacking (one thread a
+component, from a table of each group of eight components' first bit and widths), the decode attention's loaders and
+the calibrator's held-out check.
 
 ## (a) The calibrator
 
@@ -90,10 +93,12 @@ too. A chunk's rows share their blocks, so rebuilding a block is cheaper than pr
 selection the packed blocks the rows chose are counted on the card (`kernels/kvtc_union.hpp`), their records copied
 out of the pool and decoded exactly as the magnifier restores a block (`Codec::decompress_device`: GEMM, RoPE at the
 block's position, Hadamard, NVFP4) into slots the ring reserves at its end (2048 a layer), and their table entries point
-there until the chunk's attention of that layer is done; then every entry goes back. The prompt kernels run unchanged
-and never meet a packed entry. More chosen blocks than the slots: the most chosen are decoded, every other packed block
-is hidden for the chunk and the selection runs again. The reserved slots are used once the whole ring is backed (else
-the chunk hides its packed blocks).
+there for the attention, then every entry goes back. The prompt kernels run unchanged and never meet a packed entry.
+A chunk's rows choose more packed blocks than the slots hold once the read is long, so the attention runs in row
+groups: a group whose blocks do not fit is halved (nearby queries share most blocks), down to a tile of eight rows;
+only a tile that still does not fit decodes its most chosen blocks, hides the rest and selects again. The log line at
+each prepare counts the groups and the hidings. The reserved slots are used once the whole ring is backed (else the
+chunk hides its packed blocks).
 
 **GQA kernels** (step 3 of kv-tiers.md): the dense family's packed form stays Kitty (no calibration needed); KVTC on a
 GQA layer needs that model's calibration, and the tap and the fit are format-free once a page decoder exists.

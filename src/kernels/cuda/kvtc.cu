@@ -167,30 +167,30 @@ __global__ void pack_kernel(const float* __restrict__ Yk, const float* __restric
     while (at < rec_bytes) rec[at++] = 0;
 }
 
-__global__ void unpack_kernel(const uint8_t* __restrict__ in, KvtcQuant qk, KvtcQuant qv, int64_t n_blocks,
-                              int64_t rec_bytes, float* __restrict__ Yk, float* __restrict__ Yv) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n_blocks) return;
+// grid (n_blocks * 4, 2): one position's components of K (y 0) or V (y 1), a thread a component; a symbol of at most
+// 15 bits (the widths are 4-bit fields) spans at most three bytes
+__global__ void __launch_bounds__(256) unpack_kernel(const uint8_t* __restrict__ in, KvtcQuant qk, KvtcQuant qv,
+                                                     int64_t rec_bytes, float* __restrict__ Yk, float* __restrict__ Yv) {
+    const int64_t pc = blockIdx.x, i = pc / CELLS;
+    const int cell = (int) (pc % CELLS);
+    const KvtcQuant q = blockIdx.y == 0 ? qk : qv;
+    float* y = (blockIdx.y == 0 ? Yk : Yv) + pc * (int64_t) q.kept;
     const uint8_t* rec = in + i * rec_bytes;
-    unsigned long long acc = 0;
-    int have = 0;
-    int64_t at = 0;
-    for (int cell = 0; cell < CELLS; ++cell) {
-        for (int t = 0; t < 2; ++t) {
-            const KvtcQuant& q = t == 0 ? qk : qv;
-            float* y = (t == 0 ? Yk : Yv) + (i * CELLS + cell) * (int64_t) q.kept;
-            for (int c = 0; c < q.kept; ++c) {
-                const int b = q.bits[c];
-                while (have < b) {
-                    acc |= (unsigned long long) rec[at++] << have;
-                    have += 8;
-                }
-                const unsigned s = (unsigned) (acc & ((1ull << b) - 1));
-                acc >>= b;
-                have -= b;
-                y[c] = q.lo[c] + ((float) s + 0.5f) * q.step[c];
-            }
-        }
+    const int64_t base = (int64_t) cell * (qk.payload_bits + qv.payload_bits);
+    for (int c = threadIdx.x; c < q.kept; c += blockDim.x) {
+        const uint2 g = __ldg(q.grp + (c >> 3));
+        const int j = c & 7;
+        uint32_t off = g.x;
+        for (int k = 0; k < j; ++k) off += (g.y >> (4 * k)) & 15u;
+        const uint32_t b = (g.y >> (4 * j)) & 15u;
+        const int64_t bit = base + off;
+        const int sh = (int) (bit & 7);
+        uint32_t w = rec[bit >> 3];
+        if (sh + (int) b > 8) w |= (uint32_t) rec[(bit >> 3) + 1] << 8;
+        if (sh + (int) b > 16) w |= (uint32_t) rec[(bit >> 3) + 2] << 16;
+        const uint32_t sym = (w >> sh) & ((1u << b) - 1u);
+        const float2 l = __ldg(q.ls + c);
+        y[c] = fmaf((float) sym, l.y, l.x);
     }
 }
 
@@ -301,11 +301,28 @@ void kvtc_pack(const float* Yk, const float* Yv, const KvtcQuant& qk, const Kvtc
                                                                                     out);
 }
 
+void kvtc_reading_groups(const uint8_t* bits, const float* lo, const float* step, int kept, uint32_t first_bit,
+                         std::vector<uint2>& grp, std::vector<float2>& ls) {
+    const int pad = (kept + 31) / 32 * 32;
+    grp.assign((size_t) pad / 8, uint2{0u, 0u});
+    ls.assign((size_t) pad, float2{0.0f, 0.0f});
+    uint32_t at = first_bit;
+    for (int g = 0; g < pad / 8; ++g) {
+        grp[(size_t) g].x = at;
+        for (int j = 0; j < 8; ++j) {
+            const int c = 8 * g + j;
+            if (c >= kept) continue;
+            grp[(size_t) g].y |= (uint32_t) bits[c] << (4 * j);
+            at += bits[c];
+            ls[(size_t) c] = float2{lo[c] + 0.5f * step[c], step[c]};
+        }
+    }
+}
+
 void kvtc_unpack(const uint8_t* in, const KvtcQuant& qk, const KvtcQuant& qv, int64_t n_blocks, int64_t rec_bytes,
                  float* Yk, float* Yv, void* stream) {
     if (n_blocks <= 0) return;
-    unpack_kernel<<<(unsigned) ((n_blocks + 63) / 64), 64, 0, (cudaStream_t) stream>>>(in, qk, qv, n_blocks, rec_bytes,
-                                                                                      Yk, Yv);
+    unpack_kernel<<<dim3((unsigned) (n_blocks * CELLS), 2), 256, 0, (cudaStream_t) stream>>>(in, qk, qv, rec_bytes, Yk, Yv);
 }
 
 void kvtc_scatter(const KvtcPools& pools, int layer, const int32_t* blocks, const int32_t* phys, int64_t n_blocks,

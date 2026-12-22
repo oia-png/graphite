@@ -9,6 +9,7 @@
 #include "basalt/kernels/kv_pages.hpp"
 
 #include <cstdint>
+#include <vector>
 
 namespace basalt::kernels {
 
@@ -28,7 +29,17 @@ struct KvtcQuant {
     const float* step = nullptr;
     int kept = 0;
     int payload_bits = 0;   ///< sum of bits: one position's symbols
+    /// The reader's form (kvtc_reading_groups, the same arrays kvtc_attn.hpp's KvtcTables reads): groups of eight
+    /// components, the first one's bit within a position (K's components, then V's) and the eight 4-bit widths;
+    /// per component lo + step / 2 and step. kvtc_unpack reads these.
+    const uint2* grp = nullptr;
+    const float2* ls = nullptr;
 };
+
+/// The reader's form of one table (host): `kept` components of the given widths, levels lo and steps, the table's first
+/// bit within a position (0 for K, K's payload for V); padded to 32 components (width 0, levels 0).
+void kvtc_reading_groups(const uint8_t* bits, const float* lo, const float* step, int kept, uint32_t first_bit,
+                         std::vector<uint2>& grp, std::vector<float2>& ls);
 
 /// X [n_pos][layers * 2 * 256] (n_pos = 4 * n_blocks) <- the NVFP4 rows of the given blocks decoded in fp32, Hadamard
 /// undone, keys rotated back by -RoPE at their position (4 * block + cell, cos/sin tables [pos][32]), the mean
@@ -46,7 +57,8 @@ void kvtc_gemm_nn(const float* A, const uint16_t* B, int64_t ldb, int64_t col0, 
 /// LSB first, a block's 4 positions back to back.
 void kvtc_pack(const float* Yk, const float* Yv, const KvtcQuant& qk, const KvtcQuant& qv, int64_t n_blocks,
                int64_t rec_bytes, uint8_t* out, void* stream);
-/// Yk / Yv <- the components the records hold (each symbol at the middle of its step).
+/// Yk / Yv <- the components the records hold (each symbol at the middle of its step: fmaf(s, step, lo + step / 2), the
+/// rounding the decode attention reads them with), from the reader's form (grp, ls), a thread a component.
 void kvtc_unpack(const uint8_t* in, const KvtcQuant& qk, const KvtcQuant& qv, int64_t n_blocks, int64_t rec_bytes,
                  float* Yk, float* Yv, void* stream);
 

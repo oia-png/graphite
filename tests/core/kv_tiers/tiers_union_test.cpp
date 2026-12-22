@@ -3,7 +3,7 @@
 // chunk's selection over packed blocks: they are decoded into the layer's reserved slots bit for bit as the
 // magnifier's path decodes the same records (Codec::decompress), their entries point there, no packed entry is left
 // for the prompt kernels, and prompt_union_end puts every entry back. More blocks than the slots hold: the most chosen
-// are decoded, every other packed block is hidden and the caller is told to select again.
+// are decoded, every other packed block is hidden and the caller is told to select again (asked to: else nothing changes).
 //   kv_tiers_union_test CALIBRATION.kvtc   (77: no file or no GPU)
 #include "basalt/core/kv_tiers/kvtc_codec.hpp"
 #include "basalt/core/kv_tiers/tiers.hpp"
@@ -153,7 +153,7 @@ int main(int argc, char** argv) {
     CHECK((int64_t) packed_blocks.size() > U);
     // a chunk of 3 rows: each selects some packed and some exact cells
     const int64_t rows = 3, cap = 2048;
-    auto run = [&](int64_t want, bool& reselect, std::vector<int32_t>& chosen_cells) {
+    auto run = [&](int64_t want, bool or_hide, bool& fits, bool& reselect, std::vector<int32_t>& chosen_cells) {
         std::vector<int32_t> ids((size_t) (rows * cap), 0), steps((size_t) (rows * kStepStride), 0);
         chosen_cells.clear();
         for (int64_t r = 0; r < rows; ++r) {
@@ -177,7 +177,7 @@ int main(int argc, char** argv) {
         cudaMemcpy(d_ids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(d_steps, steps.data(), steps.size() * 4, cudaMemcpyHostToDevice);
         const bool ok = t.prompt_union(layers[(size_t) L], d_ids, d_steps, rows, cap, kStepStride, kWidthAt, kNkvAt, U,
-                                       nullptr, reselect, err);
+                                       nullptr, or_hide, fits, reselect, err);
         cudaDeviceSynchronize();
         cudaFree(d_ids);
         cudaFree(d_steps);
@@ -185,10 +185,10 @@ int main(int argc, char** argv) {
     };
     // 1. fewer than the slots: every chosen packed block decoded into a reserved slot, as Codec::decompress decodes it
     {
-        bool reselect = true;
+        bool reselect = true, fits = false;
         std::vector<int32_t> cells;
-        CHECK(run(900, reselect, cells));
-        CHECK(!reselect);
+        CHECK(run(900, false, fits, reselect, cells));
+        CHECK(fits && !reselect);
         const std::vector<int32_t> during = table_now();
         int64_t pointed = 0, still_packed = 0, bad = 0;
         std::vector<int32_t> sel_blocks;
@@ -248,10 +248,14 @@ int main(int argc, char** argv) {
     }
     // 2. more than the slots: the most chosen decoded, every other packed block hidden, select again; then all back
     {
-        bool reselect = false;
+        bool reselect = false, fits = true;
         std::vector<int32_t> cells;
-        CHECK(run(3 * 2040, reselect, cells));
-        CHECK(reselect);
+        // without or_hide nothing changes (a smaller row group may fit)
+        CHECK(run(3 * 2040, false, fits, reselect, cells));
+        CHECK(!fits && !reselect);
+        CHECK(table_now() == before);
+        CHECK(run(3 * 2040, true, fits, reselect, cells));
+        CHECK(fits && reselect);
         const std::vector<int32_t> during = table_now();
         int64_t pointed = 0, packed_left = 0, hidden = 0;
         for (int64_t b = 0; b < blocks; ++b) {

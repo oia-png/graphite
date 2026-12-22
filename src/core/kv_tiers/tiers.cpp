@@ -144,15 +144,16 @@ struct Tiers::State {
     std::vector<int32_t> h_ulist, h_uvotes;
     // what prompt_union did since the last prepare (logged there): layer chunks with packed blocks, blocks decoded,
     // the most a chunk, chunks over the slots, host time
-    int64_t u_chunks = 0, u_blocks = 0, u_max = 0, u_over = 0;
+    int64_t u_chunks = 0, u_groups = 0, u_most = 0, u_blocks = 0, u_max = 0, u_over = 0;
     double u_ms = 0;
     void log_union() {
-        if (u_chunks == 0) return;
-        basalt::log::info("basalt", "K/V memory: the prompt path read %lld packed blocks in %lld layer chunks (at most "
-                          "%lld a chunk; %lld chunks chose again past the %lld slots), %.0f ms",
-                          (long long) u_blocks, (long long) u_chunks, (long long) u_max, (long long) u_over,
-                          (long long) union_slots, u_ms);
-        u_chunks = u_blocks = u_max = u_over = 0;
+        if (u_chunks == 0 && u_groups == 0) return;
+        basalt::log::info("basalt", "K/V memory: the prompt path read %lld packed blocks in %lld layer chunks, %lld row "
+                          "groups (at most %lld a chunk; the most a call chose %lld, %lld groups hid blocks past the "
+                          "%lld slots and chose again), %.0f ms",
+                          (long long) u_blocks, (long long) u_chunks, (long long) u_groups, (long long) u_most,
+                          (long long) u_max, (long long) u_over, (long long) union_slots, u_ms);
+        u_chunks = u_groups = u_most = u_blocks = u_max = u_over = 0;
         u_ms = 0;
     }
     bool shown = false;    // the tables show the packed blocks (decode) or hide them (prompts)
@@ -1077,11 +1078,12 @@ bool Tiers::rewind_window(const std::vector<int>& layers, int64_t lo, int64_t hi
 }
 
 bool Tiers::prompt_union(int layer, const int32_t* ids, const int32_t* steps, int64_t rows, int64_t cap,
-                         int step_stride, int width_at, int nkv_at, int64_t slots, void* stream, bool& reselect,
-                         std::string& err) {
+                         int step_stride, int width_at, int nkv_at, int64_t slots, void* stream, bool or_hide, bool& fits,
+                         bool& reselect, std::string& err) {
     namespace k = basalt::kernels;
     State& a = *s_;
     reselect = false;
+    fits = true;
     Layer* L = a.at(layer);
     if (L == nullptr || a.d_pool == nullptr || !a.shown || rows <= 0) return true;
     const auto t0 = std::chrono::steady_clock::now();
@@ -1096,8 +1098,14 @@ bool Tiers::prompt_union(int layer, const int32_t* ids, const int32_t* steps, in
         return false;
     }
     if (count == 0) return true;
-    // the blocks to decode: all of them when the slots hold them, else the most chosen of those listed
+    // the blocks to decode: all of them when the slots hold them, else (or_hide) the most chosen of those listed
     slots = std::min(std::max<int64_t>(slots, 0), a.union_slots);
+    a.u_max = std::max<int64_t>(a.u_max, count);
+    if (count > slots && !or_hide) {   // nothing changes: the votes go back to zero, every entry stays
+        k::kvtc_union_restore(table, L->blocks, a.d_votes, a.d_saved, a.d_ucount, cs);
+        fits = false;
+        return true;
+    }
     const int64_t listed = std::min<int64_t>(count, kUnionList);
     a.h_ulist.resize((size_t) listed);
     if (cudaMemcpyAsync(a.h_ulist.data(), a.d_ulist, (size_t) listed * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
@@ -1143,12 +1151,17 @@ bool Tiers::prompt_union(int layer, const int32_t* ids, const int32_t* steps, in
         k::kvtc_union_point(table, a.d_uchosen, n, first, (int64_t) L->pages.mul, cs);
     }
     if (reselect) k::kvtc_union_hide(table, L->blocks, a.d_votes, a.d_saved, cs);
-    ++a.u_chunks;
+    ++a.u_groups;
     a.u_blocks += n;
-    a.u_max = std::max<int64_t>(a.u_max, count);
     a.u_over += reselect ? 1 : 0;
     a.u_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return true;
+}
+
+void Tiers::prompt_union_chunk(int64_t groups) {
+    State& a = *s_;
+    ++a.u_chunks;
+    a.u_most = std::max(a.u_most, groups);
 }
 
 void Tiers::prompt_union_end(int layer, void* stream) {
