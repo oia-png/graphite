@@ -227,7 +227,8 @@ private:
         dreq.spec = 0;
         dreq.draft = false;
         dreq.draft_model.clear();
-        dreq.kv_floor = 0;   // its sessions keep their own cells (as_draft_): no pool, no floor
+        dreq.kv_floor = 0;   // its sessions keep their own cells (as_draft_): no pool, no floor, no far tier
+        dreq.kv_window = 0;
         dreq.vram_reserve_mib = 0;
         draft_ = std::make_unique<Loaded>();
         draft_->as_draft_ = true;
