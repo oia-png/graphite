@@ -88,10 +88,10 @@ In C++ now:
 
 | Part | State |
 | --- | --- |
-| HTTP, JSON, Jinja2 | done; `/apply-template` byte-equal to the Python front on Qwen3-8B (9/9), the plain routes equal (33/33) |
+| HTTP, JSON, Jinja2 | done; a request is judged by its head (Host, API key, route, Origin) before its body is read; limits: 256 MiB a body, 4 Mi JSON values, 512 connections, 30 s for a head, 10 min for a body; `/apply-template` byte-equal to the Python front on Qwen3-8B (9/9), the plain routes equal (33/33) |
 | Lifecycle | the model loads in the background; `POST /unload` (QUIT: the engine writes what it holds), `/load`, auto-load on the next request; `/health`, `/v1/models` (status, n_ctx, modalities), `/slots`, `/props`, `/v1/status` (what ink.ps1 and the agent page read) |
-| Config | model options, engine words, sampling defaults (the model's general.sampling.* under the config's), the conversation folder, GGUF companion packs made natively (byte-equal to the Python tool's) |
-| Prompts | the decoder family's templates, Qwen4's encoder; what every request goes through: tool results in call order, late system messages as user, tools in their first-seen order, tool and call checks |
+| Config | the API key from the command line or the first line of a file (a key asked for and not there stops the start), model options, engine words, sampling defaults (the model's general.sampling.* under the config's), the conversation folder, GGUF companion packs made natively (byte-equal to the Python tool's) |
+| Prompts | the decoder family's templates, Qwen4's encoder; text in messages and tools that spells a special token stays text; what every request goes through: tool results in call order, late system messages as user, tools in their first-seen order, tool and call checks |
 | Chat run | one run for every API: passes over one reply, the thinking budget and its wrap-up, a thinking loop ended, an end inside the thinking closed, forced calls (`tool_choice`), the grammar (tools, JSON formats), stop strings, logprobs by channel, `logit_bias`, images (the engine's encoder), the reply started once the prompt is counted |
 | APIs | `/v1/chat/completions`, `/v1/completions`, `/v1/messages` (+ `count_tokens`), `/v1/responses`, `/tokenize`, `/detokenize` |
 
@@ -100,14 +100,20 @@ sending the engine QUIT. Tests without a GPU: `front_mock_engine` (tests/front/m
 with a scripted reply, so the whole path (chat, Messages, Responses, tools, logprobs, budgets, answer now, stop strings,
 unload) runs on the CPU.
 
+A request that waits for a lane keeps its place while its client is there and leaves the queue when the client does; a
+stream that waits is opened and gets a comment every 10 s. A prompt that does not fit the context is a 400 in the words
+of the API it came by.
+
 The batch slots: a lane per slot of the engine (`--max-running`, the decoder models' default 16), a request in the lane
 of the conversation it continues, else of one it shares a long start with, else an empty one, else the least recently
 used (serve/engine/process.py pick_slot's order); a lone request runs in its lane's slot (BGEN). A model whose state is
 its cells (the decoder models) goes on from any start it shares with what the slot holds (Request::restore,
 ModelSession::rewinds_to), so an edited last message or another question about the same document reads only the rest.
 
-Not yet: the router (one model per server), `/metrics` and the stats page with its feeds, documents (PDF text), http(s) image URLs and EXIF rotation, KoboldCpp routes, sleep/park, `grammar` /
-`grammar_schema` (GBNF) requests, other dialects. Known differences from the Python front: a turn-end marker the model
+Not yet: the router (one model per server), `/metrics` and the stats page with its feeds, documents and videos (refused
+with a 400, not dropped), http(s) image URLs and EXIF rotation, KoboldCpp routes, idle sleep and parking, `grammar` /
+`grammar_schema` (GBNF) requests, the `server` options besides `host` and `port` (a start with one of them warns), other
+dialects. Known differences from the Python front: a turn-end marker the model
 writes inside a quote ends the reply (Python continues it), the thinking budget and answer now stop the engine at once
 (Python lets it stop within 32 tokens), a request registers for answer now when its run starts (Python: before the
 load). The differential run against the Python front with a live engine (chat, tools, streams, logprobs, Messages,
