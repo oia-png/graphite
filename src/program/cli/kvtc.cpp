@@ -4,6 +4,7 @@
 #include "basalt/core/kv_tiers/kvtc_fit.hpp"
 #include "basalt/log.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -90,6 +91,28 @@ int kvtc_subcommand(int argc, char** argv) {
         if (!kt::read_moments(path, one, err) || !kt::merge_moments(m, one, err)) {
             basalt::log::error("basalt kvtc", "%s", err.c_str());
             return 1;
+        }
+    }
+    // a held-out position whose K and V are all zero is a page nothing had written (a tap before it refused them): it
+    // tunes and tests nothing
+    {
+        const int64_t D = m.g.dims();
+        int64_t keep = 0, empty = 0;
+        const auto zero = [](const float* x, int64_t n) { return std::all_of(x, x + n, [](float v) { return v == 0.0f; }); };
+        for (int64_t r = 0; r < m.held_rows; ++r) {
+            if (zero(m.t[0].held.data() + r * D, D) && zero(m.t[1].held.data() + r * D, D)) {
+                ++empty;
+                continue;
+            }
+            if (keep != r)
+                for (int t = 0; t < 2; ++t)
+                    std::copy(m.t[t].held.begin() + r * D, m.t[t].held.begin() + (r + 1) * D, m.t[t].held.begin() + keep * D);
+            ++keep;
+        }
+        if (empty > 0) {
+            for (int t = 0; t < 2; ++t) m.t[t].held.resize((size_t) (keep * D));
+            m.held_rows = keep;
+            std::printf("moments: %lld held-out positions were empty pages (all zero): left out\n", (long long) empty);
         }
     }
     std::printf("moments: %lld positions summed, %lld held out; %d layers x %d heads x %d (%lld values a position)\n",

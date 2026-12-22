@@ -1,7 +1,8 @@
 // include/basalt/core/kv_tiers/kvtc_tap.hpp - the KVTC calibration's tap (--exp kvtc_moments=1; docs/design/
 // kvtc-native.md): the blocks the archive takes, gathered as the codec's encoder sees them (kernels/kvtc.hpp), summed
 // into the moments a fit reads (kvtc_fit.hpp). A sixteenth of the blocks is held out instead: a reservoir of rows on the
-// host for the fit's quantizers and its error, never in the sums.
+// host for the fit's quantizers and its error, never in the sums. A block whose pages are empty (all keys exactly zero:
+// nothing wrote them) goes to neither, and is counted.
 //
 // The sums are taken around a shift (the first batch's mean): sum (x - shift) in fp64 and the upper tiles of
 // sum (x - shift)(x - shift)^T in fp32 on the card, added into fp64 on the host every few batches.
@@ -32,6 +33,8 @@ public:
              const int32_t* phys, int64_t n, const float* cos_tab, const float* sin_tab, void* stream, std::string& err);
     int64_t positions() const { return n_; }
     int64_t held_rows() const { return held_count_ * kCells; }
+    /// Blocks left out because their pages were empty (every key exactly zero).
+    int64_t empty_blocks() const { return empty_; }
     /// The moments so far to `path` (written beside it, then renamed).
     bool write(const std::string& path, void* stream, std::string& err);
 
@@ -63,6 +66,7 @@ private:
     std::vector<float> tile_;
     std::vector<float> held_[2];    // [kHeldBlocks * kCells][dims]
     int64_t held_count_ = 0, held_seen_ = 0;
+    int64_t empty_ = 0, empty_said_ = 0;
     uint64_t rng_ = 0x9e3779b97f4a7c15ull;
 };
 
