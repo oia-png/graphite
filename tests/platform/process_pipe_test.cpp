@@ -6,6 +6,7 @@
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
@@ -20,6 +21,13 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#include "basalt/platform/win.hpp"
+#else
+#include <csignal>
+#include <unistd.h>
+#endif
 
 namespace {
 int failures = 0;
@@ -39,6 +47,45 @@ int child_echo() {
         std::cout << line << "\n" << std::flush;
     }
     return 7;
+}
+
+std::atomic<int> interrupts{0};
+
+#ifdef _WIN32
+BOOL WINAPI on_interrupt(DWORD) {
+    ++interrupts;
+    return TRUE;
+}
+#endif
+
+// counts this process's interrupts; a child started after this takes them as a program does by default, whatever the
+// caller of the test ignores
+void count_interrupts() {
+#ifdef _WIN32
+    SetConsoleCtrlHandler(nullptr, FALSE);
+    SetConsoleCtrlHandler(on_interrupt, TRUE);
+#else
+    std::signal(SIGINT, [](int) { ++interrupts; });
+#endif
+}
+
+// whether nothing but this process would get an interrupt it raises: not so when it was started on the test's terminal
+bool own_terminal() {
+#ifdef _WIN32
+    DWORD ids[2];
+    return GetConsoleProcessList(ids, 2) == 1;
+#else
+    return getpgrp() == getpid();
+#endif
+}
+
+// a terminal's Ctrl+C, for this process and everything it shares the terminal with
+void raise_interrupt() {
+#ifdef _WIN32
+    GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
+#else
+    kill(0, SIGINT);
+#endif
 }
 
 std::string read_line(int fd) {
@@ -61,6 +108,35 @@ int main(int argc, char** argv) {
     }
     if (argc > 2 && std::strcmp(argv[1], "--print-arg") == 0) {
         std::fputs(argv[2], stdout);
+        return 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--interrupt") == 0) {   // whether a child answers after Ctrl+C: "on" or "off" the terminal
+        basalt::platform::set_stdio_binary();
+        basalt::platform::ignore_broken_pipe();
+        const std::string log = basalt::platform::temp_dir() + "/basalt_process_interrupt_child.err";
+        basalt::platform::PipedChild pc;
+        std::string err;
+        const bool off = argc > 2 && std::strcmp(argv[2], "off") == 0;
+        if (!own_terminal()) {
+            std::printf("on the test's terminal\n");
+            return 1;
+        }
+        count_interrupts();
+        if (!basalt::platform::spawn_piped({basalt::platform::module_path(), "--echo"}, log, pc, err, off)) return 1;
+        (void) basalt::platform::pipe_write_all(pc.in_fd, "up\n", 3);
+        const bool up = read_line(pc.out_fd) == "UP";
+        raise_interrupt();
+        for (int i = 0; i < 200 && interrupts == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));   // the child gets it at the same time
+        (void) basalt::platform::pipe_write_all(pc.in_fd, "still\n", 6);
+        const std::string got = read_line(pc.out_fd);
+        std::printf("%s %s %s\n", up ? "up" : "never up", interrupts > 0 ? "interrupted" : "not interrupted", got == "STILL" ? "answers" : "gone");
+        std::fflush(stdout);
+        basalt::platform::close_fd(pc.in_fd);
+        (void) basalt::platform::child_wait(pc.child, 10000);
+        basalt::platform::close_fd(pc.out_fd);
+        basalt::platform::child_close(pc.child);
+        std::remove(log.c_str());
         return 0;
     }
     if (argc > 1 && std::strcmp(argv[1], "--crash-terminate") == 0) {
@@ -144,6 +220,22 @@ int main(int argc, char** argv) {
         std::string line;
         std::getline(f, line);
         check(line.rfind("child ready", 0) == 0, "its error stream went to the log file");
+    }
+    std::remove(log.c_str());
+
+    // Ctrl+C in the terminal ends a child that shares it, and does not reach one started off it
+    for (const char* mode : {"on", "off"}) {
+        PipedChild parent;
+        std::string perr;
+        check(spawn_piped({self, "--interrupt", mode}, log, parent, perr, true), "the interrupted parent starts: " + perr);
+        if (parent.in_fd < 0) continue;
+        const std::string got = read_line(parent.out_fd);
+        check(got == (std::strcmp(mode, "off") == 0 ? "up interrupted answers" : "up interrupted gone"),
+              std::string("Ctrl+C, the child ") + mode + " the terminal: " + got);
+        close_fd(parent.in_fd);
+        (void) child_wait(parent.child, 10000);
+        close_fd(parent.out_fd);
+        child_close(parent.child);
     }
     std::remove(log.c_str());
 

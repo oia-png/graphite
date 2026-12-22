@@ -91,7 +91,8 @@ bool Engine::start(const std::string& exe, const std::vector<std::string>& args,
     auto* pc = new platform::PipedChild();
     std::vector<std::string> argv{exe, "--serve"};
     argv.insert(argv.end(), args.begin(), args.end());
-    if (!platform::spawn_piped(argv, log_path, *pc, err)) {
+    // off the terminal: Ctrl+C is this server's to handle, which ends the engine with QUIT so it writes what it holds
+    if (!platform::spawn_piped(argv, log_path, *pc, err, /*off_terminal=*/true)) {
         delete pc;
         err = "the engine could not be started: " + err;
         return false;

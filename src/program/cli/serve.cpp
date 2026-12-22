@@ -39,11 +39,15 @@ bool python_value(int argc, char** argv, int i) {
 }
 
 // Ctrl+C / SIGTERM: serve() returns and stop() sends the engine QUIT, so a disk tier writes what it holds (the Python
-// front does the same, serve/server.py)
+// front does the same, serve/server.py). The engine itself is off the terminal and sees none of these (front/engine.cpp).
 std::atomic<basalt::front::Front*> g_front{nullptr};
 #ifdef _WIN32
-BOOL WINAPI on_console(DWORD) {
-    if (basalt::front::Front* f = g_front.load()) f->request_stop();
+BOOL WINAPI on_console(DWORD event) {
+    basalt::front::Front* f = g_front.load();
+    if (f) f->request_stop();
+    // a closed window, a logoff: Windows ends the process as soon as this returns (and after some seconds in any case), so
+    // it waits here while serve_native stops the engine; that function's return ends the process
+    if (f && event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) Sleep(INFINITE);
     return TRUE;
 }
 #else

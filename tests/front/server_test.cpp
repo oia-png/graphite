@@ -4,7 +4,12 @@
 // request path itself.
 #include "fixture.hpp"
 
+#include "basalt/front/engine.hpp"
+#include "basalt/front/vision.hpp"
+#include "basalt/platform/process.hpp"
+
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <thread>
 
@@ -105,15 +110,65 @@ void who_may_ask(const std::string& pack) {
     }
 }
 
+// the mock engine's script, which it reads again for every request, and what it was sent
+struct Script {
+    const basalt::test::Scratch& dir;
+    explicit Script(const basalt::test::Scratch& d) : dir(d) { basalt::platform::set_env("BASALT_MOCK_SCRIPT", dir.path("script.json")); }
+    // the members of the script but its record, as JSON
+    void set(const std::string& members) const {
+        dir.write("script.tmp", "{" + members + ",\"record\":" + Json(dir.path("record.txt")).dump() + "}");
+        std::error_code ec;
+        for (int i = 0; i < 50; ++i) {   // the engine may be reading the old one
+            std::filesystem::rename(dir.path("script.tmp"), dir.path("script.json"), ec);
+            if (!ec) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        check(false, "the script is written", ec.message());
+    }
+    // everything recorded since the last call
+    std::string taken() const {
+        std::ifstream f(dir.path("record.txt"), std::ios::binary);
+        std::string all((std::istreambuf_iterator<char>(f)), {});
+        f.close();
+        std::error_code ec;
+        std::filesystem::remove(dir.path("record.txt"), ec);
+        return all;
+    }
+};
+
+FrontConfig with_engine(const basalt::test::Scratch& dir, const std::string& pack, const std::string& engine) {
+    FrontConfig cfg;
+    cfg.pack = pack;
+    cfg.alias = "tiny";
+    cfg.engine_exe = engine;
+    cfg.engine_log = dir.path("engine.log");
+    return cfg;
+}
+
+bool has(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
+
+void terminal(const Running& front, const Script& script) {
+    check(front.ask(request("POST", "/load", "{}")).status == 200, "the engine is started");
+    const std::string got = script.taken();
+    check(has(got, "a terminal of its own"), "off the server's terminal, whose Ctrl+C is the server's to handle", got);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const basalt::test::Scratch dir("front-server-test");
     const std::string pack = basalt::test::tiny_pack(dir);
     if (pack.empty()) return 1;
-    (void) argc;
-    (void) argv;
     who_may_ask(pack);
+    if (argc > 1) {
+        const std::string engine = argv[1];
+        const Script script(dir);
+        script.set("\"reply\":\"hello<|im_end|>\"");
+        {
+            const Running front(with_engine(dir, pack, engine));
+            terminal(front, script);
+        }
+    }
     std::printf("%d failed\n", basalt::test::fails);
     return basalt::test::fails ? 1 : 0;
 }

@@ -1,14 +1,18 @@
 // front_mock_engine: an engine stand-in for the native front's tests, on the CPU. It speaks the engine's line protocol
-// (INFO / READY, GENT / GEN / GENI, PT, P, T, DONE, STOP, VRAM / SLEEP / WAKE, TRACE, QUIT) and writes a scripted reply as the model pack's tokens,
+// (INFO / READY, GENT / GEN / GENI, PT, P, T, DONE, STOP, VRAM / SLEEP / WAKE, ENC, TRACE, QUIT) and writes a scripted reply as the model pack's tokens,
 // so a front's whole path (templates, passes, parsers, the APIs' shapes, answer now, unload) runs without a GPU, as
 // serve/tests run the Python front on its mock engine.
 //   front_mock_engine --serve --model PACK [engine flags...]     (started by the front as its engine)
 // The script is a JSON file named by BASALT_MOCK_SCRIPT: {"reply": TEXT, "continue": TEXT, "ms": N, "context": N, "finish": F}:
 // a request's first pass writes `reply`, a pass that continues a reply (key reply=N) writes `continue`, a token every
-// `ms` milliseconds; special tokens in the texts (<think>, <|im_end|>, ...) are written as the special tokens.
+// `ms` milliseconds; special tokens in the texts (<think>, <|im_end|>, ...) are written as the special tokens. With
+// "kv_room": TEXT a request whose text holds TEXT is refused for the KV pool's room; with "dies_asleep": true the engine ends once it sleeps;
+// "image_bytes": N is the size of an encoded image (ENC); with "record": FILE each line taken from stdin, with a
+// request's text, is added to FILE, after one that says whether the engine has a terminal of its own.
 #include "basalt/front/json.hpp"
 #include "basalt/front/tokens.hpp"
 #include "basalt/platform/process.hpp"
+#include "basalt/protocol.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -26,8 +30,12 @@
 #include <vector>
 
 #ifdef _WIN32
+#include "basalt/platform/win.hpp"
+
 #include <fcntl.h>
 #include <io.h>
+#else
+#include <unistd.h>
 #endif
 
 using namespace basalt::front;
@@ -54,6 +62,16 @@ bool next_line(std::string& line) {
     line = std::move(lines.front());
     lines.pop_front();
     return true;
+}
+
+// whether a Ctrl+C in the terminal of the program that started this one passes it by
+bool own_terminal() {
+#ifdef _WIN32
+    DWORD ids[2];
+    return GetConsoleProcessList(ids, 2) < 2;
+#else
+    return getpgrp() == getpid();
+#endif
 }
 
 bool is_number(const std::string& s) { return !s.empty() && s.find_first_not_of("0123456789") == std::string::npos; }
@@ -99,6 +117,8 @@ int main(int argc, char** argv) {
     Json script;
     if (!load_script(script)) return 1;
     const int64_t context = script.get_int("context", 4096);
+    if (const std::string record = script.get_string("record"); !record.empty())
+        std::ofstream(record, std::ios::binary | std::ios::app) << (own_terminal() ? "a terminal of its own\n" : "the server's terminal\n");
     std::vector<int32_t> eos;
     for (const char* t : {"<|im_end|>", "<|eot_id|>", "<|endoftext|>"}) {
         std::vector<int32_t> ids;
@@ -154,10 +174,22 @@ int main(int argc, char** argv) {
         const std::string head = line.substr(0, nl);
         const auto f = split_ws(head);
         if (f.empty()) continue;
+        load_script(script);   // a test may change the script between requests
+        if (const std::string record = script.get_string("record"); !record.empty())
+            std::ofstream(record, std::ios::binary | std::ios::app) << line << "\n";
         if (f[0] == "QUIT") break;
         if (f[0] == "STATS") continue;
         if (f[0] == "VRAM" || f[0] == "SLEEP" || f[0] == "WAKE") {   // the controls between requests: a VRAM line
             std::printf("VRAM reserve_mib=%s free_mib=1000\n", f[0] == "VRAM" && f.size() > 1 ? f[1].c_str() : "128");
+            std::fflush(stdout);
+            if (f[0] == "SLEEP" && script.get_bool("dies_asleep", false)) return 1;
+            continue;
+        }
+        if (f[0] == "ENC") {   // the image encoder: 4 tokens an image, `image_bytes` of rows
+            for (size_t i = 1; i + 1 < f.size(); i += 2) {
+                std::ofstream(f[i + 1], std::ios::binary) << std::string((size_t) script.get_int("image_bytes", 64), 'r');
+                std::printf("ENC OK 4\n");
+            }
             std::fflush(stdout);
             continue;
         }
@@ -171,7 +203,6 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             continue;
         }
-        load_script(script);   // a test may change the script between requests
         const int ms_now = (int) script.get_int("ms", 2);
         stop_asked = false;
         const int64_t max_new = f.size() > 1 ? std::atoll(f[1].c_str()) : 0;
@@ -186,12 +217,19 @@ int main(int argc, char** argv) {
             std::vector<int32_t> ids;
             vocab.encode(nl == std::string::npos ? "" : line.substr(nl + 1), true, ids, err);
             prompt_n = (int64_t) ids.size();
-            if (prompt_n >= context) {
-                std::printf("ERR prompt (%lld tokens) does not fit the context (%lld)\n", (long long) prompt_n, (long long) context);
+            // the refusals and the slack of the engine (src/program/serve/session_request_read.cpp)
+            const bool clip = std::find(f.begin(), f.end(), "clip=1") != f.end();
+            const std::string kv_room = script.get_string("kv_room");
+            std::string refusal;
+            if (!kv_room.empty() && line.find(kv_room, nl) != std::string::npos) refusal = basalt::protocol::context_kv_room_line(prompt_n, "128 cells");
+            else if (prompt_n + 1 + 8 > context) refusal = basalt::protocol::context_no_room_line(prompt_n, context);
+            else if (!clip && prompt_n + max_new + 8 > context) refusal = basalt::protocol::context_overflow_line(prompt_n, max_new, context);
+            if (!refusal.empty()) {
+                std::fputs(refusal.c_str(), stdout);
                 std::fflush(stdout);
                 continue;
             }
-            std::printf("PT %lld %lld\n", (long long) prompt_n, (long long) (context - prompt_n));
+            std::printf("PT %lld %lld\n", (long long) prompt_n, (long long) (context - 8 - prompt_n));
         } else {
             const std::string& last = f.back();
             prompt_n = 1 + (int64_t) std::count(last.begin(), last.end(), ',');
