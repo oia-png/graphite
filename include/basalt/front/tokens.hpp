@@ -7,12 +7,15 @@
 #include "basalt/program/tokenizer.hpp"
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace basalt::front {
 
+/// One tokenizer for every connection thread: encoding goes one text at a time (the BPE keeps a memo and scratch
+/// buffers between calls), the readers of loaded tables need no lock.
 class Vocab {
 public:
     /// Loads vocab.json, merges.txt, token_type.json and tokenizer.json from the pack (a .basalt or a companion pack).
@@ -26,13 +29,17 @@ public:
     std::string decode(const std::vector<int32_t>& ids) const;
     const std::string& bytes(int32_t id) const { return tok_.token_bytes(id); }
     bool special(int32_t id) const { return tok_.is_special(id); }
+    /// The texts of the control tokens: those read as tokens only when the text may hold special tokens.
+    const std::vector<std::string>& controls() const { return controls_; }
     bool valid(int32_t id) const { return id >= 0 && (size_t) id < tok_.vocab_size(); }
     /// The pre-tokenizer the pack names (tokenizer.json "pre").
     const std::string& pre() const { return pre_; }
 
 private:
+    std::mutex encode_mu_;   // tok_.encode writes the tokenizer's memo and scratch
     program::Tokenizer tok_;
     std::string pre_;
+    std::vector<std::string> controls_;
 };
 
 /// Token bytes in, whole UTF-8 out: a multi-byte character split across tokens waits for its last byte.

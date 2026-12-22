@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
+#include <set>
 
 namespace basalt::front {
 namespace {
@@ -62,10 +64,48 @@ void put_u(std::string& out, uint32_t u) {
     out += kHex[u & 15];
 }
 
+// The members of an object being parsed, where a repeated name takes the first one's place with the last value. A few
+// members are searched in turn; from kIndexed on an ordered index of them finds a name, so an object of N names does not
+// cost N squared comparisons, whatever the names are.
+class MemberWriter {
+public:
+    explicit MemberWriter(Json& object) : object_(object) {}
+    void put(std::string name, Json v) {
+        auto& m = object_.members();
+        if (m.size() < kIndexed) {
+            object_[name] = std::move(v);
+            return;
+        }
+        if (!index_) {
+            index_.emplace(ByName{&m});
+            for (size_t k = 0; k < m.size(); ++k) index_->insert(k);
+        }
+        if (const auto it = index_->find(name); it != index_->end()) {
+            m[*it].second = std::move(v);
+            return;
+        }
+        m.emplace_back(std::move(name), std::move(v));
+        index_->insert(m.size() - 1);
+    }
+
+private:
+    static constexpr size_t kIndexed = 32;
+    struct ByName {
+        const std::vector<std::pair<std::string, Json>>* m;
+        using is_transparent = void;
+        bool operator()(size_t a, size_t b) const { return (*m)[a].first < (*m)[b].first; }
+        bool operator()(size_t a, const std::string& b) const { return (*m)[a].first < b; }
+        bool operator()(const std::string& a, size_t b) const { return a < (*m)[b].first; }
+    };
+    Json& object_;
+    std::optional<std::set<size_t, ByName>> index_;
+};
+
 struct Parser {
     std::string_view s;
     size_t i = 0;
     int max_depth = 256;
+    size_t values_left = 0;
     std::string err;
 
     bool fail(const char* what) {
@@ -171,12 +211,14 @@ struct Parser {
     }
     bool value(Json& out, int depth) {
         if (depth > max_depth) return fail("nesting too deep");
+        if (values_left-- == 0) return fail("too many values");
         ws();
         if (i >= s.size()) return fail("an unexpected end");
         const char c = s[i];
         if (c == '{') {
             ++i;
             out = Json::object();
+            MemberWriter members(out);
             ws();
             if (i < s.size() && s[i] == '}') {
                 ++i;
@@ -192,7 +234,7 @@ struct Parser {
                 ++i;
                 Json v;
                 if (!value(v, depth + 1)) return false;
-                out[key] = std::move(v);
+                members.put(std::move(key), std::move(v));
                 ws();
                 if (i < s.size() && s[i] == ',') {
                     ++i;
@@ -378,8 +420,8 @@ bool Json::get_bool(std::string_view key, bool def) const {
     return v && v->is_bool() ? v->b_ : def;
 }
 
-bool Json::parse(std::string_view text, Json& out, std::string& err, int max_depth) {
-    Parser p{text, 0, max_depth, {}};
+bool Json::parse(std::string_view text, Json& out, std::string& err, int max_depth, size_t max_values) {
+    Parser p{text, 0, max_depth, max_values, {}};
     Json v;
     if (!p.value(v, 0)) {
         err = p.err;

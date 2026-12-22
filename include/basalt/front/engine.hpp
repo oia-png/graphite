@@ -13,6 +13,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -42,6 +43,23 @@ struct GenDone {
     int64_t drafts_accepted = 0, drafts_offered = 0, windows = 0;
     std::vector<std::string> fields;   ///< every field as sent
 };
+
+/// A request refused because the prompt, or the prompt with its answer, does not fit: the counts, for the sentence each
+/// API's clients act on (serve/prompt.py ContextOverflow).
+struct ContextRefusal {
+    int64_t prompt = 0;    ///< the prompt's tokens
+    int64_t max_new = 0;   ///< the answer's, when the prompt alone would have fitted; 0: it leaves no room
+    int64_t context = 0;   ///< the context's tokens; 0: the context fits it, the KV pool has no room (`why`)
+    std::string why;
+
+    /// From an ERR line's text: `context_overflow`, `context_no_room` or `context_kv_room` (basalt/protocol.hpp).
+    static std::optional<ContextRefusal> of(const std::string& err);
+    std::string text() const;
+    /// As Anthropic's API words it: a client shortens its conversation, or lowers max_tokens, on these words.
+    std::string anthropic_text() const;
+};
+/// Positions the engine keeps free: prompt + max_new + this <= context.
+constexpr int64_t kContextSlack = 8;
 
 struct GenEvent {
     enum class Kind { Counted, Progress, Resume, Token, Heartbeat } kind = Kind::Heartbeat;
@@ -73,8 +91,9 @@ public:
     Json info() const;   // a copy: a load writes it while the status routes read it
     std::vector<int32_t> eos_ids() const;
 
-    /// Runs one solo request: `on_event` gets each event (a heartbeat every `beat_s` seconds of quiet); returning
-    /// false stops the request (STOP, then the lines up to DONE are drained). False with `err` on ERR, a dead engine
+    /// Runs one solo request: `on_event` gets each event (a heartbeat every `beat_s` seconds of quiet, also while the
+    /// request waits for the control stream or for room); returning false stops the request (STOP, then the lines up to
+    /// DONE are drained). False with `err` on ERR, a dead engine
     /// or silence; `err_request` tells a client's fault (the prompt does not fit) from an engine failure.
     /// `slot` >= 0 runs it in that batch slot (the caller owns the slot until this returns); the events and the figures
     /// are a solo run's. Requests in different slots run at once.
@@ -112,7 +131,7 @@ private:
     std::deque<std::string> lines_;                 // the control stream (solo replies, admissions, ENC, ...)
     std::vector<std::deque<std::string>> slot_lines_;   // each batch slot's BT/BP/BDONE lines
     uint64_t slot_ends_ = 0;                        // BDONE lines so far (a request told BWAIT waits for the next)
-    std::mutex ctl_mu_;                             // one reader of the control stream at a time
+    std::timed_mutex ctl_mu_;                       // one reader of the control stream at a time
     bool eof_ = false;
     int64_t context_ = 0;
     bool can_stop_ = false;

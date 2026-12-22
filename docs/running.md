@@ -344,7 +344,7 @@ curl -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8080/v
 ```
 
 The dump works also while a request decodes; it needs no gap between requests. A refusal answers `409` with the reason
-(the recorder is off without `--trace-ring`, or a dump is still being written), `503` when the engine cannot be asked
+(the recorder is off without `--trace-ring`, a dump is still being written, or the model loads or unloads), `503` when the engine cannot be asked
 and `504` when it did not answer in time. `basalt serve --debug` turns the recorder on for every model; `--trace-dir`
 says where the dumps go, and `--trace-gap-ms` lets a long decode gap dump it on its own
 ([diagnostics](configuration/diagnostics.md)).

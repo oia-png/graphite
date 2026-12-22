@@ -8,6 +8,7 @@
 #include "basalt/front/http.hpp"
 #include "basalt/front/jinja.hpp"
 #include "basalt/front/json.hpp"
+#include "basalt/front/literals.hpp"
 #include "basalt/front/tokens.hpp"
 #include "basalt/front/vision.hpp"
 
@@ -47,6 +48,11 @@ struct FrontConfig {
 /// A config file (version 2) as the front's settings: server host and port, the first model, its options and engine
 /// flags; a GGUF model stands for its companion pack. False with `err`.
 bool load_config(const std::string& path, FrontConfig& cfg, std::string& err);
+/// An API key as a client can send it: `value` without the spaces and line ends around it, which an HTTP header loses.
+/// False with `err` when nothing is left: an empty key never means "no key".
+bool api_key_of(const std::string& value, std::string& key, std::string& err);
+/// The key in the first line of the file `path` (UTF-8). False with `err` when it cannot be read or holds no key there.
+bool api_key_from_file(const std::string& path, std::string& key, std::string& err);
 /// `basalt serve MODEL [--name value ...]`: the model (.basalt or .gguf) and the options after it as one config entry.
 bool model_config(const std::string& model, const std::vector<std::string>& flags, FrontConfig& cfg, std::string& err);
 
@@ -61,7 +67,10 @@ public:
     void request_stop() { server_.stop(); }
     void stop();
 
-    /// The routes, for tests and for a server that embeds the front.
+    /// Whether a request may go on, judged by its head before the body is read: the Host, the API key, a route there is,
+    /// and the Origin of a web page. False when it answered the request.
+    bool admit(const http::Request& req, http::Response& res);
+    /// The routes, for a request admit() let through.
     void handle(const http::Request& req, http::Response& res);
 
 private:
@@ -94,8 +103,8 @@ private:
     bool ensure_engine(std::string& err);
     std::string unload_engine();            // "unloaded", "not loaded" or "busy"
     // POST /sleep, /wake (serve/router.py sleep_control): the engine gives its expert cache's VRAM back between requests
-    // and takes it again; asleep, requests are refused until a wake. "asleep", "awake", "busy", "not loaded" or the
-    // engine's refusal
+    // and takes it again; asleep, requests are refused until a wake, also when the engine has ended meanwhile (an unload,
+    // a crash): the wake then loads it. "asleep", "awake", "busy", "not loaded" or "refused" (the engine's reason in `err`)
     std::string sleep_control(bool wake, std::string& err);
     // the control routes (serve/handler.py): /v1/load, /v1/unload, /models/load, /models/unload, /sleep, /wake,
     // /v1/vram, /v1/trace; true when `path` was one
@@ -119,13 +128,16 @@ private:
         double used = 0;
     };
     struct LaneHold;
-    int take_lane(const std::string& text);
+    // the lane, or -1 when `waiting` said the request's client is gone: asked every half second in the queue, and once
+    // more before the lane is given
+    int take_lane(const std::string& text, const std::function<bool()>& waiting);
     void give_lane(int lane);
     void size_lanes();   // after a load: a lane per batch slot of the engine
     std::mutex lane_mu_;
     std::condition_variable lane_cv_;
     std::vector<Lane> lanes_;
-    uint64_t lane_tickets_ = 0, lane_turn_ = 0;
+    uint64_t lane_tickets_ = 0;      // given out so far
+    std::set<uint64_t> lane_queue_;   // those of the requests that wait, the next one first
     std::mutex life_mu_;
     std::condition_variable life_cv_;
     Load load_ = Load::Unloaded;
@@ -173,6 +185,7 @@ private:
     FrontConfig cfg_;
     Engine engine_;
     Vocab vocab_;
+    Literals literals_;   // what of the messages' text spells a special token (the template path)
     jinja::Template tmpl_;
     std::string bos_text_, eos_text_;
     std::vector<int32_t> eos_ids_;

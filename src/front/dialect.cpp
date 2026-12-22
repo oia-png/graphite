@@ -42,7 +42,7 @@ bool has_text(const std::string& s) { return !strip(s).empty(); }
 }  // namespace
 
 std::string new_call_id() {
-    static std::mt19937_64 rng(std::random_device{}());
+    thread_local std::mt19937_64 rng(std::random_device{}());   // every connection thread makes ids
     static std::atomic<uint64_t> n{0};
     char b[40];
     const uint64_t x = rng() ^ (++n * 0x9E3779B97F4A7C15ull), y = rng();

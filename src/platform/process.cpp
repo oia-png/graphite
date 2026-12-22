@@ -92,8 +92,9 @@ HANDLE kill_on_close_job() {
 }
 
 /// Starts the child and hands back its handle. nullptr when it could not start, with errno set for the caller.
-/// With `std_handles`, the child's three standard handles are those (stdin, stdout, stderr).
-HANDLE start(const std::vector<std::string>& argv, const HANDLE* std_handles = nullptr) {
+/// With `std_handles`, the child's three standard handles are those (stdin, stdout, stderr); `flags` are further
+/// creation flags.
+HANDLE start(const std::vector<std::string>& argv, const HANDLE* std_handles = nullptr, DWORD flags = 0) {
     std::vector<wchar_t> line = command_line(argv);
     STARTUPINFOW si{};
     si.cb = sizeof si;
@@ -107,7 +108,7 @@ HANDLE start(const std::vector<std::string>& argv, const HANDLE* std_handles = n
     // The handles the caller marked inheritable go to the child: that is how a caller wires a child's standard
     // descriptors to pipes it owns.
     // started suspended and put in the job before it runs, so nothing it starts can escape the job
-    if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED, nullptr, nullptr, &si, &pi)) {
+    if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED | flags, nullptr, nullptr, &si, &pi)) {
         const DWORD e = GetLastError();
         errno = (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) ? ENOENT : EINVAL;
         return nullptr;
@@ -136,7 +137,7 @@ int exited(int status) {
 }  // namespace
 
 bool spawn_piped(const std::vector<std::string>& argv, const std::string& stderr_path, PipedChild& out,
-                 std::string& err) {
+                 std::string& err, bool off_terminal) {
     out = PipedChild{};
     if (argv.empty()) { err = "no program to start"; return false; }
 #if defined(_WIN32)
@@ -177,7 +178,8 @@ bool spawn_piped(const std::vector<std::string>& argv, const std::string& stderr
         return false;
     }
     const HANDLE std_handles[3] = {rd_in, wr_out, log};
-    const HANDLE proc = start(argv, std_handles);
+    // a console of its own, without a window: a new process group alone would still get the close of this one's window
+    const HANDLE proc = start(argv, std_handles, off_terminal ? CREATE_NO_WINDOW : 0);
     if (proc == nullptr) {
         err = "CreateProcess failed (error " + std::to_string(GetLastError()) + ")";
         close_pipes();
@@ -246,6 +248,7 @@ bool spawn_piped(const std::vector<std::string>& argv, const std::string& stderr
         return false;
     }
     if (pid == 0) {
+        if (off_terminal) (void) setpgid(0, 0);   // the terminal signals the foreground group
         auto wire = [](int src, int dst) {
             if (src == dst) (void) fcntl(dst, F_SETFD, 0);
             else (void) dup2(src, dst);

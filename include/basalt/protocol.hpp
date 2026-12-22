@@ -23,6 +23,34 @@ inline void emit_text(const std::string& line) {
     std::fflush(stdout);
 }
 
+/// A path as one field of a command line (ENC, GENI): as it is, or in double quotes with each \ and " escaped by a \
+/// (std::quoted) when it holds a space, a quote or an =, at which a reader would split it or take it for a key.
+inline std::string path_field(const std::string& path) {
+    if (path.find_first_of(" \t\"=") == std::string::npos) return path;
+    std::string out = "\"";
+    for (const char c : path) {
+        if (c == '\\' || c == '"') out += '\\';
+        out += c;
+    }
+    return out + "\"";
+}
+
+/// Reads the `path_field` in quotes that starts at `at` and moves `at` past it; false, `at` left alone, when its
+/// quotes do not close.
+inline bool take_quoted_path(const char*& at, std::string& path) {
+    path.clear();
+    if (*at != '"') return false;
+    for (const char* p = at + 1; *p != '\0'; ++p) {
+        if (*p == '"') {
+            at = p + 1;
+            return true;
+        }
+        if (*p == '\\' && p[1] != '\0') ++p;
+        path += *p;
+    }
+    return false;
+}
+
 inline void emit(const char* fmt, ...) BASALT_PRINTF_FORMAT(1, 2);
 inline void emit(const char* fmt, ...) {
     std::va_list ap;

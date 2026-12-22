@@ -39,11 +39,15 @@ bool python_value(int argc, char** argv, int i) {
 }
 
 // Ctrl+C / SIGTERM: serve() returns and stop() sends the engine QUIT, so a disk tier writes what it holds (the Python
-// front does the same, serve/server.py)
+// front does the same, serve/server.py). The engine itself is off the terminal and sees none of these (front/engine.cpp).
 std::atomic<basalt::front::Front*> g_front{nullptr};
 #ifdef _WIN32
-BOOL WINAPI on_console(DWORD) {
-    if (basalt::front::Front* f = g_front.load()) f->request_stop();
+BOOL WINAPI on_console(DWORD event) {
+    basalt::front::Front* f = g_front.load();
+    if (f) f->request_stop();
+    // a closed window, a logoff: Windows ends the process as soon as this returns (and after some seconds in any case), so
+    // it waits here while serve_native stops the engine; that function's return ends the process
+    if (f && event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) Sleep(INFINITE);
     return TRUE;
 }
 #else
@@ -54,14 +58,26 @@ void on_signal(int) {
 
 /// `basalt serve --config FILE | MODEL [--name value ...] [--host H] [--port P] [--api-key K | --api-key-file F]`: the
 /// server in this process, in C++ (docs/design/native-front.md), over an engine child of this binary. A model file
-/// (.basalt or .gguf) and the options after it stand for a config of that one model.
+/// (.basalt or .gguf) and the options after it stand for a config of that one model. A key that was asked for and is not
+/// there stops the start: the server never runs open because of it.
 int serve_native(int argc, char** argv) {
     basalt::front::FrontConfig cfg;
     std::string config, model, err;
     std::vector<std::string> flags;   // the model's own options (engine flags and model options)
+    std::string host, port, key, key_file;
+    bool host_given = false, port_given = false, key_given = false, key_file_given = false;
     for (int i = 2; i < argc; ++i) {
-        const std::string a = argv[i];
+        std::string a = argv[i], joined;
+        bool has_joined = false;
+        for (const char* own : {"--config=", "--model=", "--host=", "--port=", "--api-key=", "--api-key-file="})   // --name=value
+            if (a.rfind(own, 0) == 0) {
+                joined = a.substr(std::strlen(own));
+                a = std::string(own, std::strlen(own) - 1);
+                has_joined = true;
+                break;
+            }
         auto value = [&]() -> std::string {
+            if (has_joined) return joined;
             if (i + 1 >= argc) { basalt::log::error("basalt serve", "%s needs a value", a.c_str()); std::exit(2); }
             return argv[++i];
         };
@@ -69,27 +85,27 @@ int serve_native(int argc, char** argv) {
         if (a == "--config") config = value();
         else if (a == "--model") model = value();
         else if (i == 2 && !a.empty() && a[0] != '-') model = a;
-        else if (a == "--host") cfg.host = value();
-        else if (a == "--port") cfg.port = std::atoi(value().c_str());
-        else if (a == "--api-key") cfg.api_key = value();
-        else if (a == "--api-key-file") {
-            const std::string path = value();
-            FILE* f = std::fopen(path.c_str(), "rb");
-            char buf[512] = {0};
-            const size_t n = f ? std::fread(buf, 1, sizeof buf - 1, f) : 0;
-            if (f) std::fclose(f);
-            cfg.api_key.assign(buf, n);
-            while (!cfg.api_key.empty() && (cfg.api_key.back() == '\n' || cfg.api_key.back() == '\r' || cfg.api_key.back() == ' ')) cfg.api_key.pop_back();
-        } else flags.push_back(a);
+        else if (a == "--host") { host = value(); host_given = true; }
+        else if (a == "--port") { port = value(); port_given = true; }
+        else if (a == "--api-key") { key = value(); key_given = true; }
+        else if (a == "--api-key-file") { key_file = value(); key_file_given = true; }
+        else flags.push_back(a);
     }
     if (config.empty() == model.empty() || (!config.empty() && !flags.empty())) {
         basalt::log::error("basalt", "usage: basalt serve --config FILE | MODEL [--name value ...] [--host H] [--port P] "
-                                     "[--api-key K]  (with --config the model's options are in the file; --python [PY]: the "
+                                     "[--api-key K | --api-key-file F]  (with --config the model's options are in the file; --python [PY]: the "
                                      "Python front, for the Basalt models the native one does not speak)");
         return 2;
     }
-    const std::string host = cfg.host;
-    const int port = cfg.port;
+    if (key_given && key_file_given) {
+        basalt::log::error("basalt serve", "give --api-key or --api-key-file, not both");
+        return 2;
+    }
+    if (key_file_given ? !basalt::front::api_key_from_file(key_file, cfg.api_key, err)
+                       : key_given && !basalt::front::api_key_of(key, cfg.api_key, err)) {
+        basalt::log::error("basalt serve", "%s", err.c_str());
+        return 2;
+    }
     std::string model_path;
     if (!model.empty() && !basalt::platform::absolute_path(model, model_path)) {
         basalt::log::error("basalt serve", "cannot open %s", model.c_str());
@@ -99,10 +115,8 @@ int serve_native(int argc, char** argv) {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;
     }
-    for (int i = 2; i < argc; ++i) {   // the command line wins over the file
-        if (std::strcmp(argv[i], "--host") == 0) cfg.host = host;
-        if (std::strcmp(argv[i], "--port") == 0) cfg.port = port;
-    }
+    if (host_given) cfg.host = host;   // the command line wins over the file
+    if (port_given) cfg.port = std::atoi(port.c_str());
     cfg.engine_exe = basalt::platform::module_path();
     // the engine's log in the model's cache folder, as the Python front keeps it (serve/engine/modelfile.py cache_dir)
     const std::string cdir = basalt::front::pack_cache_dir(cfg.pack);
