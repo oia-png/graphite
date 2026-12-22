@@ -7,12 +7,15 @@
 #include "basalt/program/tokenizer.hpp"
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace basalt::front {
 
+/// One tokenizer for every connection thread: encoding goes one text at a time (the BPE keeps a memo and scratch
+/// buffers between calls), the readers of loaded tables need no lock.
 class Vocab {
 public:
     /// Loads vocab.json, merges.txt, token_type.json and tokenizer.json from the pack (a .basalt or a companion pack).
@@ -31,6 +34,7 @@ public:
     const std::string& pre() const { return pre_; }
 
 private:
+    std::mutex encode_mu_;   // tok_.encode writes the tokenizer's memo and scratch
     program::Tokenizer tok_;
     std::string pre_;
 };
