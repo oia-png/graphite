@@ -6,6 +6,8 @@
 // converter's permutation of the Hugging Face rows); the dense stack rotates split halves (NEOX), so those rows are put
 // back in the Hugging Face order once the weights have landed, which is exact for every quant type (blocks run along a
 // row). Llama 3's rope_freqs divide the pairs' frequencies.
+#include "draft_vocab.hpp"
+
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -214,12 +216,8 @@ private:
             err = "decoder: --draft-model " + dpath + ": " + why;
             return false;
         }
-        const MetaValue* dt = dg.get("tokenizer.ggml.tokens");
-        const MetaValue* tt = tg.get("tokenizer.ggml.tokens");
-        bool same = dt && tt && dt->items.size() <= tt->items.size();
-        for (size_t i = 0; same && i < dt->items.size(); ++i) same = dt->items[i].s == tt->items[i].s;
-        if (!same) {
-            err = "decoder: --draft-model " + dpath + " has another vocabulary than the model";
+        if (const std::string why = draft_vocab_refusal(dg, tg); !why.empty()) {
+            err = "decoder: --draft-model " + dpath + ": " + why;
             return false;
         }
         model::LoadRequest dreq = req;

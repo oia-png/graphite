@@ -22,12 +22,14 @@ struct Kv {
     std::string s;
     uint64_t u = 0;
     std::vector<uint64_t> arr; ///< the elements of a type-9 array
+    std::vector<std::string> strs = {};   ///< a type-9 array of strings instead, when not empty
 };
 inline Kv str(const std::string& k, const std::string& v) { return Kv{k, 8, v, 0, {}}; }
 inline Kv u16(const std::string& k, uint64_t v) { return Kv{k, 2, {}, v, {}}; }
 inline Kv i32(const std::string& k, uint64_t v) { return Kv{k, 5, {}, v, {}}; }
 inline Kv u32(const std::string& k, uint64_t v) { return Kv{k, 4, {}, v, {}}; }
 inline Kv u32arr(const std::string& k, std::vector<uint64_t> v) { return Kv{k, 9, {}, 0, std::move(v)}; }
+inline Kv strarr(const std::string& k, std::vector<std::string> v) { return Kv{k, 9, {}, 0, {}, std::move(v)}; }
 
 struct Tensor {
     std::string name;
@@ -67,6 +69,11 @@ inline Written write(const std::filesystem::path& path, const std::vector<Kv>& k
         if (k.type == 8) puts(k.s);
         else if (k.type == 2) { const uint16_t v = (uint16_t) k.u; put(&v, 2); }
         else if (k.type == 4 || k.type == 5) { const uint32_t v = (uint32_t) k.u; put(&v, 4); }
+        else if (k.type == 9 && !k.strs.empty()) {
+            put32(8);   // string elements
+            put64(k.strs.size());
+            for (const std::string& v : k.strs) puts(v);
+        }
         else if (k.type == 9) {
             put32(4);   // u32 elements
             put64(k.arr.size());

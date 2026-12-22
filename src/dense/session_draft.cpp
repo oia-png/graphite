@@ -284,7 +284,9 @@ Result Session::draft_model_begin(int32_t anchor, int64_t pos, int n) {
     const int64_t lim = std::min<int64_t>((int64_t) fed_.size(), pos + 1);
     while (v < lim && fed_[(size_t) v] == hist_[(size_t) v]) ++v;
     if (v > pos) v = pos;   // it holds the anchor already (a window shorter than the drafts): the anchor again
-    if (std::find(hist_.begin() + v, hist_.end(), -1) != hist_.end()) return {};   // rows it cannot be fed (images)
+    // rows it cannot be fed: images, and ids past its own vocabulary (its embedding has no row for them)
+    const int64_t rows = m_.o.draft_model->g.n_vocab;
+    if (std::any_of(hist_.begin() + v, hist_.end(), [&](int32_t t) { return t < 0 || t >= rows; })) return {};
     fed_.resize((size_t) v);
     if (pos - v + 1 > kWindow) {   // a long stretch: read as a prompt, all but the anchor
         model::PrefillRequest pr;
@@ -310,6 +312,7 @@ Result Session::draft_model_begin(int32_t anchor, int64_t pos, int n) {
         dr.next_token = &next;
         if (Result r = dsess_->decode_window(dr); !r.ok()) return r;
         fed_.insert(fed_.end(), dr.tokens, dr.tokens + dr.n_tokens);
+        if (next < 0 || next >= g_.n_vocab) break;   // a pick past the model's own vocabulary ends the chain
         if (Result r = dsess_->row_logprobs(dr.n_tokens - 1, 1, &next, 0, lp); !r.ok()) return r;
         draft_ids_.push_back(next);
         draft_conf_.push_back(std::exp(lp[0]));
