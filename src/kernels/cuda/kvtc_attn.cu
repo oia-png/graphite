@@ -378,8 +378,20 @@ __global__ void __launch_bounds__(256) logits_kernel(KvtcAttnArgs a) {
             float dot[G];
 #pragma unroll
             for (int h = 0; h < G; ++h) dot[h] = 0.0f;
+            // the rotation at the cell's position: from the table, or composed from the two small ones (rope_hi / rope_lo)
+            const bool composed = a.rope_hi != nullptr;
+            const float2* rh = composed ? a.rope_hi + (pos >> kKvtcRopeLoBits) * HALF_ROT : nullptr;
+            const float2* rl = composed ? a.rope_lo + (pos & ((1 << kKvtcRopeLoBits) - 1)) * HALF_ROT : nullptr;
             for (int i = 0; i < HALF_ROT; ++i) {
-                const float c = a.cos_tab[pos * HALF_ROT + i], sn = a.sin_tab[pos * HALF_ROT + i];
+                float c, sn;
+                if (composed) {
+                    const float2 h = __ldg(rh + i), l = __ldg(rl + i);
+                    c = h.x * l.x - h.y * l.y;
+                    sn = h.y * l.x + h.x * l.y;
+                } else {
+                    c = a.cos_tab[pos * HALF_ROT + i];
+                    sn = a.sin_tab[pos * HALF_ROT + i];
+                }
                 const float k0 = kr[i] + mu[i], k1 = kr[i + HALF_ROT] + mu[i + HALF_ROT];
                 const float r0 = k0 * c - k1 * sn, r1 = k0 * sn + k1 * c;
 #pragma unroll

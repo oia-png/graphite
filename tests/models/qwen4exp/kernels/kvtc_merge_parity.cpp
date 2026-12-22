@@ -15,9 +15,11 @@
 #include "basalt/core/kv_tiers/kvtc_fit.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/kvtc_attn.hpp"
+#include "basalt/kernels/kvtc_union.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/rope.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "nvfp4_oracle.hpp"
 
@@ -502,6 +504,133 @@ int main(int argc, char** argv) {
         std::printf("   stages (us):");
         for (int j = 0; j < k::kKvtcAttnStages; ++j) std::printf(" %s %.1f", k::kvtc_attn_stage(j), 100.0 * sum[j]);
         std::printf("\n");
+        // the RoPE table in page-locked host memory the card reads through the bus, against the card's own table; the
+        // L2 is flushed before each call (between layers other data passes through it)
+        void* hrope = nullptr;
+        uint8_t* flush = dalloc<uint8_t>((size_t) 96 << 20);
+        if (cudaHostAlloc(&hrope, (cosv.size() + sinv.size()) * 4, cudaHostAllocMapped) == cudaSuccess) {
+            std::memcpy(hrope, cosv.data(), cosv.size() * 4);
+            std::memcpy((float*) hrope + cosv.size(), sinv.data(), sinv.size() * 4);
+            void* dh = nullptr;
+            cudaHostGetDevicePointer(&dh, hrope, 0);
+            auto flushed = [&](const float* c, const float* sn) {
+                ka.cos_tab = c;
+                ka.sin_tab = sn;
+                float total = 0;
+                for (int i = 0; i < 20; ++i) {
+                    cudaMemsetAsync(flush, i & 0xff, (size_t) 96 << 20, st);
+                    cudaEventRecord(e0, st);
+                    k::kvtc_packed_attn(ka, st);
+                    cudaEventRecord(e1, st);
+                    ck(cudaEventSynchronize(e1), "timing");
+                    float t = 0;
+                    cudaEventElapsedTime(&t, e0, e1);
+                    total += t;
+                }
+                return 1000.0f * total / 20;
+            };
+            const float on_card = flushed(d_cos, d_sin), on_host = flushed((const float*) dh, (const float*) dh + cosv.size());
+            // the composed rotation (two small tables on the card) with the table left in host memory: its time, and
+            // its partials against the table's
+            basalt::kernels::RopeScaling sc;
+            sc.freq_base = cal.g.rope_base;
+            const int lo_n = 1 << k::kKvtcRopeLoBits, n_hi = (CELLS + lo_n - 1) / lo_n;
+            std::vector<float> rh((size_t) n_hi * HALF * 2), rl((size_t) lo_n * HALF * 2);
+            k::build_rope_pair_tables(NROT, sc, CELLS, k::kKvtcRopeLoBits, rh.data(), rl.data());
+            float* d_rh = dalloc<float>(rh.size());
+            float* d_rl = dalloc<float>(rl.size());
+            up(d_rh, rh);
+            up(d_rl, rl);
+            ka.cos_tab = d_cos;
+            ka.sin_tab = d_sin;
+            k::kvtc_packed_attn(ka, st);
+            const auto part_table = down(d_scr, sf * R);
+            ka.rope_hi = (const float2*) d_rh;
+            ka.rope_lo = (const float2*) d_rl;
+            k::kvtc_packed_attn(ka, st);
+            const auto part_comp = down(d_scr, sf * R);
+            // each head's packed partial as an output (acc / l, 256 values) and its log2 maximum: the composed rotation
+            // against the table's, the output relative to its norm, m absolute
+            double worst_o = 0, worst_m = 0;
+            const int nc = ka.n_chunks, ch = ka.chunk;
+            for (int r = 0; r < R; ++r) {
+                const float* pt = part_table.data() + (size_t) r * sf;
+                const float* pc = part_comp.data() + (size_t) r * sf;
+                const size_t mo = (size_t) nc * NKV * G * HD, lo_ = mo + (size_t) nc * NKV * G;
+                for (int kvh = 0; kvh < NKV; ++kvh)
+                    for (int h = 0; h < G; ++h) {
+                        const int slot = kvh * nc + ch;
+                        const double lt = pt[lo_ + (size_t) slot * G + h], lc = pc[lo_ + (size_t) slot * G + h];
+                        if (!(lt > 0) || !(lc > 0)) continue;
+                        worst_m = std::max(worst_m, (double) std::fabs(pt[mo + (size_t) slot * G + h] -
+                                                                       pc[mo + (size_t) slot * G + h]));
+                        double d2 = 0, n2 = 0;
+                        for (int i = 0; i < HD; ++i) {
+                            const size_t at = ((size_t) slot * G + h) * HD + i;
+                            const double ot = pt[at] / lt, oc = pc[at] / lc;
+                            d2 += (oc - ot) * (oc - ot);
+                            n2 += ot * ot;
+                        }
+                        if (n2 > 0) worst_o = std::max(worst_o, std::sqrt(d2 / n2));
+                    }
+            }
+            const float composed = flushed((const float*) dh, (const float*) dh + cosv.size());
+            ka.rope_hi = nullptr;
+            ka.rope_lo = nullptr;
+            // the pool in page-locked host memory instead: a window's (or a row group's) whole records gathered to the
+            // card first (scattered slots of a pool of 16,384 records), then read as now. Measured: the gather alone
+            // for the union sizes of the logs (1,800 blocks a decode window, 2,048 a row group), L2 flushed
+            {
+                constexpr int64_t kHostRecs = 16384;
+                const int64_t rb = (int64_t) (recs.size() / BLOCKS);
+                void* hp = nullptr;
+                if (cudaHostAlloc(&hp, (size_t) (kHostRecs * rb + k::kKvtcPoolTail), cudaHostAllocMapped) == cudaSuccess) {
+                    for (int64_t i = 0; i < kHostRecs; ++i)
+                        std::memcpy((uint8_t*) hp + i * rb, recs.data() + (i % BLOCKS) * rb, (size_t) rb);
+                    void* hd = nullptr;
+                    cudaHostGetDevicePointer(&hd, hp, 0);
+                    std::mt19937 pick(7);
+                    std::vector<int32_t> saved(2048), order(2048);
+                    for (int i = 0; i < 2048; ++i) {
+                        saved[(size_t) i] = -16 - (int32_t) (pick() % kHostRecs);   // a packed entry: its slot
+                        order[(size_t) i] = i;
+                    }
+                    int32_t* d_saved = dalloc<int32_t>(saved.size());
+                    int32_t* d_order = dalloc<int32_t>(order.size());
+                    up(d_saved, saved);
+                    up(d_order, order);
+                    uint8_t* stage = dalloc<uint8_t>((size_t) (2048 * rb));
+                    auto gather = [&](int64_t n) {
+                        float total = 0;
+                        for (int i = 0; i < 20; ++i) {
+                            cudaMemsetAsync(flush, i & 0xff, (size_t) 96 << 20, st);
+                            cudaEventRecord(e0, st);
+                            k::kvtc_union_gather((const uint8_t*) hd, rb, d_saved, d_order, n, stage, st);
+                            cudaEventRecord(e1, st);
+                            ck(cudaEventSynchronize(e1), "timing");
+                            float t = 0;
+                            cudaEventElapsedTime(&t, e0, e1);
+                            total += t;
+                        }
+                        return 1000.0f * total / 20;
+                    };
+                    const float g1800 = gather(1800), g2048 = gather(2048);
+                    std::printf("   pool in page-locked host memory: gathering 1,800 records (%.1f MB) %.1f us, 2,048 "
+                                "(%.1f MB) %.1f us (%.1f GB/s); a decode window's layer: gather + packed partial "
+                                "%.1f us against %.1f us from the card pool (x%.2f)\n",
+                                1800.0 * rb / 1e6, g1800, 2048.0 * rb / 1e6, g2048, 2048.0 * rb / (g2048 * 1e3),
+                                g1800 + on_card, on_card, (g1800 + on_card) / on_card);
+                    cudaFreeHost(hp);
+                }
+            }
+            if (worst_o > 1e-3 || worst_m > 1e-3) ++g_fail;
+            std::printf("   L2 flushed before each call: packed partial %.1f us with the RoPE table on the card, %.1f us "
+                        "with it in page-locked host memory, %.1f us composed from two small tables (partials against "
+                        "the table's: outputs worst rel. %.1e, log2 maxima %.1e)\n", on_card, on_host, composed, worst_o, worst_m);
+            ka.cos_tab = d_cos;
+            ka.sin_tab = d_sin;
+            cudaFreeHost(hrope);
+        }
     }
     std::printf(g_fail ? "kvtc_merge_parity: FAILED\n" : "kvtc_merge_parity: ALL OK\n");
     return g_fail ? 1 : 0;

@@ -25,6 +25,8 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/rope.hpp"
+#include "basalt/kernels/kvtc_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
@@ -181,6 +183,8 @@ Verifier::~Verifier() {
     if (fence_ev_) cudaEventDestroy(fence_ev_);
     if (prof_) cudaFree(prof_);
     if (packed_mem_) cudaFree(packed_mem_);
+    if (packed_rope_) cudaFree(packed_rope_);
+    packed_rope_ = nullptr;
     if (link_st_) cudaFree(link_st_);
     if (skip_) cudaFree(skip_);
     if (slot_off_d_) cudaFree(slot_off_d_);
@@ -466,6 +470,22 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             cudaDeviceSynchronize() != cudaSuccess) {
             (void) cudaGetLastError();
             err = "verify: no room for the packed cells' attention (" + std::to_string(bytes >> 20) + " MiB)";
+            return false;
+        }
+        // the composed rotation (two small tables, in the L2): the packed cells' positions are anywhere in the
+        // context, and the RoPE table itself may be in host memory
+        constexpr int kPackedRot = 64;   // the packed attention's rotated part (kvtc_attn.hpp)
+        const int64_t cells = ss.qsa_states[ss.qsa_primary()].max_cells;
+        const int lo_n = 1 << basalt::kernels::kKvtcRopeLoBits, half = kPackedRot / 2;
+        packed_rope_hi_ = (cells + lo_n - 1) / lo_n;
+        std::vector<float> hi((size_t) (packed_rope_hi_ * half * 2)), lo((size_t) lo_n * half * 2);
+        basalt::kernels::build_rope_pair_tables(kPackedRot, basalt::kernels::rope_scaling(), (int) cells,
+                                                basalt::kernels::kKvtcRopeLoBits, hi.data(), lo.data());
+        if (cudaMalloc((void**) &packed_rope_, (hi.size() + lo.size()) * 4) != cudaSuccess ||
+            cudaMemcpy(packed_rope_, hi.data(), hi.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy((float*) packed_rope_ + hi.size(), lo.data(), lo.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "verify: no room for the packed cells' rotation tables";
             return false;
         }
     }

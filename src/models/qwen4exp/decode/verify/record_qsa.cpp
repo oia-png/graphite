@@ -361,6 +361,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         ka.cap = (int) v_.cap_;
         ka.cos_tab = st.cos_tab;
         ka.sin_tab = st.sin_tab;
+        ka.rope_hi = v_.packed_rope_;
+        ka.rope_lo = v_.packed_rope_ + v_.packed_rope_hi_ * 32;   // 32 pairs a position (the kernel's rotated part)
         ka.part = v_.attn_scratch_;
         ka.stride = v_.attn_scratch_floats_;
         ka.chunk = qsa_dec_attn_packed_chunk(v_.cap_);

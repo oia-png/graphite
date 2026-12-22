@@ -30,11 +30,48 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdint>
+#include <vector>
 #include <cstdio>
 #include <cstdlib>
 #include "basalt/log.hpp"
 
 namespace basalt::kernels {
+
+void build_rope_pair_tables(int n_rot, const RopeScaling& sc, int max_pos, int lo_bits, float* hi, float* lo) {
+    // each pair's angle is the position times a rate (the scaled builder's angle is linear in the position): the rate
+    // as that builder forms it, in float64; hi holds the scaling's magnitude (1 without scaling)
+    const int half = n_rot / 2;
+    const bool none = sc.type == RopeScalingType::None;
+    const double fs = none ? 1.0 : sc.freq_scale();
+    const double ms = none ? 1.0 : sc.mscale();
+    double cd[2] = {0, 0};
+    if (!none) sc.corr_dims(n_rot, cd);
+    const bool correct = !none && sc.ext_factor != 0;
+    std::vector<double> rate((size_t) half);
+    for (int i = 0; i < half; ++i) {
+        const double inv = std::pow(sc.freq_base, -2.0 * (double) i / (double) n_rot);
+        double r = none ? inv : fs * inv;
+        if (correct) {
+            const double ramp = (double) rope_yarn_ramp((float) cd[0], (float) cd[1], i) * sc.ext_factor;
+            r = fs * inv * (1.0 - ramp) + inv * ramp;
+        }
+        rate[(size_t) i] = r;
+    }
+    const int n_lo = 1 << lo_bits, n_hi = (max_pos + n_lo - 1) / n_lo;
+    for (int h = 0; h < n_hi; ++h)
+        for (int i = 0; i < half; ++i) {
+            const double ang = (double) ((int64_t) h << lo_bits) * rate[(size_t) i];
+            hi[((size_t) h * half + i) * 2] = (float) (std::cos(ang) * ms);
+            hi[((size_t) h * half + i) * 2 + 1] = (float) (std::sin(ang) * ms);
+        }
+    for (int l = 0; l < n_lo; ++l)
+        for (int i = 0; i < half; ++i) {
+            const double ang = (double) l * rate[(size_t) i];
+            lo[((size_t) l * half + i) * 2] = (float) std::cos(ang);
+            lo[((size_t) l * half + i) * 2 + 1] = (float) std::sin(ang);
+        }
+}
 
 namespace {
 // The process's rope config (rope_scaling.hpp).  One writer - the engine's startup thread, before

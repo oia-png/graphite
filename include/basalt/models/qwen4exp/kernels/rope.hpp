@@ -51,6 +51,10 @@ void build_rope_table(int n_rot, double theta, int max_pos, float* cos_tab, floa
 /// for linear/YaRN the scaled angles (YaRN's mscale included) replace them.  The math is ggml's,
 /// transcribed; see the header of `rope_scaling.hpp` for what arrives from where.
 void build_rope_table(int n_rot, const RopeScaling& scaling, int max_pos, float* cos_tab, float* sin_tab);
+/// The same rotation as two small tables (each angle is the position times a per-pair rate): hi [ceil(max_pos /
+/// 2^lo_bits)][n_rot/2] (cos, sin) of (pos >> lo_bits) << lo_bits, times the scaling's magnitude; lo [2^lo_bits][n_rot/2]
+/// (cos, sin) of the low bits. cos = hi.c * lo.c - hi.s * lo.s, sin = hi.s * lo.c + hi.c * lo.s (float rounding apart).
+void build_rope_pair_tables(int n_rot, const RopeScaling& scaling, int max_pos, int lo_bits, float* hi, float* lo);
 
 // `x` and `out` are (rows, head_dim) and `pos` is (rows,) - one position per row, so a batch of heads at
 // different sequence positions is one call.  `cos_tab`/`sin_tab` are (max_pos, n_rot/2).  `out` may equal `x`.
