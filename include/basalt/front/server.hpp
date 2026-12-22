@@ -84,9 +84,9 @@ private:
     void responses(const http::Request& req, http::Response& res, const Json& body);
     void answer_now(const http::Request& req, http::Response& res, const Json& body);
     // template messages, tools and keywords as the prompt (the server's default effort applied; the family's encoder or the
-    // template)
+    // template); `hold`: the byte where the pages read again for this turn alone begin (GenRequest::hold), -1 none
     bool render_messages(const Json& messages, const Json& tools, Json kwargs, std::string& prompt, std::string& err, Json* tools_out,
-                         Json* kwargs_out, std::vector<std::pair<size_t, size_t>>* plain);
+                         Json* kwargs_out, std::vector<std::pair<size_t, size_t>>* plain, int64_t* hold = nullptr);
     // the run every chat API shares (src/front/server.cpp): a request as its API read it, how the API shapes the output,
     // and what the run came to
     struct ChatJob;
@@ -96,7 +96,8 @@ private:
     void apply_template(http::Response& res, const Json& body);
     // `shown`: the prompt is only shown, its pictures not read, so none is refused
     bool render(const Json& body, std::string& prompt, std::string& err, Json* tools_out = nullptr, Json* kwargs_out = nullptr,
-                std::vector<std::pair<size_t, size_t>>* plain = nullptr, Json* images = nullptr, bool anthropic = false, bool shown = false);
+                std::vector<std::pair<size_t, size_t>>* plain = nullptr, Json* images = nullptr, bool anthropic = false, bool shown = false,
+                int64_t* hold = nullptr);
     // whether the template messages' pictures can reach the prompt (serve/service_prompt.py _check_images); asked before
     // they are read, so that a server that takes none says so whatever their sources are
     bool takes_images(const Json& messages, std::string& err) const;

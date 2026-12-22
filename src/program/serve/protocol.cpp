@@ -361,8 +361,8 @@ int Runtime::init_protocol() {
         // "PROMPT <handle> <n>" (or "PROMPT ERR <why>"); the main loop never sees it.  PROMPTI [img] <ids> likewise.
         // GENT/SGENT/BGENT <...> <max_new> [k=v ...] <nbytes> [plain=a:b,...] [cut=c,...] + nbytes of UTF-8: tokenize
         // here (`plain` byte spans are text; pre-tokenizing starts afresh at each `cut` byte offset) and hand the main
-        // loop the matching GEN/SGEN/BGEN line, with "@<seq>" where the ids would be.  False: the input ends inside the
-        // payload.
+        // loop the matching GEN/SGEN/BGEN line, with "@<seq>" where the ids would be; hold=N counts bytes of the text here
+        // and ids there.  False: the input ends inside the payload.
         auto take_text = [&](const std::string& head_line, std::string& line_out) -> bool {
             std::vector<std::string> tk;
             {
@@ -371,13 +371,14 @@ int Runtime::init_protocol() {
             }
             const size_t lead = tk[0] == "PROMPT" ? 1 : tk[0] == "GENT" ? 2 : 3;   // the command, [the slot,] max_new
             std::string head = tk[0] == "PROMPT" ? tk[0] : tk[0].substr(0, tk[0].size() - 1);
-            long long nbytes = -1;
+            long long nbytes = -1, hold = -1;
             std::string plain_text, cut_text;
             bool sp = true;   // sp=0: tokenize the payload as plain text (no special tokens; the raw-completion API)
             for (size_t i = 1; i < tk.size(); ++i) {
                 if (i < lead) head += " " + tk[i];
                 else if (tk[i].rfind("plain=", 0) == 0) plain_text = tk[i].substr(6);
                 else if (tk[i].rfind("cut=", 0) == 0) cut_text = tk[i].substr(4);
+                else if (tk[i].rfind("hold=", 0) == 0) hold = std::strtoll(tk[i].c_str() + 5, nullptr, 10);
                 else if (tk[i] == "sp=0") sp = false;
                 else if (tk[i].find('=') != std::string::npos) head += " " + tk[i];
                 else if (nbytes < 0) {
@@ -421,6 +422,18 @@ int Runtime::init_protocol() {
             std::string terr;
             if (!text_tokenizer.encode(payload, sp, spans, cuts, tids, terr)) { line_out = "ERR_GENT tokenizer: " + terr; return true; }
             if (tids.empty()) { line_out = "ERR_GENT empty prompt"; return true; }
+            if (hold > 0 && (size_t) hold < payload.size() && tk[0] != "PROMPT") {   // the ids of the text after it, by itself
+                std::vector<basalt::program::Tokenizer::Span> after;
+                for (const auto& s : spans)
+                    if (s.end > (size_t) hold) after.push_back({s.begin > (size_t) hold ? s.begin - (size_t) hold : 0, s.end - (size_t) hold});
+                std::vector<size_t> after_cuts;
+                for (const size_t c : cuts)
+                    if (c > (size_t) hold) after_cuts.push_back(c - (size_t) hold);
+                std::vector<int32_t> tail;
+                std::string why;
+                if (text_tokenizer.encode(payload.substr((size_t) hold), sp, after, after_cuts, tail, why) && tail.size() < tids.size())
+                    head += " hold=" + std::to_string(tids.size() - tail.size());
+            }
             if (tk[0] == "PROMPT") {
                 const size_t n = tids.size();
                 const uint64_t handle = hold_prompt({std::move(tids), false});

@@ -28,6 +28,9 @@ struct GenRequest {
     bool use_text = true;
     int64_t max_new = 0;
     bool clip = false;   ///< cut max_new to the room the context leaves
+    /// What the conversation's next turn keeps of the prompt, when it is not all of it: bytes of the text, or ids; -1:
+    /// nothing is said. The engine keeps a checkpoint there.
+    int64_t hold = -1;
     /// Sampling and request keys as the engine reads them (request_parse.cpp): temperature, top_p, top_k, min_p,
     /// seed, penalty_*, logit_bias, grammar, gprompt, logprobs, ... Values are written as they are.
     std::vector<std::pair<std::string, std::string>> keys;

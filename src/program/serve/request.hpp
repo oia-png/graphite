@@ -48,6 +48,8 @@ protected:
     std::string req_bias_text{};   // logit_bias=id:value,...: added to the verifier's logits (see ver.set_logit_bias)
     bool req_bias_present{};
     int64_t req_gprompt{};
+    int64_t req_hold{-1};
+    int64_t hold_tail{};   ///< the ids after the first req_hold (0: nothing said)
     int64_t req_reply{};   ///< reply=N: the first N ids are the prompt, the rest the reply being written (no turn begins there)
     /// The tokens of the reply that come before this run (past reply=N): a seeded draw counts on from them, so a reply
     /// that continues in a new run (a batch slot, the solo path again) draws what it would have drawn without the move.
@@ -160,8 +162,14 @@ protected:
     int64_t root_at{};
     int64_t media_at{};
     int64_t media_prefix_at{};
-    /// Whether the read stops at `to` with a conversation checkpoint: the root, either edge of the last picture, the turn.
-    bool part_checkpoint(int64_t to) const { return to == turn_at || to == root_at || to == media_at || to == media_prefix_at; }
+    /// The start of what the prompt holds for this request alone (hold=N, hold_boundary), -1: none. Its checkpoint is the
+    /// chain's anchor in place of the turn's: the next user turn leaves the prompt there.
+    int64_t hold_at{-1};
+    /// Whether the read stops at `to` with a conversation checkpoint: the root, either edge of the last picture, the turn,
+    /// the end of what the next turn keeps.
+    bool part_checkpoint(int64_t to) const {
+        return to == turn_at || to == root_at || to == media_at || to == media_prefix_at || to == hold_at;
+    }
     int64_t at{};
     int64_t fold_p0{};
     /// A batch admission's short prompt part that its slot reads in the batch windows (BSlot::pend): its first position,

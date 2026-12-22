@@ -428,6 +428,13 @@ int run_prompt_parts_test() {
               "a turn token that opens the user's turn only: before a session model's last token");
         check(turn_boundary(ink, in, 0, kTurn, -1, false) == 32, "the same without a last-token read: before the last turn token");
         check(turn_boundary(ink, in, in - 1, kTurn, -1, true) == -1, "nothing past the resume: no checkpoint");
+        // what the next turn keeps of a prompt whose last user message has pages in front of it
+        using basalt::program::serve::hold_boundary;
+        const int64_t user = 32;   // the user turn's token; its text begins two tokens on
+        check(q[user] == kTurn && hold_boundary(q, user + 2, kTurn) == user, "pages in front of the message: before its header");
+        check(hold_boundary(q, user + 2, -1) == user + 1, "no turn token known: a token before the pages");
+        check(hold_boundary(q, header, kTurn) == header - 1, "no header near: the same");
+        check(hold_boundary(q, 0, kTurn) == -1 && hold_boundary(q, qn, kTurn) == -1, "nothing said, or nothing after it: no checkpoint");
     }
     {
         using basalt::program::serve::idle_tail;
@@ -577,6 +584,15 @@ int run_prompt_parts_test() {
               "an admission keeps the anchor beside the root and the latest turn ends");
         basalt::program::serve::mark_turn_anchor(kept, 2000);
         check(!kept[1].anchor && kept[3].anchor, "the next run of tool calls starts at its own turn end");
+        // the pages' start is the anchor of its turn: tool calls and their turn ends leave it
+        std::vector<Ck> paged{ck(100, Ck::kRoot), ck(900, Ck::kTurnEnd), ck(2400, Ck::kTurnEnd)};
+        basalt::program::serve::mark_turn_anchor(paged, 900);
+        for (int t = 1; t <= 6; ++t) {
+            while (paged.size() >= most) paged.erase(paged.begin() + (std::ptrdiff_t) basalt::program::serve::slot_checkpoint_victim(paged));
+            paged.push_back(ck(2400 + 300 * t, Ck::kTurnEnd));
+        }
+        check(paged[1].ids.size() == 900 && paged[1].anchor && basalt::core::conversation_keeps_anchor(paged, 900),
+              "the checkpoint in front of the pages waits for the next user turn");
         std::vector<Ck> only{ck(100, Ck::kRoot), ck(200, Ck::kTurnEnd)};
         only[1].anchor = true;
         check(basalt::program::serve::slot_checkpoint_victim(only) == 1, "with nothing else left the anchor can go");

@@ -73,6 +73,19 @@ inline int64_t turn_boundary(const std::vector<int64_t>& ids, int64_t end, int64
     return at;
 }
 
+/// Where the read of a prompt stops because the chat's next turn writes it again only up to token `kept` (the request's
+/// hold=N: what follows is this request's alone, such as pages of the conversation read again in front of the question):
+/// before the turn token that opens the message there, else one token before `kept`, whose last token may be written
+/// together with what the next turn has after it. -1: nothing is said, or nothing is left to read after it.
+inline int64_t hold_boundary(const std::vector<int64_t>& ids, int64_t kept, int64_t turn_token) {
+    constexpr int64_t kHeader = 16;   // the tokens of a message's header, at most
+    if (kept <= 1 || kept >= (int64_t) ids.size()) return -1;
+    if (turn_token >= 0)
+        for (int64_t i = kept - 1; i > 0 && i >= kept - kHeader; --i)
+            if (ids[(size_t) i] == turn_token) return i;
+    return kept - 1;
+}
+
 /// The chain's root of a prompt read from token 0: its first turn boundary below `below` (the end of the system prompt,
 /// with the tools), when at least `min_tokens` precede it; -1 for none.  A boundary whose role is `reply_role` opens
 /// the model's own reply: that is the new turn's header (a prompt with no system turn), which no other chat shares, so

@@ -2219,7 +2219,7 @@ bool Front::takes_images(const Json& messages, std::string& err) const {
 }
 
 bool Front::render(const Json& body, std::string& prompt, std::string& err, Json* tools_out, Json* kwargs_out,
-                   std::vector<std::pair<size_t, size_t>>* plain, Json* images, bool anthropic, bool shown) {
+                   std::vector<std::pair<size_t, size_t>>* plain, Json* images, bool anthropic, bool shown, int64_t* hold) {
     Json messages, tools, kwargs;
     if (anthropic ? !anthropic_to_template(body, true, messages, tools, kwargs, err, images)
                   : !openai_to_template(body, messages, tools, kwargs, err, images))
@@ -2235,13 +2235,18 @@ bool Front::render(const Json& body, std::string& prompt, std::string& err, Json
         if (anthropic ? !anthropic_format(body, rf, err) : !check_format(&rf, json_format, err)) return false;
         kwargs["json_schema"] = mistral5_schema(rf);
     }
-    return render_messages(messages, tools, kwargs, prompt, err, tools_out, kwargs_out, plain);
+    return render_messages(messages, tools, kwargs, prompt, err, tools_out, kwargs_out, plain, hold);
 }
 
 bool Front::render_messages(const Json& messages_in, const Json& tools, Json kwargs, std::string& prompt, std::string& err, Json* tools_out,
-                            Json* kwargs_out, std::vector<std::pair<size_t, size_t>>* plain) {
+                            Json* kwargs_out, std::vector<std::pair<size_t, size_t>>* plain, int64_t* hold) {
     // a conversation longer than the attention window: the pages the user's words ask for, read again in front of them
     Json recalled;
+    std::string pages;
+    const auto place_pages = [&] {   // where they stand in the prompt (a template may have rewritten them: nowhere)
+        const size_t at = hold && !pages.empty() ? prompt.rfind(pages) : std::string::npos;
+        if (hold) *hold = at == std::string::npos ? -1 : (int64_t) at;
+    };
     if (window_ > 0 && cfg_.recall_tokens > 0) {
         recalled = messages_in;
         const auto count = [&](std::string_view s) {
@@ -2250,7 +2255,7 @@ bool Front::render_messages(const Json& messages_in, const Json& tools, Json kwa
             return vocab_.encode(s, false, ids, e) ? (int64_t) ids.size() : (int64_t) s.size() / 4;
         };
         const double t0 = now_f();
-        const int64_t n = recall_.apply(recalled, window_, cfg_.recall_tokens, count);
+        const int64_t n = recall_.apply(recalled, window_, cfg_.recall_tokens, count, &pages);
         if (n > 0) {
             std::printf("[server] recall: %lld tokens of earlier pages read again (%.0f ms)\n", (long long) n, (now_f() - t0) * 1e3);
             std::fflush(stdout);
@@ -2292,6 +2297,7 @@ bool Front::render_messages(const Json& messages_in, const Json& tools, Json kwa
             return false;
         prompt = std::move(r.text);
         if (plain) *plain = std::move(r.plain);
+        place_pages();
         return true;
     }
     // what the messages and tools quote of the special tokens stays text (Qwen4's encoder marks its own)
@@ -2308,6 +2314,7 @@ bool Front::render_messages(const Json& messages_in, const Json& tools, Json kwa
     std::vector<std::pair<size_t, size_t>> spans;
     if (any) literals_.unmark(prompt, spans);
     if (plain) *plain = std::move(spans);
+    place_pages();
     return true;
 }
 
@@ -2458,6 +2465,7 @@ struct Front::ChatJob {
     const char* api = "openai";       // the live request's API (/slots)
     std::string prompt;               // the rendered prompt and its plain spans
     std::vector<std::pair<size_t, size_t>> plain;
+    int64_t hold = -1;                // the byte where the pages read again for this turn alone begin (GenRequest::hold)
     std::vector<std::string> images;  // the images' bytes, in prompt order
     Json tools;                       // as the template took them (the parser reads calls against them)
     bool thinking = false;            // the reply opens in the thinking
@@ -2505,9 +2513,21 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
         return o;
     };
     std::string err;
+    // the ids of a text of `n` before byte `hold` of it; -1 for none
+    const auto held_ids = [&](const std::string& text, const std::vector<std::pair<size_t, size_t>>& plain, int64_t hold, size_t n) -> int64_t {
+        if (hold <= 0 || hold >= (int64_t) text.size()) return -1;
+        std::vector<std::pair<size_t, size_t>> after;
+        for (const auto& [a, b] : plain)
+            if ((int64_t) b > hold) after.emplace_back((int64_t) a > hold ? a - (size_t) hold : 0, b - (size_t) hold);
+        std::vector<int32_t> tail;
+        std::string e;
+        return vocab_.encode_spans(std::string_view(text).substr((size_t) hold), after, tail, e) && tail.size() < n
+                   ? (int64_t) (n - tail.size()) : -1;
+    };
     GenRequest g;
     g.text = job.prompt;
     g.plain = job.plain;
+    g.hold = job.hold;
     g.clip = job.want <= 0;
     g.max_new = job.want > 0 ? job.want : ctx_.load();
     g.keys = job.keys;
@@ -2625,7 +2645,10 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
         if (!vision_.encode(engine_, job.images, embeddings, counts, err, fault)) return fail(fault ? 400 : 500, err);
         std::vector<int32_t> out;
         size_t k = 0;
+        const int64_t held = held_ids(job.prompt, job.plain, job.hold, ids.size());
+        g.hold = -1;
         for (size_t j = 0; j < ids.size(); ++j) {
+            if ((int64_t) j == held) g.hold = (int64_t) out.size();
             // (Mistral 5 writes no start before a picture: each pad outside the data is one)
             if (ids[j] == pad[0] && (mistral5_ || (j > 0 && start.size() == 1 && ids[j - 1] == start[0]))) {
                 if (k == counts.size()) return fail(400, "the prompt and its images do not match");
@@ -2654,6 +2677,7 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
             if (!g.use_text) ids.insert(ids.end(), tail.begin(), tail.end());
             const int64_t gp = (int64_t) ids.size() - (int64_t) tail.size();
             if (gp > 0 && gp < (int64_t) ids.size()) g.keys.emplace_back("gprompt", std::to_string(gp));
+            if (g.use_text) g.hold = held_ids(g.text + force, g.plain, g.hold, ids.size());
             g.use_text = false;
             g.ids = std::move(ids);
         } else if (g.use_text) {
@@ -2911,6 +2935,7 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
         }
         if (reply_at < 0) reply_at = (int64_t) prompt_ids.size();
         pass = g;
+        pass.hold = -1;   // the first pass left its checkpoint
         pass.use_text = false;
         pass.clip = false;
         pass.ids = prompt_ids;
@@ -2997,7 +3022,8 @@ void Front::chat(const http::Request& req, http::Response& res, const Json& body
     if (!tool_choice_of(body.get("tool_choice"), tc_kind, tc_name, err)) return error_reply(res, 400, err);
     Json body_r = body;
     if (tc_kind == "none") body_r.erase("tools");
-    if (!render(body_r, job.prompt, err, &job.tools, &kwargs, &job.plain, &image_parts)) return error_reply(res, 400, err);
+    if (!render(body_r, job.prompt, err, &job.tools, &kwargs, &job.plain, &image_parts, false, false, &job.hold))
+        return error_reply(res, 400, err);
     if (!forced_opening(tc_kind, tc_name, job.tools, mistral5_, qwen4_, llama_, job.force, err)) return error_reply(res, 400, err);
     // the grammar the engine enforces: tools and JSON formats, on by default (serve/api/grammar.py)
     bool json_format = false;
@@ -3243,7 +3269,8 @@ void Front::messages(const http::Request& req, http::Response& res, const Json& 
     if (!tool_choice_of(body.get("tool_choice"), tc_kind, tc_name, err)) return error_reply(res, 400, err);
     Json body_r = body;
     if (tc_kind == "none") body_r.erase("tools");
-    if (!render(body_r, job.prompt, err, &job.tools, &kwargs, &job.plain, &image_parts, true)) return error_reply(res, 400, err);
+    if (!render(body_r, job.prompt, err, &job.tools, &kwargs, &job.plain, &image_parts, true, false, &job.hold))
+        return error_reply(res, 400, err);
     if (!forced_opening(tc_kind, tc_name, job.tools, mistral5_, qwen4_, llama_, job.force, err)) return error_reply(res, 400, err);
     job.stops = stop_list(body);
     if (count_only) {   // Anthropic's token count: the rendered, tokenized prompt (serve/handler.py _count_tokens)
@@ -4505,7 +4532,8 @@ void Front::responses(const http::Request& req, http::Response& res, const Json&
     job.top_lp = want_lp ? (int) body.get_int("top_logprobs", 0) : -1;
     job.stops = stop_list(body);
     if (mistral5_) kwargs["json_schema"] = mistral5_schema(rf);   // as render() does for the other APIs
-    if (!takes_images(messages, err) || !render_messages(messages, tools, kwargs, job.prompt, err, &job.tools, &kwargs, &job.plain)) {
+    if (!takes_images(messages, err) ||
+        !render_messages(messages, tools, kwargs, job.prompt, err, &job.tools, &kwargs, &job.plain, &job.hold)) {
         re.set(err, "input");
         return refuse(re);
     }

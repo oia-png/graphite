@@ -81,8 +81,9 @@ public:
 
     /// Writes the pages into the user messages of `messages` (as a chat template takes them): the last one's, and those
     /// of an earlier one that much was read behind (a tool loop's: without them all of it would be read again). `window`:
-    /// tokens the engine attends to; `tokens`: of passages a message, at most (0: none). The tokens written, about.
-    int64_t apply(Json& messages, int64_t window, int tokens, const Count& count);
+    /// tokens the engine attends to; `tokens`: of passages a message, at most (0: none). The tokens written, about;
+    /// `last`: the pages of the last user message, which the next one's request leaves out.
+    int64_t apply(Json& messages, int64_t window, int tokens, const Count& count, std::string* last = nullptr);
 
 private:
     struct Message {

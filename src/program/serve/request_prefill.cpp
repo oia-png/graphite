@@ -2,6 +2,9 @@
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
+#include <algorithm>
+#include <array>
+
 namespace basalt::program::serve {
 
 Flow Request::read_prompt() {
@@ -89,6 +92,16 @@ Flow Request::read_prompt() {
         // at a picture's edge
         if (end > std::max(resume, root_at) && end < last) media_at = end;
     }
+    // hold=N: what follows is this request's alone, and the next user turn resumes in front of it
+    hold_at = runtime_.o.prompt_cache > 0 && hold_tail > 0 && hold_tail < turn_end
+                  ? hold_boundary(ids, n - hold_tail, runtime_.o.turn_token) : -1;
+    if (hold_at > 0 && is_pad(ids[(size_t) hold_at])) hold_at = -1;   // a picture's rows are one block
+    if (hold_at > 0) {
+        const bool held = std::any_of(runtime_.checks.begin(), runtime_.checks.end(),
+                                      [&](const ConvCheckpoint& c) { return (int64_t) c.ids.size() == hold_at; });
+        if (held && turn_anchor) mark_turn_anchor(runtime_.checks, hold_at);
+        if (held || hold_at > read_from) turn_anchor = false;   // the anchor is there, not at this turn's end
+    }
     limit_parts();
     at = read_from;
     // the last window of the last windowed part carries the last prompt token too: the first generated
@@ -96,7 +109,9 @@ Flow Request::read_prompt() {
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
-    for (const int64_t to : {root_at, media_prefix_at, media_at, turn_at, n - 1}) {
+    std::array<int64_t, 6> stops{root_at, hold_at, media_prefix_at, media_at, turn_at, n - 1};
+    std::sort(stops.begin(), stops.end());
+    for (const int64_t to : stops) {
         if (to <= at) continue;
         const bool time_media = first_token_timing && !runtime_.req_imgs.empty();
         const auto start = time_media ? Clock::now() : Clock::time_point{};

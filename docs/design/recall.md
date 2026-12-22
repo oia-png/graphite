@@ -41,9 +41,10 @@ The pages are a function of the conversation's texts alone, so the same messages
 and the K/V held for them goes on. The index holds the messages' own texts, never the pages.
 
 - The last user message has its pages.
-- An earlier user message loses them when the next one comes. The engine keeps a turn checkpoint in front of the last
-  user message (a template that drops the thinking of earlier turns needs the same), so what is read again is that
-  message and its answer.
+- An earlier user message loses them when the next one comes. The request tells the engine where the pages begin
+  (`hold=N` in the engine's protocol, bytes of the text or token ids), the read stops there for a checkpoint, before the
+  message's header, and that checkpoint is the conversation's anchor: tool calls and their turn ends leave it. The next
+  turn goes on from it, so what is read again is the message and its answer, however long the conversation is.
 - An earlier message behind which 4,096 tokens or more were read (a tool loop's) keeps them: reading all of that again
   would cost more than the pages take.
 
@@ -67,5 +68,7 @@ many tokens were read again and how long the search took.
 
 - `front_recall_test` (`tests/front/recall_test.cpp`): folding, inflected forms, scripts without spaces, chains, whole
   sentences, which messages keep their pages, the same pages for the same messages, conversations held side by side.
+- `front_server_test`: the place of the pages in the request, as text and as ids. `program_header_tests`: where the
+  read stops, and that the checkpoint there outlives a run of tool calls.
 - `front_recall_probe` (`tests/front/recall_probe.cpp`): the search over a text and a set of questions, for a benchmark
   to ask how often the passage with the answer is among the pages.

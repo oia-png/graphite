@@ -847,6 +847,56 @@ void ended_servers(const basalt::test::Scratch& dir) {
     for (const auto& [what, at] : kept) check(fs::exists(at / "0.sve"), "a folder left alone: " + what);
 }
 
+// a conversation longer than the attention window: pages of it in front of the last message, and the engine told where they
+// begin, as text and as ids
+void recalled(const basalt::test::Scratch& dir, const std::string& pack, const std::string& engine, const Script& script) {
+    FrontConfig cfg = with_engine(dir, pack, engine);
+    cfg.engine_args = {"--kv-window", "256"};
+    const Running front(cfg);
+    script.set(R"("reply":"hello<|im_end|>")");
+    script.taken();
+    std::string talk = "The harbour code for Lindqvist is 5521. ";
+    for (int i = 0; i < 40; ++i) talk += "Line " + std::to_string(i) + " says nothing. ";
+    const std::string question = "What is the harbour code for Lindqvist?", pages = "From earlier in this conversation:\n", header = "<|im_start|>user\n";
+    const auto body = [&](const std::string& asked, const std::string& more = {}) {
+        return "{\"messages\":[{\"role\":\"user\",\"content\":" + Json(talk).dump() +
+               "},{\"role\":\"assistant\",\"content\":\"OK\"},{\"role\":\"user\",\"content\":" + Json(asked).dump() + "}]" + more + "}";
+    };
+    // the number of a key in the last request line, and the text behind it
+    const auto last = [](const std::string& got, const std::string& command, std::string& text) -> int64_t {
+        const size_t at = got.rfind(command), nl = got.find('\n', at), key = got.find(" hold=", at);
+        text = at == std::string::npos || nl == std::string::npos ? "" : got.substr(nl + 1);
+        return at == std::string::npos || key == std::string::npos || key > nl ? -1 : std::atoll(got.c_str() + key + 6);
+    };
+    std::string text;
+    Answer a = front.ask(request("POST", "/v1/chat/completions", body(question)));
+    std::string got = script.taken();
+    int64_t hold = last(got, "GENT ", text);
+    check(a.status == 200 && hold > (int64_t) header.size() && text.compare((size_t) hold, pages.size(), pages) == 0 &&
+              text.compare((size_t) hold - header.size(), header.size(), header) == 0 && has(text.substr((size_t) hold), "is 5521."),
+          "the pages stand in front of the last message, and the engine is told where", statuses(a) + got);
+    a = front.ask(request("POST", "/v1/chat/completions", body("Zyx?")));
+    got = script.taken();
+    check(a.status == 200 && last(got, "GENT ", text) == -1 && !has(text, pages), "nothing found, nothing said", got);
+    // a forced call with its grammar goes as ids: the same place, counted in them
+    const std::string tools = R"(,"chat_template_kwargs":{"enable_thinking":false},"tool_choice":{"type":"function","function":{"name":"f"}},"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{}}}}])";
+    script.set(R"("reply":"{}<|im_end|>")");
+    a = front.ask(request("POST", "/v1/chat/completions", body(question, tools)));
+    got = script.taken();
+    hold = last(got, "GEN ", text);
+    const size_t at = got.rfind("GEN "), nl = got.find('\n', at), from = got.rfind(' ', nl) + 1;
+    Vocab vocab;
+    std::string err;
+    std::vector<int32_t> ids, mark;
+    for (size_t p = from; at != std::string::npos && p < nl; p = got.find(',', p) + 1) {
+        ids.push_back(std::atoi(got.c_str() + p));
+        if (got.find(',', p) > nl) break;
+    }
+    const bool read = vocab.load_pack(pack, err) && vocab.encode(pages, true, mark, err);
+    check(a.status == 200 && read && hold > 0 && (size_t) hold + mark.size() < ids.size() && std::equal(mark.begin(), mark.end() - 1, ids.begin() + hold),
+          "and as ids", statuses(a) + got);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -874,6 +924,7 @@ int main(int argc, char** argv) {
         }
         controls(dir, pack, engine, script);
         too_long(dir, pack, engine, script);
+        recalled(dir, pack, engine, script);
         image_files(dir, engine, script, temp);
         mistral5(dir, engine, script);
     }

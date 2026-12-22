@@ -100,6 +100,13 @@ int main() {
         CHECK(has(first, "harbour code is 5521"));
         CHECK(first.size() > 39 && first.compare(first.size() - 39, 39, "What is the harbour code for Lindqvist?") == 0);
         CHECK(m.at(0) == talk.at(0) && m.at(1) == talk.at(1) && m.at(2) == talk.at(2));
+        // what the last message got, for the engine to be told where it begins
+        Json said = talk;
+        std::string pages = "old";
+        r.apply(said, window, 1024, count, &pages);
+        CHECK(said == m && first == pages + "What is the harbour code for Lindqvist?");
+        said = talk;
+        CHECK(r.apply(said, 1 << 20, 1024, count, &pages) == 0 && pages.empty());
         // the same again, and from another start: the same bytes
         Json m2 = talk, m3 = talk;
         r.apply(m2, window, 1024, count);

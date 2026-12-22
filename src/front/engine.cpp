@@ -270,6 +270,7 @@ bool Engine::send_line(const std::string& s) {
 bool Engine::send_request(const GenRequest& r, int slot) {
     std::string keys;
     for (const auto& [k, v] : r.keys) keys += " " + k + "=" + v;
+    if (r.hold > 0) keys += " hold=" + std::to_string(r.hold);
     const std::string at = slot >= 0 ? std::to_string(slot) + " " : "";
     if (r.use_text) {
         std::string plain;

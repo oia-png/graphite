@@ -424,7 +424,8 @@ std::vector<std::pair<size_t, size_t>> TextIndex::find(std::string_view question
     return out;
 }
 
-int64_t Recall::apply(Json& messages, int64_t window, int tokens, const Count& count) {
+int64_t Recall::apply(Json& messages, int64_t window, int tokens, const Count& count, std::string* last_pages) {
+    if (last_pages) last_pages->clear();
     if (window <= 0 || tokens <= 0 || !messages.is_array()) return 0;
     // a token takes a byte at least: a short conversation costs one pass over its lengths
     std::vector<std::string> texts;
@@ -503,6 +504,7 @@ int64_t Recall::apply(Json& messages, int64_t window, int tokens, const Count& c
             if (talk->ends[to - 1].second - talk->ends[i].second < kKeepBehind) continue;
         }
         put_before(messages.at(i), pages);
+        if (i == last && last_pages) *last_pages = pages;
         written += count(pages);
     }
     return written;

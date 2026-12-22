@@ -61,6 +61,12 @@ sixty-four batch rounds, applies leading active-slot stops, and gives pending co
 best-effort when a slot waits for KV room. Only single-GPU Inkling reads opt in; other adapters keep their
 existing prompt scheduling.
 
+A request can say from where its text will not be the same in the next request (`hold=N`: bytes of a text prompt, else a
+place in the token ids), as the front does for the pages it puts before the last user message (`docs/design/recall.md`).
+The read then stops at the header of the message that holds this place, saves a checkpoint there, and that checkpoint is
+the conversation's anchor instead of the last turn's end. A model with a running state can only go back to a checkpoint,
+so without it every such request would read the conversation again from its first turn.
+
 ## Restored conversation buffers
 
 Qwen4's outgoing conversation capture can retain host K/V buffers physically restored into the same session.

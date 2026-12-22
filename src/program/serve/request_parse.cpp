@@ -71,6 +71,8 @@ Flow Request::parse() {
     req_score = -1;
     req_score_top = 20;
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
+    req_hold = -1;          // hold=N: the next turn of the chat keeps the first N ids; the rest is this request's alone
+    hold_tail = 0;
     req_clip = 0;   // clip=1: the cap follows the room left after tokenizing or respelling the prompt
     auto req_script_filter = runtime_.o.script_filter;
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
@@ -98,6 +100,7 @@ Flow Request::parse() {
             }
             else if (key == "reply") req_reply = std::atoll(tok.c_str() + eq + 1);
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
+            else if (key == "hold") req_hold = std::atoll(tok.c_str() + eq + 1);
             else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
             else if (key == "temperature") req_temperature = fv;
             else if (key == "think_temp") req_think_temperature = fv;
@@ -254,6 +257,8 @@ Flow Request::parse() {
         return Flow::next;
     }
     n = (int64_t) ids.size();
+    // counted from the end: a held conversation may stand for the ids before it with other pieces (respell_prompt)
+    hold_tail = req_hold > 0 && req_hold < n ? n - req_hold : 0;
 
     if (!req_grammar_text.empty() && runtime_.grammar_vocab) {
         std::string gerr;
