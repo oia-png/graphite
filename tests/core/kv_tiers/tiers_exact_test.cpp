@@ -1,8 +1,7 @@
-// tests/core/kv_tiers/tiers_exact_test.cpp - exact records kept beside a codec's (--exp kv_exact=1): a block that the
+// tests/core/kv_tiers/tiers_exact_test.cpp - exact records kept beside a codec's (Config::exact): a block that the
 // magnifier brings back holds the bytes it had before it was archived, bit for bit; without them it comes back from the
 // KVTC record and differs. Random NVFP4 pages in every layer of a calibration file.
 //   kv_tiers_exact_test CALIBRATION.kvtc 0|1
-#include "basalt/core/diag.hpp"
 #include "basalt/core/kv_tiers/kvtc_codec.hpp"
 #include "basalt/core/kv_tiers/tiers.hpp"
 #include "basalt/kernels/kv_blocks.cuh"
@@ -51,7 +50,6 @@ int main(int argc, char** argv) {
         return 77;
     }
     const bool beside = argc < 3 || std::atoi(argv[2]) != 0;
-    basalt::core::diagnostics().exp["kv_exact"] = beside ? 1 : 0;
     std::error_code ec;
     const std::filesystem::path dir = std::filesystem::temp_directory_path(ec) / (beside ? "kv_tiers_exact_1" : "kv_tiers_exact_0");
     std::filesystem::create_directories(dir, ec);
@@ -72,6 +70,7 @@ int main(int argc, char** argv) {
     c.block_cells = kPage;
     c.dir = dir.string();
     c.codec = argv[1];
+    c.exact = beside;
     t.configure(c);
     const int64_t ring = t.ring_slots(), bytes = ring * kSlotBytes;
     std::vector<float> cs((size_t) (kBlocks * kPage * kRot / 2)), sn(cs.size());

@@ -310,7 +310,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             return 2;
         }
         basalt::core::qsa_tiers::configure(o.kv_window, o.kv_magnifier, qs.page_size, o.kv_archive_dir,
-                                            o.kv_archive_codec, o.memory);
+                                            o.kv_archive_codec, o.memory, o.kv_archive_exact);
         // a new chat that shares a system prompt would resume from its root checkpoint, a rewind of the conversation
         // before: with parts every new chat reads from 0 instead, so the one before is kept as a part and the new one
         // gets its own zone

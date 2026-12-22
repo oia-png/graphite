@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 7f5861771d7bf8ab0749860e0e2dcbd638711bd027ef1f681d230643ad3fd454
+// table sha256 5d1dee34de639c00f9c57e84b06853bcc9c44075507382800cd4ddf655f9df1d
 // models sha256 982033b0d6dc3a0157f6932d68ce060b2d7817a86567d983a60c83444d390af7
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -87,6 +87,7 @@ BASALT_FLAG(image_pad_id, "--image-pad-id", I64, true, false, 0x0, 0x0, 0, "", "
 BASALT_FLAG(kv, "--kv", String, false, false, 0x3eff, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(kv_archive_codec, "--kv-archive-codec", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(kv_archive_dir, "--kv-archive-dir", String, false, false, 0x3801, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(kv_archive_exact, "--kv-archive-exact", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(kv_archive_memory, "--kv-archive-memory", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(kv_magnifier_cells, "--kv-magnifier-cells", I64, false, false, 0x3801, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(kv_pool, "--kv-pool", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")

@@ -101,7 +101,7 @@ struct Tiers::State {
     std::vector<Layer*> order;                    // the live layers, in registration order
     kvtc::Codec codec;
     bool coded = false, measured = false;
-    // --exp kv_exact=1: with a codec, each layer's exact records are kept beside the codec's, and a block that comes back
+    // Config::exact: with a codec, each layer's exact records are kept beside the codec's, and a block that comes back
     // (the magnifier, a rewind) is read from them. The parts of earlier conversations and the pool stay coded.
     bool exact_beside = false;
     std::FILE* cf = nullptr;     // the codec's live records
@@ -777,6 +777,7 @@ void Tiers::configure(const Config& c) {
     a.magnifier = std::max<int64_t>(c.magnifier_cells, 0) / a.page;
     a.codec_path = c.codec == "none" ? std::string() : c.codec;
     a.memory_cells = a.codec_path.empty() ? 0 : std::max<int64_t>(c.memory_cells, 0);
+    a.exact_beside = c.exact && !a.codec_path.empty();
     a.union_slots = a.memory_cells > 0 ? kUnionSlots : 0;
     a.ring = (a.window + kMarginCells) / a.page + a.magnifier + (a.codec_path.empty() ? 0 : kZoneCells / a.page) +
              a.union_slots;
@@ -840,7 +841,6 @@ int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
         }
         a.measured = basalt::core::exp_flag("kvtc_error", 0) != 0;   // --exp kvtc_error=1: the code's error logged
         a.codec.measure(a.measured);
-        a.exact_beside = basalt::core::exp_flag("kv_exact", 0) != 0;
         if (!a.codec.load(a.codec_path, 0, err)) return -1;
         a.coded = true;
         a.recs.assign((size_t) (kvtc::Codec::kBatch * a.codec.record_bytes()), 0);

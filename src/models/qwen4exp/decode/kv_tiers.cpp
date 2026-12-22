@@ -72,7 +72,7 @@ kv_tiers::Tiers& tiers() {
 }
 
 void configure(int64_t window_cells, int64_t magnifier_cells, int64_t page_cells, const std::string& dir,
-               const std::string& codec, int64_t memory_cells) {
+               const std::string& codec, int64_t memory_cells, bool exact) {
     kv_tiers::Config c;
     c.window_cells = window_cells;
     c.magnifier_cells = magnifier_cells;
@@ -141,6 +141,7 @@ bool attach(QsaState& st, const std::vector<std::pair<uint8_t*, uint64_t>>& arra
     if (tiers().zone_max() > 0 && rs.type != basalt::kernels::RopeScalingType::None) {
         tiers().remove_layer(id);
         err = "K/V archive: --kv-archive-codec does not handle RoPE scaling yet (drop --rope-scaling, or the codec)";
+    c.exact = exact;
         return false;
     }
     st.tier_layer = id;

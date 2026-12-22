@@ -41,6 +41,7 @@ struct Config {
     std::string dir;               ///< --kv-archive-dir (empty: the temporary folder)
     std::string codec;             ///< --kv-archive-codec (empty: exact records)
     int64_t memory_cells = 0;      ///< --memory: cells past the window kept coded on the card (0: off; needs a codec)
+    bool exact = false;            ///< --kv-archive-exact: with a codec, exact records beside its own (blocks come back exact)
 };
 
 /// What a model registers per layer (its hooks as data).
