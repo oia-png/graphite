@@ -267,6 +267,22 @@ void queued(const Running& front, const Script& script) {
     }
 }
 
+void unread_parts(const Running& front) {
+    const std::string pdf = R"({"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0="}})";
+    const auto refused = [&](const char* what, const std::string& bytes, const std::string& type) {
+        const Answer a = front.ask(bytes);
+        check(a.status == 400 && has(a.body, "'" + type + "'"), std::string("refused, not dropped: ") + what, statuses(a));
+    };
+    refused("a document in messages", messages("[{\"type\":\"text\",\"text\":\"a\"}," + pdf + "]", ",\"max_tokens\":10"), "document");
+    refused("one in a tool's result", messages("[{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":[" + pdf + "]}]", ",\"max_tokens\":10"), "document");
+    refused("a file in chat", chat(R"([{"type":"file","file":{"file_data":"data:application/pdf;base64,JVBERi0="}}])"), "file");
+    refused("a video in chat", chat(R"([{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAA"}}])"), "video_url");
+    refused("a sound in chat", chat(R"([{"type":"input_audio","input_audio":{"data":"AAAA","format":"wav"}}])"), "input_audio");
+    const std::string file = R"({"type":"input_file","file_data":"data:application/pdf;base64,JVBERi0="})";
+    refused("a file in responses", responses("[{\"role\":\"user\",\"content\":[" + file + "]}]"), "input_file");
+    refused("one as a function's output", responses(R"([{"type":"function_call","call_id":"c","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"c","output":[)" + file + "]}]"), "input_file");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -284,6 +300,7 @@ int main(int argc, char** argv) {
             quoted_markup(front, script);
             asleep(front, script);
             queued(front, script);
+            unread_parts(front);
         }
     }
     std::printf("%d failed\n", basalt::test::fails);

@@ -619,6 +619,18 @@ bool object_list(const Json* value, const std::string& name, Json& out, std::str
 
 bool is_image_part(const std::string& ty) { return ty == "image_url" || ty == "input_image" || ty == "image"; }
 
+// what a request attaches and this front does not read, as the sentence that refuses it (dropping it would have the model
+// answer about something it never saw); empty for the other types
+std::string unread_part(const std::string& ty) {
+    const auto one_of = [&](std::initializer_list<const char*> names) {
+        return std::any_of(names.begin(), names.end(), [&](const char* n) { return ty == n; });
+    };
+    if (one_of({"document", "file", "input_file", "container_upload", "video", "video_url", "input_video"}))
+        return "content parts of type '" + ty + "' are not read by this server (text and images are); `basalt serve --python` reads documents and videos";
+    if (one_of({"audio", "input_audio"})) return "content parts of type '" + ty + "' are not supported (text and images are)";
+    return {};
+}
+
 // the one form of message and tool result content (_parts_of, _text_of): a string without images, else the list of
 // its text and image items; the images' parts go to `images` in order
 bool parts_of(const Json* content, Json* images, Json& out, std::string& err) {
@@ -658,6 +670,7 @@ bool parts_of(const Json* content, Json* images, Json& out, std::string& err) {
             items.push_back(it);
             continue;
         }
+        if (err = unread_part(ty); !err.empty()) return false;
         if (!untyped && ty != "text" && ty != "input_text") continue;
         const Json* t = part.get("text");
         if (t && !t->is_null() && !t->is_string()) {
@@ -1067,8 +1080,7 @@ bool anthropic_to_template(const Json& req, bool think_unasked, Json& messages, 
             const Json* type = block.get("type");
             const std::string kind = type && type->is_string() ? type->str() : "";
             const bool untyped = !type || type->is_null();
-            if (untyped || kind == "text" || kind == "input_text" || is_image_part(kind) || kind == "video_url" || kind == "input_video" ||
-                kind == "video" || kind == "document") {
+            if (untyped || kind == "text" || kind == "input_text" || is_image_part(kind) || !unread_part(kind).empty()) {
                 parts.push_back(block);
             } else if (kind == "thinking") {
                 const Json* thought = block.get("thinking");
@@ -3458,11 +3470,8 @@ bool r_content(const Json* content, const std::string& param, Json& out, RespErr
             t["type"] = "text";
             t["text"] = text && text->is_string() ? text->str() : "";
             parts.push_back(t);
-        } else if (kind == "input_file") {
-            if (!part.get("file_data") && !part.get("file_url"))
-                return e.set("only files given as file_data (a data: URL with the file's bytes) or file_url are read; this server keeps no files",
-                             pj + "." + (part.get("file_id") ? "file_id" : "file_data"), "unsupported_parameter");
-            parts.push_back(part);
+        } else if (const std::string unread = unread_part(kind); !unread.empty()) {
+            return e.set(unread, pj + ".type", "unsupported_parameter");
         } else if (is_image_part(kind)) {
             const Json* img = part.get("image_url");
             const bool ok = (img && img->is_string() && !img->str().empty()) ||
@@ -3476,7 +3485,7 @@ bool r_content(const Json* content, const std::string& param, Json& out, RespErr
             parts.push_back(i);
         } else {
             return e.set("content parts of type " + py_repr(part.get("type") ? *part.get("type") : Json()) +
-                             " are not supported (text, images, videos and files are)",
+                             " are not supported (text and images are)",
                          pj + ".type", "unsupported_parameter");
         }
     }
