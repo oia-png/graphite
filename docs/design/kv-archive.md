@@ -92,7 +92,7 @@ Done for the decoder family (llama, qwen2, qwen3 GGUFs) with the pooled fp16 cac
 - The newest `--kv-window` cells stay exact in the pooled range. Every older page of 128 positions is coded on the
   card (`kitty_encode_page`, byte for byte the CPU codec's blocks: `kitty_encode_parity`) as Kitty blocks (keys per channel at 2 bits with the loudest quarter of the channels at 4, values per row at 2 bits: 22.5 KiB
   a position against 144 for Qwen3-8B) into a pool beside the KV pool, and its exact cells go to an archive file
-  (`graphite-far-*.bin`, removed when the session ends), written by a thread of its own from pinned buffers. The front of the pooled range is then given back to the KV
+  (`graphite-far-<pid>-<id>.bin`, removed when the session ends, or by the next start when its process was killed), written by a thread of its own from pinned buffers. The front of the pooled range is then given back to the KV
   pool (`PooledKv::release_front`, one VMM extent a step); the pages between the true front and the window stay exact.
 - Attention reads the pages straight from the coded blocks with tensor cores (`kitty_attn_partials`): the decode
   window kernel merges them as one more split, the prompt kernel starts its online softmax from them (parts of 512

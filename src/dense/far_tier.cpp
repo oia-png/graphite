@@ -2,9 +2,13 @@
 #include "far_tier.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/shared_memory.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <numeric>
@@ -21,10 +25,35 @@ int seek(std::FILE* f, uint64_t off) {
 #endif
 }
 
+constexpr char kArchivePrefix[] = "graphite-far-";
+constexpr int64_t kUnnamedAgeSeconds = 60;
+
 constexpr float kDecay = 0.5f;   // the heat a probe leaves for the next
 constexpr float kKeep = 1.25f;   // a held unit's edge over a new one (no swap for a near tie)
 
 }  // namespace
+
+// Archives are named <prefix><pid>-<id>.bin; earlier builds' <prefix><id>.bin name no process and go by their age.
+void remove_stale_archives(const std::string& dir) {
+    std::vector<platform::DirFile> files;
+    if (!platform::list_files(dir, files)) return;
+    const size_t head = sizeof kArchivePrefix - 1;
+    const int64_t now = platform::file_time_now();
+    for (const auto& f : files) {
+        if (f.name.compare(0, head, kArchivePrefix) != 0 || f.name.size() < head + 5 || f.name.compare(f.name.size() - 4, 4, ".bin") != 0) continue;
+        const size_t dash = f.name.find('-', head);
+        bool stale = false;
+        if (dash == std::string::npos) {
+            stale = now - f.mtime > kUnnamedAgeSeconds;
+        } else {
+            char* end = nullptr;
+            const long long pid = std::strtoll(f.name.c_str() + head, &end, 10);
+            stale = end == f.name.c_str() + dash && pid > 0 && pid != platform::process_id() &&
+                    !platform::SharedMemoryRegion::pid_alive((uint64_t) pid);
+        }
+        if (stale) (void) platform::remove_file((std::filesystem::path(dir) / f.name).string());   // refused while in use
+    }
+}
 
 FarTier::~FarTier() {
     if (wthread_.joinable()) {
@@ -112,8 +141,10 @@ bool FarTier::init(int64_t window, int64_t mag, const std::string& dir, int n_at
     std::error_code ec;
     const fs::path base = dir.empty() ? fs::temp_directory_path(ec) : fs::path(dir);
     fs::create_directories(base, ec);
+    remove_stale_archives(base.string());   // of runs that ended without their exit
     char name[96];
-    std::snprintf(name, sizeof name, "graphite-far-%llx.bin", (unsigned long long) (uintptr_t) this ^ (unsigned long long) stride * 2654435761ull);
+    std::snprintf(name, sizeof name, "%s%lld-%llx.bin", kArchivePrefix, (long long) platform::process_id(),
+                  (unsigned long long) (uintptr_t) this ^ (unsigned long long) stride * 2654435761ull);
     archive_path_ = (base / name).string();
     archive_ = std::fopen(archive_path_.c_str(), "w+b");
     if (!archive_) {

@@ -7,11 +7,14 @@
 #include "basalt/dense/model.hpp"
 
 #include "basalt/core/vmm.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -190,7 +193,24 @@ void run(int layers, int64_t mag, bool probed, bool floor) {
 }
 }  // namespace
 
+// the archives of ended runs go, those of running ones, new unnamed ones and other files stay
+void stale_archives() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "basalt_far_tier_stale_test";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string own = "graphite-far-" + std::to_string(basalt::platform::process_id()) + "-1f.bin";
+    const std::string dead = "graphite-far-2147483644-1f.bin", fresh = "graphite-far-1f.bin", old = "graphite-far-2f.bin", other = "kept.bin";
+    for (const std::string& n : {own, dead, fresh, old, other}) std::ofstream(dir / n) << "x";
+    fs::last_write_time(dir / old, fs::file_time_type::clock::now() - std::chrono::hours(1));
+    basalt::dense::remove_stale_archives(dir.string());
+    for (const std::string& n : {own, fresh, other}) check(fs::exists(dir / n), n + " was removed");
+    for (const std::string& n : {dead, old}) check(!fs::exists(dir / n), n + " was left");
+    fs::remove_all(dir);
+}
+
 int main() {
+    stale_archives();
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0 || !basalt::core::vmm::supported()) {
         cudaGetLastError();

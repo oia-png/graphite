@@ -118,8 +118,7 @@ A run writes its records of the conversation in progress to live files named by 
 and `live-<pid>-L<layer>.bin` (exact records). The engine's normal exit (`Engine::at_exit`, after the shutdown's parts
 are kept) closes and removes them; a start removes the live files of processes that have ended (a run killed without its
 exit), and the unnamed live files of earlier builds once they are a minute old. Parts stay, bounded by their disk
-budget. The dense far tier's `graphite-far-<id>.bin` (one per run, never removed: test runs left tens of GB) follows the
-same rule when it moves to core (step 3).
+budget. The dense far tier's `graphite-far-<pid>-<id>.bin` follows the same rule (`remove_stale_archives`).
 
 ## What a model adapter provides
 

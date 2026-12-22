@@ -35,6 +35,9 @@
 
 namespace basalt::dense {
 
+/// Removes the archive files in `dir` whose process has ended without removing them (init calls it).
+void remove_stale_archives(const std::string& dir);
+
 class FarTier {
 public:
     static constexpr int kPage = kernels::kitty::kPage;   ///< positions a page holds
