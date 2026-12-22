@@ -693,6 +693,9 @@ video-max-tokens.doc = {type = "64 to 262144", default = "the model's own video 
 answer-room.flag = {value = "auto|N", type = "answer-room", default = "auto", scope = "entry"}
 answer-room.help = "output tokens kept for closing the thinking and the answer: auto (a quarter of the cap, at least 512, at most half) or a whole number of tokens (0 = none); an explicit request budget of 0 opts out"
 answer-room.doc = {type = "`auto` or integer", default = "`auto`", text = "Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking)."}
+recall-tokens.flag = {value = "N", type = "budget", default = 1024, scope = "entry"}
+recall-tokens.help = "with --kv-window, in a conversation longer than the window: up to N tokens of earlier pages the user's words ask for are read again in front of the message (0 = none)"
+recall-tokens.doc = {type = "integer", default = "`1024`", text = "With `kv-window`: tokens of earlier pages, found by the words of a user message, that are read again in front of it; `0` turns it off. See [recall](../design/recall.md)."}
 totals-file.flag = {value = "PATH", default = ""}
 totals-file.help = "file for persistent token counts (default: <config>.totals.json next to the config, and with several models <config>.totals.<model>.json, the name lowercased with spaces dropped; 'none' or 'off' disables)"
 totals-file.doc = {type = "path, `none` or `off`", default = "`<config>.totals.json` next to the config; with several models `<config>.totals.<model>.json` (the model's name lowercased, letters, digits and dots)", text = "File that keeps the request and token counts across restarts. `none` or `off`: not kept. With no config file and no `totals-file`, the counts are not kept either."}

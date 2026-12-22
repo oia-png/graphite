@@ -5,8 +5,15 @@
 #include "basalt/program/glm_forms.hpp"
 #include "basalt/program/qwen_forms.hpp"
 
+#include "pretok_cased.hpp"
+
 namespace basalt::front {
 namespace {
+
+// Tekken's rule: the cased letter runs without contractions, the digits in groups of three from the run's end
+void pretok_tekken(const char* text, size_t size, std::vector<size_t>& ends) {
+    program::tokenizer::pretok_cased(text, size, ends, {false, true});
+}
 
 // the length of the UTF-8 sequence a lead byte starts (0: not a lead byte)
 int seq_len(unsigned char c) {
@@ -91,7 +98,7 @@ bool Vocab::load_pack(const std::string& pack, std::string& err) {
     const std::string_view cfg((const char*) cj.data(), cj.size());
     // the pre-tokenizer the pack names; the families' splitters (llama-bpe is GLM-4's rule with ignore_merges)
     pre_ = "qwen2";
-    for (const char* name : {"llama-bpe", "qwen2", "qwen35", "glm4", "qwen4"})
+    for (const char* name : {"llama-bpe", "qwen2", "qwen35", "glm4", "qwen4", "mistral5", "tekken"})
         if (cfg.find("\"pre\": \"" + std::string(name) + "\"") != std::string_view::npos) pre_ = name;
     if (pre_ == "llama-bpe") {
         tok_.set_pretokenize(program::tokenizer::pretok_glm4);
@@ -103,6 +110,9 @@ bool Vocab::load_pack(const std::string& pack, std::string& err) {
         tok_.set_ignore_merges(true);
     } else if (pre_ == "qwen35") {
         tok_.set_pretokenize(program::tokenizer::pretok_qwen35);
+    } else if (pre_ == "mistral5" || pre_ == "tekken") {   // one rule under two names (src/models/mistral5/adapter.cpp)
+        tok_.set_pretokenize(pretok_tekken);
+        tok_.set_ignore_merges(true);
     } else {
         tok_.set_pretokenize(program::tokenizer::pretok_qwen2);
     }
@@ -146,12 +156,6 @@ std::string Detokenizer::push(int32_t id) {
     std::string tail;
     std::string out = utf8_clean(all, &tail);
     held_ = std::move(tail);
-    return out;
-}
-
-std::string Detokenizer::flush() {
-    std::string out = held_.empty() ? std::string() : utf8_clean(held_, nullptr);
-    held_.clear();
     return out;
 }
 

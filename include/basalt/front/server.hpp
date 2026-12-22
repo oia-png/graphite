@@ -9,6 +9,7 @@
 #include "basalt/front/jinja.hpp"
 #include "basalt/front/json.hpp"
 #include "basalt/front/literals.hpp"
+#include "basalt/front/recall.hpp"
 #include "basalt/front/tokens.hpp"
 #include "basalt/front/vision.hpp"
 
@@ -43,6 +44,7 @@ struct FrontConfig {
     int64_t reasoning_budget_tokens = 0;   ///< the default thinking budget (0: none)
     bool grammar = true;              ///< tools and JSON formats enforced by the engine's grammar (the config's grammar option)
     double idle_unload_s = 0;         ///< the model unloads after this long without a request (0: never)
+    int recall_tokens = 1024;         ///< with --kv-window: tokens of earlier pages read again in front of a user message (0: none)
 };
 
 /// A config file (version 2) as the front's settings: server host and port, the first model, its options and engine
@@ -81,7 +83,8 @@ private:
     void messages(const http::Request& req, http::Response& res, const Json& body, bool count_only);
     void responses(const http::Request& req, http::Response& res, const Json& body);
     void answer_now(const http::Request& req, http::Response& res, const Json& body);
-    // template messages, tools and keywords as the prompt (the server's default effort applied; Qwen4's encoder or the template)
+    // template messages, tools and keywords as the prompt (the server's default effort applied; the family's encoder or the
+    // template)
     bool render_messages(const Json& messages, const Json& tools, Json kwargs, std::string& prompt, std::string& err, Json* tools_out,
                          Json* kwargs_out, std::vector<std::pair<size_t, size_t>>* plain);
     // the run every chat API shares (src/front/server.cpp): a request as its API read it, how the API shapes the output,
@@ -91,8 +94,14 @@ private:
     struct ChatOutcome;
     ChatOutcome run_chat(ChatJob& job, ChatSink& sink);
     void apply_template(http::Response& res, const Json& body);
+    // `shown`: the prompt is only shown, its pictures not read, so none is refused
     bool render(const Json& body, std::string& prompt, std::string& err, Json* tools_out = nullptr, Json* kwargs_out = nullptr,
-                std::vector<std::pair<size_t, size_t>>* plain = nullptr, Json* images = nullptr, bool anthropic = false);
+                std::vector<std::pair<size_t, size_t>>* plain = nullptr, Json* images = nullptr, bool anthropic = false, bool shown = false);
+    // whether the template messages' pictures can reach the prompt (serve/service_prompt.py _check_images); asked before
+    // they are read, so that a server that takes none says so whatever their sources are
+    bool takes_images(const Json& messages, std::string& err) const;
+    // whether the reply may open a thinking block; `force` is a forced call's opening
+    bool thinking_on(const Json& kwargs, const std::string& force) const;
 
     // the model's lifecycle (serve/service.py load, unload, ensure_loaded): loaded in the background at start, ended
     // between requests by POST /unload (QUIT: the engine writes what it holds first), loaded again by the next request
@@ -152,6 +161,8 @@ private:
     std::atomic<int64_t> load_bytes_{0};
     int gpu_index_ = 0;                // the main card as nvidia-smi numbers it (the config's gpu, first of a list)
     int64_t configured_ctx_ = 0;       // the config's, before the first load
+    int64_t window_ = 0;               // the engine's attention window (--kv-window) when it is shorter than the context, else 0
+    Recall recall_;
     double started_at_ = 0;
     bool images_ = false;              // the engine encodes images (--vision)
     bool eos_merged_ = false;
@@ -191,6 +202,7 @@ private:
     std::vector<int32_t> eos_ids_;
     bool llama_ = false, thinks_ = false;   // the family: Llama 3 turns and calls; Qwen3 opens a <think> block
     bool qwen4_ = false;                    // Qwen4: its own encoder (front/qwen4.hpp) and the Qwen parser
+    bool mistral5_ = false;                 // Mistral 5: its own encoder and parser (front/mistral5.hpp)
     std::shared_mutex gen_mu_;   // requests hold it shared (each in its lane); loads, unloads and the end whole
     Vision vision_;       // the images a request carries, through the engine's encoder
     http::Server server_;

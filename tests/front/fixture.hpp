@@ -75,6 +75,16 @@ inline const std::vector<std::pair<std::string, int>>& added_tokens() {
     return t;
 }
 
+/// Mistral 5's control tokens.
+inline const std::vector<std::pair<std::string, int>>& mistral5_tokens() {
+    static const std::vector<std::pair<std::string, int>> t = {
+        {"<s>", 3},               {"</s>", 3},               {"[INST]", 3},         {"[/INST]", 3},         {"[SYSTEM_PROMPT]", 3},
+        {"[/SYSTEM_PROMPT]", 3},  {"[AVAILABLE_TOOLS]", 3},  {"[/AVAILABLE_TOOLS]", 3}, {"[TOOL_RESULTS]", 3}, {"[/TOOL_RESULTS]", 3},
+        {"[MODEL_SETTINGS]", 3},  {"[/MODEL_SETTINGS]", 3},  {"[THINK]", 3},        {"[/THINK]", 3},        {"[TOOL_CALLS]", 3},
+        {"[ARGS]", 3},            {"[IMG]", 3}};
+    return t;
+}
+
 /// Qwen's turns in the few lines a test needs: a system text, the tools, tool calls and results, a thinking block.
 inline const char* const kTinyTemplate =
     "{% if tools %}<|im_start|>system\n# Tools\n{% for t in tools %}{{ t | tojson }}\n{% endfor %}<|im_end|>\n{% endif %}"
@@ -88,7 +98,8 @@ inline const char* const kTinyTemplate =
 
 /// Writes the tiny model's GGUF and its pack into `dir`; the pack's path, empty (after a failed check) when it could
 /// not be made. `arch` is the family: qwen2, or qwen3, whose replies think; `pre` the pre-tokenizer: qwen4 makes it a
-/// Qwen4, whose turns the front encodes itself and which reads images.
+/// Qwen4, whose turns the front encodes itself and which reads images, mistral5 a Mistral 5, which has no template either
+/// (tekken is the other name of its rule).
 inline std::string tiny_pack(const Scratch& dir, const std::string& arch = "qwen2", const std::string& pre = "qwen2") {
     std::string out;
     const auto u32 = [&](uint32_t v) { out.append((const char*) &v, 4); };
@@ -103,19 +114,21 @@ inline std::string tiny_pack(const Scratch& dir, const std::string& arch = "qwen
         tokens.push_back(cp < 0x80 ? std::string(1, (char) cp) : std::string{(char) (0xC0 | cp >> 6), (char) (0x80 | (cp & 0x3F))});
         types.push_back(1);
     }
-    const std::vector<std::string> merges = {"h e", "l l", "he ll", "hell o", "t h", "th e", "a n", "i n"};
+    const bool mistral5 = pre == "mistral5" || pre == "tekken";
+    std::vector<std::string> merges = {"h e", "l l", "he ll", "hell o", "t h", "th e", "a n", "i n"};
+    if (mistral5) merges.insert(merges.end(), {"0 2", "02 6"});   // a group of three digits
     for (const std::string& m : merges) {
         tokens.push_back(m.substr(0, m.find(' ')) + m.substr(m.find(' ') + 1));
         types.push_back(1);
     }
-    for (const auto& [text, type] : added_tokens()) {
+    for (const auto& [text, type] : mistral5 ? mistral5_tokens() : added_tokens()) {
         tokens.push_back(text);
         types.push_back(type);
     }
     out += "GGUF";
     u32(3);
-    u64(0);    // tensors
-    u64(11);   // keys
+    u64(0);                    // tensors
+    u64(mistral5 ? 10 : 11);   // keys
     const auto text = [&](const char* key, const std::string& v) { str(key); u32(8); str(v); };
     const auto number = [&](const std::string& key, uint32_t v) { str(key); u32(4); u32(v); };
     text("general.architecture", arch);
@@ -125,7 +138,7 @@ inline std::string tiny_pack(const Scratch& dir, const std::string& arch = "qwen
     number(arch + ".attention.head_count", 1);
     text("tokenizer.ggml.model", "gpt2");
     text("tokenizer.ggml.pre", pre);
-    text("tokenizer.chat_template", kTinyTemplate);
+    if (!mistral5) text("tokenizer.chat_template", kTinyTemplate);
     const auto strings = [&](const char* key, const std::vector<std::string>& v) {
         str(key);
         u32(9);

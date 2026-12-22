@@ -25,6 +25,9 @@ public:
     Json(const char* s) : type_(Type::String), s_(s) {}
     Json(std::string s) : type_(Type::String), s_(std::move(s)) {}
     Json(std::string_view s) : type_(Type::String), s_(s) {}
+    /// A whole number by its decimal digits. One past int64 keeps them (`str`) and is written as it was sent, as
+    /// Python's int is; as_int is then the nearest end of int64.
+    static Json integer(std::string_view digits);
     static Json array() {
         Json j;
         j.type_ = Type::Array;
@@ -47,7 +50,7 @@ public:
 
     bool as_bool() const { return b_; }
     int64_t as_int() const { return type_ == Type::Float ? (int64_t) d_ : i_; }
-    double as_number() const { return type_ == Type::Int ? (double) i_ : d_; }
+    double as_number() const { return type_ == Type::Int && s_.empty() ? (double) i_ : d_; }
     const std::string& str() const { return s_; }
     std::string& str() { return s_; }
 
@@ -77,8 +80,9 @@ public:
     double get_number(std::string_view key, double def = 0.0) const;
     bool get_bool(std::string_view key, bool def = false) const;
 
-    /// Strict JSON (RFC 8259) of at most `max_depth` levels and `max_values` values (a value takes many times the bytes
-    /// of its text); false with `err` (and the byte offset) on bad input.
+    /// Strict JSON (RFC 8259), and the NaN, Infinity and -Infinity Python's json reads and writes beside it, of at most
+    /// `max_depth` levels and `max_values` values (a value takes many times the bytes of its text); false with `err`
+    /// (and the byte offset) on bad input.
     static bool parse(std::string_view text, Json& out, std::string& err, int max_depth = 256, size_t max_values = (size_t) 4 << 20);
 
     /// Compact (no spaces), as JSON APIs answer; `ascii`: non-ASCII as \u escapes.

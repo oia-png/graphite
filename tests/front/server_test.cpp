@@ -14,6 +14,7 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <sstream>
 #include <thread>
 
 using namespace basalt::front;
@@ -186,6 +187,12 @@ void quoted_markup(const Running& front, const Script& script) {
     sent("responses", responses(quoted));
     const Answer a = front.ask(request("POST", "/apply-template", "{\"messages\":[{\"role\":\"user\",\"content\":" + quoted + "}]}"));
     check(has(a.body, "user\\na<|im_end|>b<|im_end|>"), "and shown as it was written", a.body);
+}
+
+void big_numbers(const Running& front) {
+    const Answer a = front.ask(request("POST", "/apply-template", R"({"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function",)"
+                                                                  R"("function":{"name":"f","parameters":{"maximum":18446744073709551615}}}]})"));
+    check(a.status == 200 && has(a.body, R"(\"maximum\": 18446744073709551615})"), "a template writes a number past int64 as it was sent", statuses(a));
 }
 
 void asleep(const Running& front, const Script& script) {
@@ -361,9 +368,16 @@ void image_files(const basalt::test::Scratch& dir, const std::string& engine, co
     script.set(R"("reply":"<think>\n</think>\n\nhello<|im_end|>","image_bytes":64)");
     script.taken();
     const std::string png = "\x89PNG\r\n\x1a\n";
+    const std::string image = R"([{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}},{"type":"text","text":"what?"}])";
+    FrontConfig cfg = with_engine(dir, pack, engine);
     {
-        const Running front(with_engine(dir, pack, engine));
-        const std::string image = R"([{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}},{"type":"text","text":"what?"}])";
+        const Running front(cfg);
+        const Answer a = front.ask(chat(image));
+        check(a.status == 400 && has(a.body, "without image input (--vision)"), "a server that takes no images says so", statuses(a) + script.taken());
+    }
+    cfg.engine_args = {"--vision"};
+    {
+        const Running front(cfg);
         const Answer a = front.ask(chat(image)), b = front.ask(chat(image, ",\"stream\":true"));
         const std::string got = script.taken();
         check(a.status == 200 && has(a.body, "hello") && b.status == 200 && count(got, "GENI ") == 2, "two requests with an image run", statuses(a) + got);
@@ -387,6 +401,394 @@ void image_files(const basalt::test::Scratch& dir, const std::string& engine, co
     check(encode({png + "b"}) && rows_files(vision.dir()) == 1, "the next takes its place when both do not fit");
     check(encode({png + "a", png + "b", png + "a"}) && rows_files(vision.dir()) == 2, "a request's own images stay until it is served");
     check(encode({png + "c"}) && rows_files(vision.dir()) == 1, "and go for the next");
+}
+
+// requests to one front: the last answer, as text and as JSON, and what the engine was sent for it
+struct Talk {
+    const Running& front;
+    const Script& script;
+    Answer a{};
+    Json reply{};
+    std::string got{};
+
+    bool ask(const std::string& bytes) {
+        std::string err;
+        a = front.ask(bytes);
+        got = script.taken();
+        Json::parse(a.body, reply, err);
+        return a.status == 200;
+    }
+    bool answers(const std::string& bytes, const std::string& part) { return ask(bytes) && has(a.body, part); }
+    void expect(bool ok, const std::string& what) const { check(ok, what, statuses(a) + got); }
+    void refused(const std::string& what, const std::string& bytes, const std::string& words) {
+        ask(bytes);
+        expect(a.status == 400 && has(a.body, words) && !has(got, "GEN"), what);
+    }
+    void writes(const std::string& text, const std::string& then = {}) const {
+        script.set("\"reply\":" + Json(text).dump() + ",\"continue\":" + Json(then).dump());
+        script.taken();
+    }
+};
+
+const std::string kX = "\"x\"", kStream = ",\"stream\":true";
+
+// numbers no int64 or double holds stay what they are: in a tool's schema, in an earlier call and in a reply's
+void odd_numbers(Talk& t) {
+    const std::string sent = R"({"id": 12345678901234567890, "x": NaN, "y": 1e-400})", read = R"({"id": 12345678901234567890, "x": NaN, "y": 0.0})",
+                      schema = R"({"properties":{"n":{"maximum":18446744073709551615}}})",
+                      tools = R"(,"tools":[{"type":"function","function":{"name":"f","parameters":)" + schema + "}}]";
+    t.ask(request("POST", "/apply-template",
+                  R"({"messages":[{"role":"user","content":"x"},{"role":"assistant","content":"","tool_calls":[{"id":"1","type":"function",)"
+                  R"("function":{"name":"f","arguments":)" + Json(sent).dump() + "}}]}]" + tools + "}"));
+    const std::string shown = t.reply.get_string("prompt");
+    t.expect(has(shown, "[TOOL_CALLS]f[ARGS]" + read + "</s>") && has(shown, R"({"maximum": 18446744073709551615})"),
+             "numbers past int64 and past a double: in a prompt");
+    t.writes("[TOOL_CALLS]f[ARGS]" + sent + "</s>");
+    t.expect(t.answers(chat(kX, tools), "\"arguments\":" + Json(read).dump()) && has(t.got, schema), "in a call: chat");
+    t.expect(t.answers(messages(kX, R"(,"max_tokens":100,"tools":[{"name":"f"}])"), R"("input":{"id":12345678901234567890,"x":NaN,"y":0.0})"), "messages");
+    t.expect(t.answers(responses(kX, R"(,"tools":[{"type":"function","name":"f"}])"), "\"arguments\":" + Json(sent).dump()), "responses");
+    t.expect(t.ask(chat(kX, ",\"seed\":18446744073709551615")) && has(t.got, " seed=18446744073709551615 "), "and a seed past int64");
+}
+
+// a tool's schema under the name an MCP server gives it, and one whose properties are no object
+void tool_schemas(Talk& t) {
+    const std::string schema = R"({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]})",
+                      shown = R"("description": "d", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}])";
+    const auto in_chat = [](const std::string& member) {
+        return chat(kX, R"(,"tools":[{"type":"function","function":{"name":"f","description":"d",)" + member + "}}]");
+    };
+    const auto in_messages = [](const std::string& member) {
+        return messages(kX, R"(,"max_tokens":10,"tools":[{"name":"f","description":"d",)" + member + "}]");
+    };
+    t.writes("hello</s>");
+    for (const std::string& bytes : {in_chat("\"inputSchema\":" + schema), in_messages("\"inputSchema\":" + schema)})
+        t.expect(t.ask(bytes) && has(t.got, shown) && has(t.got, "\"parameters\":" + schema) && !has(t.got, "inputSchema"),
+                 "a schema named inputSchema is the tool's, in the prompt and in the grammar");
+    t.refused("properties that are no object: chat", in_chat(R"("parameters":{"properties":["a"]})"),
+              R"(tools[0] (f): \"parameters.properties\" must be an object, not list)");
+    t.refused("messages", in_messages(R"("inputSchema":{"properties":"a"})"), R"(tools[0] (f): \"input_schema.properties\" must be an object, not str)");
+    t.refused("responses", responses(kX, R"(,"tools":[{"type":"function","name":"f","parameters":{"properties":["a"]}}])"),
+              R"(tool \"f\": \"parameters.properties\" must be an object","type":"invalid_request_error","param":"tools[0].parameters.properties")");
+}
+
+// what the reply's cap cuts: half a character is no text, and a stop string the parser still held stops the reply
+void reply_ends(Talk& t) {
+    const std::string two = ",\"max_tokens\":2", raw = R"({"prompt":"x","max_tokens":2)";
+    const auto cut = [&](const std::string& what, const std::string& bytes, const std::string& part) {
+        t.expect(t.answers(bytes, part) && !has(t.a.body, "\xEF\xBF\xBD"), "half a character at the end is no text: " + what);
+    };
+    t.writes("h\xC3\xA9</s>");   // a token a byte
+    cut("chat", chat(kX, two), R"("content":"h"},"finish_reason":"length")");
+    cut("chat, streamed", chat(kX, two + kStream), R"("delta":{"content":"h"})");
+    cut("messages", messages(kX, two), R"("text":"h")");
+    cut("responses", responses(kX, ",\"max_output_tokens\":2"), R"("text":"h")");
+    cut("a raw prompt", request("POST", "/v1/completions", raw + "}"), R"("text":"h")");
+    cut("a raw prompt, streamed", request("POST", "/v1/completions", raw + kStream + "}"), R"("text":"h")");
+    t.writes("[THINK]h\xC3\xA9</s>");
+    cut("thinking", chat(kX, ",\"max_tokens\":3"), R"("reasoning_content":"h")");
+
+    // (the answer's one token besides them is what its logprobs hold)
+    const std::string stop = R"(,"stop":["["],"logprobs":true)";
+    const auto stops = [&](const std::string& bytes) {
+        return t.answers(bytes, R"("content":"a")") && has(t.a.body, R"("finish_reason":"stop")") && count(t.a.body, "\"token\":") == 1;
+    };
+    t.writes("a[b</s>");
+    t.expect(stops(chat(kX, two + stop)), "a stop string held at the cap stops the reply");
+    t.expect(stops(chat(kX, two + stop + kStream)), "streamed");
+    t.expect(t.answers(responses(kX, R"(,"max_output_tokens":2,"stop":["["])"), R"("status":"completed","background")"), "and completes a response");
+    t.writes("abc</s>");
+    t.expect(stops(chat(kX, R"(,"stop":["bc"],"logprobs":true)")), "one in two tokens");
+}
+
+// an answer's cap that the context has no room for is refused where the front counts the prompt too
+void caps(Talk& t, const std::string& picture) {
+    const std::string forced = R"(,"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"required","reasoning_effort":"none")",
+                      over = ",\"max_tokens\":40000", words = " + max tokens (40000) exceeds the context (4096); ";
+    const auto fills = [&](const std::string& bytes) {   // the run's cap and its ids are the context, but for the engine's slack
+        if (!t.ask(bytes) || !has(t.got, "GEN")) return false;
+        std::istringstream line(t.got.substr(t.got.rfind("GEN")));
+        std::string verb, word;
+        size_t cap = 0;
+        for (line >> verb >> cap; line >> word;) {
+        }
+        return cap + count(word, ",") + 1 == 4096 - 8;
+    };
+    t.writes("{}</s>");
+    t.refused("a cap past the context's room: a forced call that ends the prompt", chat(kX, forced + over), words);
+    t.refused("a picture", chat(picture, over), words);
+    t.expect(fills(chat(kX, forced)), "with no cap a forced call takes the room there is");
+    t.expect(fills(chat(picture)), "and a picture");
+    t.expect(fills(chat(picture, forced)), "and the two together");
+}
+
+// what is the Responses API's own: a call's pieces, the thinking as a summary, a part of the tools, compacted history
+void responses_items(Talk& t) {
+    const std::string f = R"({"type":"function","name":"f"})", tools = ",\"tools\":[" + f + "]";
+    t.writes(R"([TOOL_CALLS]f[ARGS]{"a":1,  "b":[1,2]}</s>)");
+    for (const std::string& more : {std::string(), kStream})
+        t.expect(t.answers(responses(kX, tools + more), R"("arguments":"{\"a\":1,  \"b\":[1,2]}")"), "a call's arguments are what the model wrote");
+    t.writes(R"([TOOL_CALLS]f[ARGS]{"a": 1</s>)");
+    const bool sent = t.answers(responses(kX, tools), R"("arguments":"{\"a\": 1")");
+    const size_t call = t.a.body.find("\"type\":\"function_call\""), text = t.a.body.find("\"type\":\"message\"");
+    t.expect(sent && call < text && text != std::string::npos, "one that is no JSON is an item, then its text");
+
+    const auto brief = [](const std::string& level) { return responses(kX, ",\"reasoning\":{\"summary\":" + level + "}"); };
+    t.writes("[THINK]hm[/THINK]hello</s>");
+    for (const std::string level : {"\"auto\"", "\"concise\"", "\"detailed\""})
+        t.expect(t.answers(brief(level), R"("summary":[{"type":"summary_text","text":"hm"}])") && !has(t.a.body, "reasoning_text"),
+                 "the thinking as a summary: " + level);
+    for (const std::string level : {"null", "\"none\""})
+        t.expect(t.answers(brief(level), R"("summary":[],"content":[{"type":"reasoning_text","text":"hm"}])"), "no summary: " + level);
+    t.refused("a level there is not", brief("\"verbose\""), R"("param":"reasoning.summary")");
+    t.ask(responses(kX, R"(,"reasoning":{"summary":"auto"})" + kStream));
+    std::string events;
+    for (size_t at = 0; (at = t.a.body.find("event: response.", at)) != std::string::npos;) {
+        at += 16;
+        events += t.a.body.substr(at, t.a.body.find('\n', at) - at) + " ";
+    }
+    t.expect(has(events, "output_item.added reasoning_summary_part.added reasoning_summary_text.delta reasoning_summary_text.delta "
+                         "reasoning_summary_text.done reasoning_summary_part.done output_item.done output_item.added") &&
+                 !has(events, "reasoning_text") && has(t.a.body, R"("summary_index":0,"delta":"h")"),
+             "its events: " + events);
+
+    const auto turn = [](const std::string& item) {   // an item between the user's words and the answer
+        return responses(R"([{"role":"user","content":"x"},)" + item + R"(,{"role":"assistant","content":"a"},{"role":"user","content":"y"}])");
+    };
+    t.expect(t.ask(turn(R"({"type":"reasoning","summary":[{"type":"summary_text","text":"h"},{"type":"text","text":"no"},)"
+                        R"({"type":"summary_text","text":"m"}],"encrypted_content":"theirs"})")) &&
+                 has(t.got, "[/INST][THINK]hm[/THINK]a</s>"),
+             "thinking that comes back as a summary is the turn's");
+
+    // tool_choice allowed_tools: the tools it names, and its mode
+    const auto allowed = [&](const std::string& mode, const std::string& entries) {
+        return responses(kX, R"(,"tools":[{"type":"function","name":"f"},{"type":"function","name":"g"},)"
+                             R"({"type":"namespace","name":"n","tools":[{"type":"custom","name":"g"}]}],)"
+                             R"("tool_choice":{"type":"allowed_tools","mode":")" + mode + "\",\"tools\":" + entries + "}");
+    };
+    const auto offered = [&](const std::string& name) {   // the one tool of the prompt and of the grammar
+        return count(t.got, "\"name\": ") == 1 && has(t.got, "\"name\": \"" + name) && count(t.got, "\"name\":") == 2 && has(t.got, "\"name\":\"" + name);
+    };
+    t.expect(t.answers(allowed("auto", "[" + f + "]"), R"("tool_choice":{"type":"allowed_tools")") && offered("f\"") && has(t.got, R"("tool_choice":"auto")"),
+             "of the tools the allowed ones are offered");
+    t.expect(t.ask(allowed("auto", R"([{"type":"custom","namespace":"n","name":"g"}])")) && offered("n.g\""), "one in a namespace");
+    t.writes("[THINK]hm[/THINK]hello</s>", "{\"a\": 1}</s>");
+    t.expect(t.answers(allowed("required", "[" + f + "]"), R"("name":"f","arguments":"{\"a\": 1}")"), "a call is required of the one allowed");
+    const std::pair<std::string, std::string> bad[] = {{allowed("any", "[" + f + "]"), "mode"},
+                                                       {allowed("auto", "[]"), "tools"},
+                                                       {allowed("auto", "[" + f + ",1]"), "tools[1]"},
+                                                       {allowed("auto", R"([{"type":"function","name":"h"}])"), "tools[0]"},
+                                                       {allowed("auto", R"([{"type":"custom","name":"f"}])"), "tools[0]"},
+                                                       {allowed("auto", R"([{"type":"function","name":"f","namespace":""}])"), "tools[0].namespace"}};
+    for (const auto& [bytes, param] : bad) t.refused("allowed tools that are none: " + param, bytes, "\"param\":\"tool_choice." + param + "\"");
+
+    // compacted history is another service's secret: left out, and the model told so
+    const std::string gap = "[Compacted context unavailable][/SYSTEM_PROMPT]", rules = ",\"instructions\":\"S\"";
+    for (const std::string kind : {"compaction", "context_compaction"}) {
+        const std::string item = "{\"type\":\"" + kind + R"(","encrypted_content":"theirs"})";
+        t.expect(t.ask(turn(item)) && has(t.got, "<s>[SYSTEM_PROMPT]" + gap) && has(t.got, "[INST]x[/INST]a</s>[INST]y[/INST]") && !has(t.got, "theirs"),
+                 kind + " is left out");
+        t.expect(t.ask(responses("[" + item + R"(,{"role":"user","content":"x"}])", rules)) && has(t.got, "[SYSTEM_PROMPT]S\n\n" + gap),
+                 "after the instructions");
+        t.refused("with nothing left to answer", responses("[" + item + "]", rules), "no conversation remains after skipping unreadable compaction history");
+    }
+    t.expect(t.ask(turn(R"({"type":"reasoning","content":[{"type":"text","text":"old"}]},{"type":"compaction"})")) && !has(t.got, "old"),
+             "and the thinking before it");
+}
+
+// Mistral 5: its pack has no template, the front writes its prompts itself, and the model opens its own thinking. The cases
+// are those serve/tests/test_mistral5_calls.py and test_mistral5_vision.py ask the Python front.
+void mistral5(const basalt::test::Scratch& dir, const std::string& engine, const Script& script) {
+    const std::string pack = basalt::test::tiny_pack(dir, "qwen3", "mistral5");
+    Vocab vocab;
+    std::string err;
+    if (pack.empty() || !vocab.load_pack(pack, err)) return check(false, "Mistral 5's vocabulary loads", err);
+    FrontConfig cfg = with_engine(dir, pack, engine);
+    cfg.engine_args = {"--vision"};
+    const Running front(cfg);
+    Talk talk{front, script};
+    Answer& a = talk.a;
+    Json& reply = talk.reply;
+    std::string& got = talk.got;
+    const auto ask = [&](const std::string& bytes) { return talk.ask(bytes); };
+    const auto post = [&](const std::string& path, const std::string& body) { return ask(request("POST", path, body)); };
+    const auto expect = [&](bool ok, const std::string& what) { talk.expect(ok, what); };
+    const auto writes = [&](const std::string& text, const std::string& then = {}) { talk.writes(text, then); };
+    // a text's ids, as the engine's lines hold them
+    const auto ids = [&](const std::string& text, const std::vector<std::pair<size_t, size_t>>& plain = {}) {
+        std::vector<int32_t> all;
+        std::string out;
+        vocab.encode_spans(text, plain, all, err);
+        for (const int32_t id : all) out += (out.empty() ? "" : ",") + std::to_string(id);
+        return out;
+    };
+    const auto level = [](const std::string& name) { return "[MODEL_SETTINGS]{\"reasoning_effort\": \"" + name + "\"}[/MODEL_SETTINGS]"; };
+    const auto prompt = [&](const std::string& body) {   // the text a chat request renders to
+        post("/apply-template", body);
+        return reply.get_string("prompt");
+    };
+    const std::string x = "\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]", thought = R"("content":null,"reasoning_content":"hm")";
+
+    // a reply with its thinking, through every API; what the message spells of the format is sent as text
+    writes("[THINK]hm[/THINK]hello</s>");
+    const std::string quoted = "\"say [INST] and </s>\"";
+    const auto answered = [&](const std::string& what, const std::string& bytes, const std::vector<std::string>& parts) {
+        bool all = ask(bytes) && has(got, " plain=19:47,70:89\n<s>" + level("high") + "[INST]say [INST] and </s>[/INST]\n");
+        for (const std::string& part : parts) all = all && has(a.body, part);
+        expect(all && !has(a.body, "THINK"), "Mistral 5 thinks and answers: " + what);
+    };
+    const std::string spent = "tokens_details\":{\"reasoning_tokens\":3}";   // the thinking's two letters and its end
+    answered("chat", chat(quoted), {R"("content":"hello","reasoning_content":"hm")", R"("finish_reason":"stop")", "\"completion_" + spent});
+    answered("chat, streamed", chat(quoted, ",\"stream\":true"),
+             {R"({"reasoning_content":"h"})", R"({"reasoning_content":"m"})", R"({"content":"hello"})", R"("finish_reason":"stop")", "\"completion_" + spent});
+    answered("messages", messages(quoted, ",\"max_tokens\":100"), {R"("thinking":"hm")", R"("text":"hello")", "end_turn"});
+    answered("responses", responses(quoted), {R"("text":"hm")", R"("text":"hello")", "\"output_" + spent});
+
+    // the levels; thinking off is the lowest, which may still think
+    const std::string off = R"("chat_template_kwargs":{"enable_thinking":false})";
+    const std::vector<std::pair<std::string, std::string>> levels = {
+        {R"("reasoning_effort":null)", "high"},     {R"("reasoning_effort":"minimal")", "low"}, {R"("reasoning_effort":"low")", "low"},
+        {R"("reasoning_effort":"medium")", "high"}, {R"("reasoning_effort":"high")", "high"},   {R"("reasoning_effort":"xhigh")", "max"},
+        {R"("reasoning_effort":"max")", "max"},     {R"("reasoning_effort":"none")", "low"},    {off, "low"}};
+    for (const auto& [asked, name] : levels) expect(prompt("{" + x + "," + asked + "}") == "<s>" + level(name) + "[INST]x[/INST]", asked + " is " + name);
+    expect(!ask(chat("\"x\"", ",\"reasoning_effort\":5")) && a.status == 400, "a number is no level");
+    expect(ask(chat("\"x\"", "," + off)) && has(got, level("low")) && has(a.body, R"("reasoning_content":"hm")"), "thinking off, what it thinks is still no answer");
+
+    // calls: two in a reply, and the next prompt, which goes on from the reply as the model wrote it
+    const std::string tools = R"(,"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"integer"}}}}}])",
+                      calls = "[THINK]hm[/THINK][TOOL_CALLS]f[ARGS]{\"a\": 1}[TOOL_CALLS]f[ARGS]{\"a\": 2}</s>",
+                      one = R"("name":"f","arguments":"{\"a\": 1}")", two = R"("name":"f","arguments":"{\"a\": 2}")",
+                      called = "\"finish_reason\":\"tool_calls\"";
+    writes(calls);
+    expect(ask(chat("\"x\"", tools)) && has(got, "\"kind\":\"tools\"") && has(a.body, one) && has(a.body, two) && has(a.body, thought) && has(a.body, called),
+           "two calls in a reply");
+    expect(ask(chat("\"x\"", tools + ",\"stream\":true")) && count(a.body, "\"name\":\"f\"") == 2 && has(a.body, called) &&
+               has(a.body, "{\"index\":1,\"function\":{\"arguments\":"),
+           "streamed");
+    expect(ask(messages("\"x\"", R"(,"max_tokens":100,"tools":[{"name":"f","input_schema":{"type":"object"}}])")) && has(a.body, "\"tool_use\"") &&
+               has(a.body, R"("input":{"a":1})") && has(a.body, R"("input":{"a":2})"),
+           "through messages");
+    const auto call = [](const std::string& id, const std::string& function) { return R"({"id":")" + id + R"(","type":"function","function":{)" + function + "}}"; };
+    const auto result = [](const std::string& id, const std::string& content) { return R"({"role":"tool","tool_call_id":")" + id + R"(","content":)" + content + "}"; };
+    const std::string first = R"({"messages":[{"role":"user","content":"x"})",
+                      then = R"(,{"role":"assistant","content":null,"reasoning_content":"hm","tool_calls":[)" + call("1", one) + "," + call("2", two) + "]}," +
+                             result("1", "\"r1\"") + "," + result("2", "\"r2\"");
+    const std::string p1 = prompt(first + "]" + tools + "}"), p2 = prompt(first + then + "]" + tools + "}");
+    expect(!p1.empty() && p2 == p1 + calls + "[TOOL_RESULTS]r1[/TOOL_RESULTS][TOOL_RESULTS]r2[/TOOL_RESULTS]",
+           "the next prompt is this one, its reply and the results");
+    Json code = Json::object();
+    code["a"] = "CALL = \"[TOOL_CALLS]\"; ARGS = \"[ARGS]\"; a \\ and a \\\" then [TOOL_CALLS]";
+    writes("[THINK]hm[/THINK][TOOL_CALLS]f[ARGS]" + code.dump_py(false) + "</s>");
+    const std::string whole = "\"arguments\":" + Json(code.dump_py(false)).dump();
+    expect(ask(chat("\"x\"", tools)) && has(a.body, whole) && count(a.body, "\"arguments\":") == 1 && has(a.body, thought),
+           "a call whose text quotes the call markers is one call");
+
+    // a forced call: the front writes its opening, after the thinking or, with thinking off, at the prompt's end; the last
+    // line of ids ends with it, and its grammar starts there
+    const auto opened = [&](const std::string& before, const std::string& opening) {
+        const size_t at = got.rfind("GEN "), key = got.find(" gprompt=", at), nl = got.find('\n', at);
+        if (at == std::string::npos || key == std::string::npos || nl == std::string::npos) return false;
+        const size_t from = got.rfind(' ', nl) + 1;
+        const std::string list = got.substr(from, nl - from), tail = "," + ids(before + opening);
+        return list.size() > tail.size() && list.compare(list.size() - tail.size(), std::string::npos, tail) == 0 &&
+               std::stoull(got.substr(key + 9)) == count(list, ",") - count(ids(opening), ",");
+    };
+    const std::string named = tools + R"(,"tool_choice":{"type":"function","function":{"name":"f"}})",
+                      any = R"(,"tool_choice":"required","tools":[{"type":"function","function":{"name":"f"}},{"type":"function","function":{"name":"g"}}])";
+    writes("[THINK]hm[/THINK]hello</s>", "{\"a\": 1}</s>");
+    expect(ask(chat("\"x\"", named)) && opened("[/INST][THINK]hm[/THINK]", "[TOOL_CALLS]f[ARGS]") && has(a.body, one) && has(a.body, thought) && has(a.body, called),
+           "a forced call opens when the thinking is over");
+    writes("{\"a\": 1}</s>");
+    expect(ask(chat("\"x\"", named + "," + off)) && opened("[/INST]", "[TOOL_CALLS]f[ARGS]") && count(got, "GEN") == 1 && has(a.body, one) &&
+               has(a.body, R"("content":null,"tool_calls":[)"),
+           "with thinking off it ends the prompt");
+    writes("g[ARGS]{\"a\": 1}</s>");
+    expect(ask(chat("\"x\"", any + "," + off)) && opened("[/INST]", "[TOOL_CALLS]") && has(a.body, R"("name":"g","arguments":"{\"a\": 1}")") && has(a.body, called),
+           "and of several tools the model names one");
+    writes("hello</s>");
+    expect(ask(chat("\"x\"", tools + ",\"tool_choice\":\"none\"")) && has(got, "\n<s>" + level("high")) && !has(got, "grammar="), "tool_choice none offers no tools");
+
+    // a JSON format: the settings state its schema, whichever API names it
+    const std::string schema = R"("schema":{"type":"object","properties":{"a":{"type":"integer"}}})",
+                      chat_format = R"(,"response_format":{"type":"json_schema","json_schema":{"name":"o",)" + schema + "}}",
+                      messages_format = R"(,"output_config":{"format":{"type":"json_schema",)" + schema + "}}",
+                      settings = R"([MODEL_SETTINGS]{"json_schema": {"type": "object", "properties": {"a": {"type": "integer"}}}, )"
+                                 R"("reasoning_effort": "high"}[/MODEL_SETTINGS])";
+    writes("{\"a\": 1}</s>");
+    const auto stated = [&](const std::string& what, const std::string& bytes) {
+        expect(ask(bytes) && has(got, "\n<s>" + settings + "[INST]x[/INST]\n") && has(got, "\"kind\":\"json_schema\""), "a JSON format's schema is in the prompt: " + what);
+    };
+    stated("chat", chat("\"x\"", chat_format));
+    stated("responses", responses("\"x\"", R"(,"text":{"format":{"type":"json_schema","name":"o",)" + schema + "}}"));
+    stated("messages", messages("\"x\"", ",\"max_tokens\":100" + messages_format));
+    const int64_t read = reply.get("usage") ? reply.get("usage")->get_int("input_tokens", 0) : 0;
+    expect(prompt("{" + x + chat_format + "}") == "<s>" + settings + "[INST]x[/INST]", "and where it is shown");
+    expect(post("/v1/messages/count_tokens", "{" + x + messages_format + "}") && read > 0 && reply.get_int("input_tokens", 0) == read, "and in its count");
+    expect(!post("/apply-template", "{" + x + R"(,"response_format":{"type":"json_schema"}})") && a.status == 400,
+           "a format without its schema is refused where a prompt is shown");
+    expect(!post("/v1/messages/count_tokens", "{" + x + R"(,"output_config":{"format":{"type":"json_schema"}}})") && a.status == 400 &&
+               has(a.body, "output_config.format"),
+           "and where one is counted");
+
+    // thinking the front closes stays closed: the model, which opens its own, may not write [THINK] again
+    const std::string ban = ids("[THINK]") + ":-100 ", closed = R"("content":"hello","reasoning_content":"hm")";
+    writes("[THINK]hmhm[/THINK]no</s>", "hello</s>");
+    expect(ask(chat("\"x\"", ",\"reasoning_budget_tokens\":3,\"logit_bias\":{\"5\":-1}")) && has(got, " logit_bias=5:-1 ") && has(got, " logit_bias=5:-1," + ban) &&
+               has(got, "," + ids("[/INST][THINK]hm[/THINK]") + "\n") && has(a.body, closed),
+           "at the end of its budget the thinking is closed for good");
+    writes("[THINK]hm</s>", "hello</s>");
+    expect(ask(chat("\"x\"")) && has(got, " logit_bias=" + ban) && has(a.body, closed), "and where the model ends inside it");
+
+    // pictures: a marker for each of a picture's rows, where the prompt has the picture; text and then its one picture is
+    // read picture first
+    const std::string image = R"({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}})", rows = "[IMG][IMG][IMG][IMG]",
+                      picture = R"([{"type":"text","text":"see [IMG]"},)" + image + "]";
+    writes("hello</s>");
+    const auto pictured = [&](const std::string& what, const std::string& bytes, const std::string& line) {
+        expect(ask(bytes) && has(got, "GENI ") && has(got, "," + line + "\n"), what);
+    };
+    pictured("a picture stands before its text, whose own marker is text", chat(picture),
+             ids("[/MODEL_SETTINGS][INST]" + rows + "see [IMG][/INST]", {{43, 52}}));
+    pictured("several keep their places", chat("[" + image + R"(,{"type":"text","text":"and"},)" + image + "," + image + "]"),
+             ids("[/MODEL_SETTINGS][INST]" + rows + "and" + rows + rows + "[/INST]"));
+    pictured("and so does one in a tool's result",
+             request("POST", "/v1/chat/completions",
+                     first + R"(,{"role":"assistant","content":"","tool_calls":[)" + call("1", one) + "]}," + result("1", "[" + image + "]") + "]" + tools + "}"),
+             ids("[TOOL_CALLS]f[ARGS]{\"a\": 1}</s>[TOOL_RESULTS]" + rows + "[/TOOL_RESULTS]"));
+
+    const std::string no_place = "a system prompt cannot hold an image",
+                      in_system = R"({"messages":[{"role":"system","content":[{"type":"text","text":"S"},)" + image + R"(]},{"role":"user","content":"x"}]})";
+    expect(prompt(in_system) == "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT]" + level("high") + "[INST]x[/INST]", "a system prompt is shown without its picture");
+    talk.refused("and not answered with one: chat", request("POST", "/v1/chat/completions", in_system), no_place);
+    talk.refused("messages", messages(kX, R"(,"max_tokens":10,"system":[{"type":"image","source":{"type":"base64","data":"iVBORw0KGgo="}}])"), no_place);
+    talk.refused("responses", responses(R"([{"role":"system","content":[{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}]},)"
+                                        R"({"role":"user","content":"x"}])"), no_place);
+    odd_numbers(talk);
+    tool_schemas(talk);
+    reply_ends(talk);
+    caps(talk, picture);
+    responses_items(talk);
+
+    writes("hello</s>");
+    expect(post("/v1/completions", R"({"prompt":"a[INST]"})") && has(got, "\na[INST]\n") && has(a.body, "\"text\":\"hello\""), "a raw prompt goes as it is");
+    expect(ask(request("GET", "/props")) && has(a.body, "\"chat_template\":\"mistral5 encoder") &&
+               has(a.body, R"("supports_tool_calls":true,"supports_parallel_tool_calls":true,"supports_reasoning_effort":true,)"
+                           R"("supports_system_role":true,"supports_preserve_reasoning":true)"),
+           "/props says what the family can do");
+    cfg.engine_args.clear();
+    cfg.engine_log = dir.path("engine3.log");   // the first front's engine holds the other
+    cfg.reasoning_effort = "none";
+    const Running blind(cfg);
+    Talk dark{blind, script};
+    // (named before the picture is read, so for one that could not be read too)
+    const std::string no_vision = "without image input (--vision)", url = "\"https://example.com/a.png\"",
+                      source = R"([{"type":"image","source":{"type":"url","url":)" + url + "}}]";
+    dark.refused("without --vision a picture is refused: chat", chat(picture), no_vision);
+    dark.refused("one elsewhere", chat(R"([{"type":"image_url","image_url":{"url":)" + url + "}}]"), no_vision);
+    dark.refused("messages", messages(source, ",\"max_tokens\":10"), no_vision);
+    dark.refused("their count", request("POST", "/v1/messages/count_tokens", R"({"messages":[{"role":"user","content":)" + source + "}]}"), no_vision);
+    dark.refused("responses", responses(R"([{"role":"user","content":[{"type":"input_image","image_url":)" + url + "}]}]"), no_vision);
+    dark.ask(request("POST", "/apply-template", "{" + x + "}"));
+    dark.expect(has(dark.a.body, "\\\"reasoning_effort\\\": \\\"low\\\""), "a request that names no level takes the server's");
 }
 
 // a server that ends without its destructors, as one that crashed: its folder of images stays
@@ -465,6 +867,7 @@ int main(int argc, char** argv) {
             const Running front(with_engine(dir, pack, engine));
             terminal(front, script);
             quoted_markup(front, script);
+            big_numbers(front);
             asleep(front, script);
             queued(front, script);
             unread_parts(front);
@@ -472,6 +875,7 @@ int main(int argc, char** argv) {
         controls(dir, pack, engine, script);
         too_long(dir, pack, engine, script);
         image_files(dir, engine, script, temp);
+        mistral5(dir, engine, script);
     }
     ended_servers(dir);
     std::printf("%d failed\n", basalt::test::fails);

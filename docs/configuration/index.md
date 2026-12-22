@@ -109,6 +109,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `thinking-loop-tokens` | entry or engine | integer | `256` | End thinking when one token repeats this many times in a row; `0` turns it off. |
 | `thinking-max-codeblocks` | entry or engine | integer | `0` | End thinking once it completes this many fenced code blocks (` ``` `); `0` turns it off (e.g. `6` to `8`). |
 | `answer-room` | entry or engine | `auto` or integer | `auto` | Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking). |
+| `recall-tokens` | entry or engine | integer | `1024` | With `kv-window`: tokens of earlier pages, found by the words of a user message, that are read again in front of it; `0` turns it off. See [recall](../design/recall.md). |
 | `config` | command line | path | none | The config file. Command line only. |
 | `totals-file` | server | path, `none` or `off` | `<config>.totals.json` next to the config; with several models `<config>.totals.<model>.json` (the model's name lowercased, letters, digits and dots) | File that keeps the request and token counts across restarts. `none` or `off`: not kept. With no config file and no `totals-file`, the counts are not kept either. |
 | `totals-reset` | server | switch | off | Start the totals fresh: the current file moves to `.prev.json`. |

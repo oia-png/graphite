@@ -4,18 +4,12 @@
 // comes with the data's byte spans, which the engine tokenizes as plain text (GENT plain=a:b).
 #pragma once
 
+#include "basalt/front/dialect.hpp"
 #include "basalt/front/json.hpp"
 
 #include <string>
-#include <utility>
-#include <vector>
 
 namespace basalt::front {
-
-struct Rendered {
-    std::string text;
-    std::vector<std::pair<size_t, size_t>> plain;   ///< byte spans of data
-};
 
 /// messages: the template messages (serve/frontend.py openai_to_messages); tools: null or a list; enable_thinking: null
 /// or a bool; reasoning_effort: empty or one of xhigh, high, low, off; preserve_thinking: false drops the reasoning of

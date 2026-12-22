@@ -3,6 +3,7 @@
 #include "basalt/front/json.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 
@@ -49,6 +50,17 @@ int main() {
     expect("float 3.141592653589793", round("3.141592653589793", true, false), "3.141592653589793");
     expect("int big", round("12345678901234", true, false), "12345678901234");
     expect("int as float", round("1e2", true, false), "100.0");
+    // whole numbers past int64 keep their digits, as Python's int does
+    for (const char* n : {"[9223372036854775807, 9223372036854775808]", "[-9223372036854775808, -9223372036854775809]", "123456789012345678901234567890"})
+        expect("int past int64", round(n, true, false), n);
+    {
+        const Json a = Json::integer("18446744073709551615"), same = a, less = Json::integer("18446744073709551614");
+        expect("int past int64, read", a.is_int() && a.as_int() == INT64_MAX && a.as_number() == 18446744073709551615.0 ? "near" : "far", "near");
+        expect("int past int64, compared", a == same && a == Json(18446744073709551615.0) && a != less && a != Json(INT64_MAX) ? "apart" : "alike", "apart");
+    }
+    // past a double's range on either side, and what is no number: as Python reads and writes them
+    expect("float past a double", round("[1e-400, -1e-400, 2e-324, 5e-324, 1e400, -1e400]", true, false), "[0.0, -0.0, 0.0, 5e-324, Infinity, -Infinity]");
+    expect("no number", round("[NaN, Infinity, -Infinity]", true, false), "[NaN, Infinity, -Infinity]");
     // strings: escapes, unicode both ways, surrogate pairs
     expect("escapes", round(R"("a\"b\\c\n\t\u0001/")", true, false), R"("a\"b\\c\n\t\u0001/")");
     expect("unicode utf8", round(R"("\u00e9\u4e2d")", true, false), "\"\xC3\xA9\xE4\xB8\xAD\"");
@@ -98,7 +110,8 @@ int main() {
         expect("built", o.dump(), R"({"model":"x","n":2,"arr":[1.5,null]})");
     }
     // strictness
-    const char* bad[] = {"", "{", "[1,]", "{\"a\":1,}", "01", "1.", ".5", "+1", "\"a", "\"\t\"", "nul", "[1] 2", "{'a':1}", "\"\\x\""};
+    const char* bad[] = {"", "{", "[1,]", "{\"a\":1,}", "01", "1.", ".5", "+1", "\"a", "\"\t\"", "nul", "[1] 2", "{'a':1}", "\"\\x\"",
+                         "nan", "-NaN", "Inf", "+Infinity", "-", "-Infinit", "NaN1"};
     int rejected = 0;
     for (const char* b : bad) rejected += rejects(b) ? 1 : 0;
     expect("rejects bad input", std::to_string(rejected), std::to_string(sizeof bad / sizeof bad[0]));

@@ -210,7 +210,11 @@ Value from_json(const Json& j) {
     switch (j.type()) {
     case Json::Type::Null: return Value::none();
     case Json::Type::Bool: return Value::boolean(j.as_bool());
-    case Json::Type::Int: return Value::integer(j.as_int());
+    case Json::Type::Int: {
+        Value v = Value::integer(j.as_int());
+        v.s = j.str();   // the digits of one past int64
+        return v;
+    }
     case Json::Type::Float: return Value::number(j.as_number());
     case Json::Type::String: return Value::str(j.str());
     case Json::Type::Array: {
@@ -232,7 +236,7 @@ Json to_json(const Value& v) {
     case Value::K::Undef:
     case Value::K::None: return Json();
     case Value::K::Bool: return Json(v.b);
-    case Value::K::Int: return Json(v.i);
+    case Value::K::Int: return v.s.empty() ? Json(v.i) : Json::integer(v.s);
     case Value::K::Float: return Json(v.d);
     case Value::K::Str: return Json(v.s);
     case Value::K::List: {
@@ -278,7 +282,7 @@ std::string str_of(const Value& v) {
     case Value::K::Undef: return "";
     case Value::K::None: return "None";
     case Value::K::Bool: return v.b ? "True" : "False";
-    case Value::K::Int: return std::to_string(v.i);
+    case Value::K::Int: return v.s.empty() ? std::to_string(v.i) : v.s;
     case Value::K::Float: return py_str_float(v.d);
     case Value::K::Str: return v.s;
     case Value::K::Fn: return "<function>";
@@ -352,7 +356,7 @@ std::string type_name(const Value& v) {
 
 bool equal(const Value& a, const Value& b) {
     if (a.numeric() && b.numeric()) {
-        if (a.k != Value::K::Float && b.k != Value::K::Float) return a.inum() == b.inum();
+        if (a.k != Value::K::Float && b.k != Value::K::Float) return a.inum() == b.inum() && a.s == b.s;
         return a.num() == b.num();
     }
     if (a.k != b.k) return false;

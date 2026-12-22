@@ -11,8 +11,37 @@
 using basalt::front::Vocab;
 using basalt::test::check;
 
+namespace {
+
+// Mistral 5's vocabulary: its own rule for the pieces, and control tokens that a message may spell without writing them
+void mistral5(const basalt::test::Scratch& dir) {
+    for (const char* name : {"mistral5", "tekken"}) {
+        const std::string pack = basalt::test::tiny_pack(dir, "qwen3", name);
+        Vocab v;
+        std::string err;
+        if (pack.empty() || !v.load_pack(pack, err)) return check(false, std::string("the vocabulary loads: ") + name, err);
+        const auto pieces = [&](const std::string& text, const std::vector<std::pair<size_t, size_t>>& plain) {
+            std::vector<int32_t> ids;
+            std::string out;
+            if (!v.encode_spans(text, plain, ids, err)) return err;
+            for (const int32_t id : ids) out += v.bytes(id) + "|";
+            return out;
+        };
+        std::string got = pieces("2026 1026", {});
+        check(got == "2|026| |1|026|", std::string("digits go in threes from the end of their run: ") + name, got);
+        got = pieces("[INST]a[INST]</s>[/INST]", {{6, 17}});
+        check(got == "[INST]|a|[|I|N|S|T|]|<|/|s|>|[/INST]|", "a control token inside data is text, outside it is the token", got);
+        std::vector<int32_t> ids;
+        check(v.encode("[THINK]", false, ids, err) && ids.size() == 7 && v.encode("[THINK]", true, ids, err) && ids.size() == 1,
+              "read as a token only when asked to");
+    }
+}
+
+}  // namespace
+
 int main() {
     const basalt::test::Scratch dir("front-tokens-test");
+    mistral5(dir);
     const std::string pack = basalt::test::tiny_pack(dir);
     if (pack.empty()) return 1;
     Vocab one, shared;   // `shared` has encoded nothing when the threads start: its memo and scratch are empty

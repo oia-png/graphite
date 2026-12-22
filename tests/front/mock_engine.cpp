@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
         std::ofstream(record, std::ios::binary | std::ios::app) << (own_terminal() ? "a terminal of its own\n" : "the server's terminal\n");
     if (script.get_string("slow") == "start") std::this_thread::sleep_for(std::chrono::seconds(2));
     std::vector<int32_t> eos;
-    for (const char* t : {"<|im_end|>", "<|eot_id|>", "<|endoftext|>"}) {
+    for (const char* t : {"<|im_end|>", "<|eot_id|>", "<|endoftext|>", "</s>"}) {
         std::vector<int32_t> ids;
         if (vocab.encode(t, true, ids, err) && ids.size() == 1) eos.push_back(ids[0]);
     }

@@ -38,7 +38,7 @@ server down and the engine needs no change. Code under `src/front/` (headers `in
 | `http` | sockets (Winsock / BSD), a thread a connection, HTTP/1.1 with keep-alive for plain answers, bodies by length or chunks with a size cap, SSE, a client-gone probe |
 | `jinja` | a Jinja2 interpreter for chat templates over `json` values: the statements, filters, tests and methods the shipped and GGUF templates use (list below), sandboxed (no attribute access beyond data) |
 | `engine_client` | spawn and supervise an engine, READY/INFO, the stdout pump, GENT/GEN with the sampling keys, T/P/PP/RESUME/DONE/ERR, STOP, QUIT, restarts; batch slots later |
-| `dialect` | per model family: prompt rendering (a template, or a hand-written encoder for Qwen4), the output parser (reasoning, content, tool calls), stop texts, thinking controls |
+| `dialect` | per model family: prompt rendering (a template, or a hand-written encoder for Qwen4 and Mistral 5), the output parser (reasoning, content, tool calls), stop texts, thinking controls |
 | `service` | the run loop: render, generate, detokenize (UTF-8 safe), parse, stop strings, budgets, accounting |
 | `api_*` | OpenAI chat and completions, Anthropic messages, Responses, the llama.cpp routes, models/health/metrics |
 | `server` | config v2, flags, routing, auth, the router (one model loaded at a time), the stats page's feeds, static files |
@@ -91,7 +91,7 @@ In C++ now:
 | HTTP, JSON, Jinja2 | done; a request is judged by its head (Host, API key, route, Origin) before its body is read; limits: 256 MiB a body, 4 Mi JSON values, 512 connections, 30 s for a head, 10 min for a body; `/apply-template` byte-equal to the Python front on Qwen3-8B (9/9), the plain routes equal (33/33) |
 | Lifecycle | the model loads in the background; `POST /unload` (QUIT: the engine writes what it holds), `/load`, auto-load on the next request; `/health`, `/v1/models` (status, n_ctx, modalities), `/slots`, `/props`, `/v1/status` (the engine's state and counters) |
 | Config | the API key from the command line or the first line of a file (a key asked for and not there stops the start), model options, engine words, sampling defaults (the model's general.sampling.* under the config's), the conversation folder, GGUF companion packs made natively (byte-equal to the Python tool's) |
-| Prompts | the decoder family's templates, Qwen4's encoder; text in messages and tools that spells a special token stays text; what every request goes through: tool results in call order, late system messages as user, tools in their first-seen order, tool and call checks |
+| Prompts | the decoder family's templates, the encoders of Qwen4 and Mistral 5; text in messages and tools that spells a special token stays text; what every request goes through: tool results in call order, late system messages as user, tools in their first-seen order, tool and call checks |
 | Chat run | one run for every API: passes over one reply, the thinking budget and its wrap-up, a thinking loop ended, an end inside the thinking closed, forced calls (`tool_choice`), the grammar (tools, JSON formats), stop strings, logprobs by channel, `logit_bias`, images (the engine's encoder), the reply started once the prompt is counted |
 | APIs | `/v1/chat/completions`, `/v1/completions`, `/v1/messages` (+ `count_tokens`), `/v1/responses`, `/tokenize`, `/detokenize` |
 

@@ -18,6 +18,12 @@ struct ToolCall {
     Json arguments = Json::object();
 };
 
+/// A rendered prompt: its text and the byte spans of it that are data, in which a special token's text stays text.
+struct Rendered {
+    std::string text;
+    std::vector<std::pair<size_t, size_t>> plain;
+};
+
 struct Event {
     enum class Kind { Reasoning, Content, ToolStart, ToolArgs, ToolCall } kind = Kind::Content;
     std::string text;
