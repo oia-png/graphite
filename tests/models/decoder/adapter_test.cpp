@@ -1,13 +1,20 @@
 // The Llama-like decoders' adapter without a GPU: a draft model is taken only with the target's vocabulary, all of it
-// compared.
+// compared, and a far tier is refused beside several slots.
 #include "models/decoder/draft_vocab.hpp"
 
+#include "basalt/model/adapter.hpp"
+#include "basalt/program/options.hpp"
 #include "gguf_fixture.hpp"
 
 #include <cstdio>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
+
+namespace basalt::models::qwen3 {
+std::unique_ptr<model::ModelAdapter> make_adapter();
+}
 
 namespace {
 int fails = 0;
@@ -45,6 +52,17 @@ int main() {
         fixture::write(dir / "none.gguf", {fixture::str("general.architecture", "qwen3")}, {{"x", {32}, 0, 1}});
         const GgufFile none((dir / "none.gguf").string());
         check(!draft_vocab_refusal(none, target).empty() && !draft_vocab_refusal(target, none).empty(), "a file without a vocabulary is refused");
+    }
+    {
+        const auto a = basalt::models::qwen3::make_adapter();
+        const auto code = [&](int window, int running) {
+            const auto o = a->make_options();
+            o->kv_window = window;
+            o->max_running = running;
+            return a->finish_flags(*o).value_or(0);
+        };
+        check(code(4096, 0) == 0 && code(4096, 1) == 0 && code(0, 4) == 0, "a far tier alone and several slots alone start");
+        check(code(4096, 2) == 2, "a far tier with two slots is refused");
     }
     std::error_code ec;
     fs::remove_all(dir, ec);

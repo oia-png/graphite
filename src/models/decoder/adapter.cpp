@@ -178,7 +178,8 @@ public:
         if (!dense::attach_drafter(*model_, err)) return {model::Status::Error, err};
         const unsigned long long free_ready = free_mib();
         const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 0) << 20;
-        const int slots = draft_ ? 1 : std::max(req.sessions, 1);   // a draft model: one slot (its sessions keep their own cells)
+        // a draft model: one slot (its sessions keep their own cells); the far tier: one conversation (finish_flags)
+        const int slots = draft_ || req.kv_window > 0 ? 1 : std::max(req.sessions, 1);
         for (int i = 0; i < slots; ++i) {
             // with the KV pool a slot costs nothing idle: the slots past the first are made while the pool still holds
             // one conversation of the whole context (running slots are admitted by its pages)
@@ -759,6 +760,12 @@ public:
         if (const auto code = model::check_rope_flags(o.rope, "basalt decoder")) return code;
         if (o.spec_given && (o.spec < 0 || o.spec > kMaxWindow)) {
             basalt::log::error("basalt decoder", "--spec %d: 0 (off) to %d", o.spec, kMaxWindow);
+            return 2;
+        }
+        // the far tier holds one conversation, and the batched windows read no coded page
+        if (o.kv_window > 0 && o.max_running > 1) {
+            basalt::log::error("basalt decoder", "--kv-window keeps one conversation at a time: --max-running %d does not run with "
+                               "it (leave --max-running out, or --kv-window)", o.max_running);
             return 2;
         }
         o.spec = planned_spec(o);

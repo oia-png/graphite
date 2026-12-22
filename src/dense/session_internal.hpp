@@ -86,7 +86,8 @@ protected:
     // session's stream, each session draws from its own logits
 
     const char* batch_name() const override { return m_.o.arch.c_str(); }
-    bool batch_ready() const override { return max_window() <= kernels::kDecMaxT; }
+    // the batch windows read no coded page: sessions with a far tier run their windows in turn
+    bool batch_ready() const override { return max_window() <= kernels::kDecMaxT && !st_.far; }
     int64_t batch_context() const override { return m_.o.max_context; }
     model::BatchShared& batch_shared() override { return m_.batch; }
     cudaStream_t batch_stream() const override { return st_.stream; }
