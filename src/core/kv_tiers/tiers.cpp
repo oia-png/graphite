@@ -160,8 +160,8 @@ struct Tiers::State {
         return L.ring.coldest(std::max<int64_t>(1, zone), arch_hi, &L.heat.heat(), keep, k);
     }
     bool bring_back(Layer& L, std::vector<int32_t>& blocks, std::string& err);
-    bool place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo, int64_t b_hi, const Drain& drain, bool& synced,
-               std::string& err);
+    bool place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo, int64_t b_hi, int64_t b_keep, const Drain& drain,
+               bool& synced, std::string& err);
     bool search_parts();
     bool keep_part(int64_t first, int64_t end_b, int64_t& id, std::string& why);
     bool keep_current(const std::vector<Layer*>& Ls, int64_t cells, const Drain& drain, std::string& err);
@@ -479,9 +479,10 @@ bool Tiers::State::bring_back(Layer& L, std::vector<int32_t>& blocks, std::strin
 }
 
 // slots for blocks [b_lo, b_hi) in every layer: the window's blocks older than lo - window go to the archive first,
-// then the coldest archived blocks give their slots up; a chunk larger than the margin archives more of the window
-bool Tiers::State::place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo, int64_t b_hi, const Drain& drain,
-                         bool& synced, std::string& err) {
+// then the coldest archived blocks give their slots up; a chunk larger than the margin archives more of the window.
+// Nothing from block b_keep on is archived: no layer has written it yet (a group of chunks prepared before its layers)
+bool Tiers::State::place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo, int64_t b_hi, int64_t b_keep,
+                         const Drain& drain, bool& synced, std::string& err) {
     bool short_any = false;
     for (Layer* L : Ls) short_any |= L->ring.free_pages() < L->ring.missing(b_lo, b_hi);
     if (short_any) {
@@ -489,7 +490,7 @@ bool Tiers::State::place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo
             if (!drain(err)) return false;
             synced = true;
         }
-        const int64_t lo_b = lo / page;
+        const int64_t lo_b = std::min(lo / page, b_keep);
         const int64_t boundary = std::min(lo_b, std::max<int64_t>(0, lo - window) / page);
         if (!archive_to(boundary, err)) return false;
         int64_t extra = 0;
@@ -513,7 +514,7 @@ bool Tiers::State::place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo
         }
         if (L->ring.free_pages() < need) {
             err = "K/V archive: the ring of " + std::to_string(ring) + " slots cannot hold " + std::to_string(need) +
-                  " more blocks";
+                  " more blocks" + (b_keep < b_lo ? " (a group of prompt chunks that no layer has written yet)" : "");
             return false;
         }
         for (int64_t b = b_lo; b < b_hi; ++b)
@@ -671,6 +672,10 @@ void Tiers::configure(const Config& c) {
 
 bool Tiers::on() const { return s_->window > 0; }
 int64_t Tiers::ring_slots() const { return s_->ring; }
+int64_t Tiers::read_chunk_max() const { return kMarginCells; }
+bool Tiers::read_group_fits(int64_t chunk, int64_t group) const {
+    return chunk <= kMarginCells && (group - 1) * chunk <= s_->window;
+}
 int64_t Tiers::magnifier_blocks() const { return s_->magnifier; }
 int64_t Tiers::archived() const { return s_->arch_hi; }
 
@@ -810,7 +815,8 @@ void Tiers::remove_layer(int layer) {
     a.layers[(size_t) layer].reset();
 }
 
-bool Tiers::prepare(const std::vector<int>& layers, int64_t lo, int64_t hi, const Drain& drain, std::string& err) {
+bool Tiers::prepare(const std::vector<int>& layers, int64_t lo, int64_t hi, const Drain& drain, std::string& err,
+                    int64_t unwritten) {
     State& a = *s_;
     if (!on() || hi <= lo) return true;
     const auto t0 = std::chrono::steady_clock::now();
@@ -877,7 +883,8 @@ bool Tiers::prepare(const std::vector<int>& layers, int64_t lo, int64_t hi, cons
         a.disk_hi = std::max(a.arch_hi, std::min(a.disk_hi, b_lo));
         a.drop_packed_from(a.disk_hi);
     }
-    if (!a.place(Ls, lo, b_lo, b_hi, drain, synced, err)) return false;
+    const int64_t b_keep = unwritten >= 0 && unwritten < lo ? unwritten / a.page : b_lo;
+    if (!a.place(Ls, lo, b_lo, b_hi, b_keep, drain, synced, err)) return false;
     for (Layer* L : Ls)
         if (!a.upload(*L, err)) return false;
     a.end = hi;
@@ -905,7 +912,7 @@ bool Tiers::ensure(const std::vector<int>& layers, int64_t hi, const Drain& drai
     const int64_t n_blocks = Ls[0]->blocks, lo = a.end, to = hi + kAheadCells;
     const int64_t b_lo = std::min(lo / a.page, n_blocks), b_hi = std::min((to + a.page - 1) / a.page, n_blocks);
     bool synced = false;
-    if (!a.place(Ls, lo, b_lo, b_hi, drain, synced, err)) return false;
+    if (!a.place(Ls, lo, b_lo, b_hi, b_lo, drain, synced, err)) return false;
     for (Layer* L : Ls)
         if (!a.upload(*L, err)) return false;
     a.end = to;

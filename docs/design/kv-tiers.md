@@ -65,8 +65,12 @@ Built (step 2):
 - **QSA attention** (`qsa_decode_attn*`, the `qsa_dec_attn` bodies, the prompt kernels, `kv_gather*`): unchanged, they
   read the table as their page table and meet no hidden block while a query sees more cells than one selection
   (`--kv-window` at least a selection plus a block, checked at start). The decode kernels mask a negative entry anyway
-  (upstream's streaming rule: no read, weight 0); the prompt kernels do not, so a layered group of chunks longer than
-  the ring's margin, which can archive and give up the first chunk's window, is the case to bound next.
+  (upstream's streaming rule: no read, weight 0); the prompt kernels do not. A read prepares a chunk's blocks before
+  its layers run, and a layered read prepares a whole group of chunks first, so under the tiers a chunk is at most the
+  ring's margin and a group at most one window past its first chunk (Tiers::read_chunk_max, read_group_fits): each
+  chunk's window then starts at or below the group's first position. Tiers::prepare takes that first position and
+  never archives or gives up a block from it on; a plan that breaks the bound is refused instead of archiving blocks
+  no layer has written.
 - **Codecs**: `src/kernels/cuda/kvtc.cu` (moved from qwen4exp) reads NVFP4 pages in fp32 and writes them with the NVFP4
   writer's rules; `src/kernels/cuda/kv_pages.cu` copies exact records.
 

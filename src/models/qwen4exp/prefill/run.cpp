@@ -147,12 +147,13 @@ bool Prefill::Run::execute_layered() {
             m.steps_dev = c.own_steps;
             core::progress_at("reading the prompt (batched): preparing the chunk from token", c.p0);
             ++owner.stats_.chunks;
+            // the K/V tiers: no layer has written the group yet, so nothing from its first position on is archived
             if (core::qsa_tiers::on() &&
                 !core::qsa_tiers::prepare(ss, c.p0, c.p0 + c.T, [this](std::string& e) {
                     if (cudaStreamSynchronize((cudaStream_t) m.cs) == cudaSuccess) return true;
                     e = std::string("K/V archive: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
-                }, err))
+                }, err, group[0]->p0))
                 return false;
             if (!c.inputs()) return false;
             if (!rows_out(c)) return copy_failed();

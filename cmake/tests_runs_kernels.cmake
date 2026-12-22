@@ -680,6 +680,13 @@ add_executable(kvtc_gram_parity tests/kernels/kvtc_gram_parity.cpp)
 target_include_directories(kvtc_gram_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kvtc_gram_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kvtc_gram_parity COMMAND kvtc_gram_parity)
+# the K/V tiers with a layered prompt read: no block of a group of chunks is archived before its layers write it; a
+# group too long is refused (exact records, one layer of byte slots)
+add_executable(kv_tiers_group_test tests/core/kv_tiers/tiers_group_test.cpp)
+target_include_directories(kv_tiers_group_test PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_tiers_group_test PRIVATE kv_tiers ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_tiers_group_test COMMAND kv_tiers_group_test)
+set_tests_properties(kv_tiers_group_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 # decode attention over packed cells (KVTC records read in place) against fp64 on the CPU, with a calibration file
 # (-DBASALT_KVTC_CALIBRATION=FILE; skipped without one)
 add_executable(kvtc_attn_parity tests/kernels/kvtc_attn_parity.cpp)

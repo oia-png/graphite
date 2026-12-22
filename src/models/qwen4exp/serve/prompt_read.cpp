@@ -2,6 +2,7 @@
 // memory of its own, and gives them back.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/decode/kv_tiers.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "prompt_read.hpp"
 #include "slot_read.hpp"
@@ -338,6 +339,9 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     // `auto:N` and a fixed N keep the operator's number.  (Chunking changes the GEMM tiles and so the rounding of
     // a prompt's K/V; the answers can differ from another chunking by greedy near-ties.)
     int64_t cap = rt_.read_cap();
+    // the K/V tiers: a chunk's blocks all hold ring slots before its layers run, beside a whole window
+    const bool tiers_on = basalt::core::qsa_tiers::on();
+    if (tiers_on) cap = std::min(cap, basalt::core::qsa_tiers::read_chunk_max());
     // Loan limits beside decoding slots: the loan stays within kLendCapDecoding slots (they keep their experts in
     // the cache) and takes only slots whose expert has a RAM copy (a lent slot is refilled from RAM, never read
     // from the file, while the slots decode).  A read that runs alone, on an idle engine or while the slots wait
@@ -392,6 +396,8 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         for (int64_t c = only > 0 ? std::min(only, want_full) : want_full; c >= 2048; c = only > 0 ? 0 : c / 2 / 256 * 256) {
             const int64_t chunks = (tokens + c - 1) / c;
             for (int gs = (int) std::min<int64_t>(chunks, 64); gs >= 2; --gs) {   // the largest group that fits
+                // under the K/V tiers a group is prepared whole before its layers run: none of it may be archived
+                if (tiers_on && !basalt::core::qsa_tiers::read_group_fits(c, gs)) continue;
                 basalt::prefill::Prefill::set_group(gs);
                 if (rt_.part_slots(p0, c) > room) continue;
                 const int64_t passes = (chunks + gs - 1) / gs;

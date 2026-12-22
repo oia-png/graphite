@@ -134,9 +134,13 @@ void release(QsaState& st) {
     st.tier_blocks = nullptr;
 }
 
-bool prepare(SessionState& s, int64_t lo, int64_t hi, const kv_tiers::Drain& drain, std::string& err) {
-    return tiers().prepare(layers_of(s), lo, hi, drain, err);
+bool prepare(SessionState& s, int64_t lo, int64_t hi, const kv_tiers::Drain& drain, std::string& err,
+             int64_t unwritten) {
+    return tiers().prepare(layers_of(s), lo, hi, drain, err, unwritten);
 }
+
+int64_t read_chunk_max() { return tiers().read_chunk_max(); }
+bool read_group_fits(int64_t chunk, int64_t group) { return tiers().read_group_fits(chunk, group); }
 
 bool ensure(SessionState& s, int64_t hi, const kv_tiers::Drain& drain, std::string& err) {
     return tiers().ensure(layers_of(s), hi, drain, err);
