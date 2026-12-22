@@ -34,8 +34,9 @@ int64_t ring_blocks();
 /// chunk's selection of a layer, before its attention; prompt_union_end after the attention.
 bool prompt_reads_packed();
 bool prompt_union(const QsaState& st, const int32_t* ids, const int32_t* steps, int64_t rows, int64_t cap, void* stream,
-                  bool& reselect, std::string& err);
+                  bool or_hide, bool& fits, bool& reselect, std::string& err);
 void prompt_union_end(const QsaState& st, void* stream);
+void prompt_union_chunk(int64_t groups);
 
 /// qsa_state_init, for a layer whose pools live in the ring (the pool arrays: base, bytes a page): the layer joins the
 /// tiers and the selection reads its block table (st.tier_blocks).

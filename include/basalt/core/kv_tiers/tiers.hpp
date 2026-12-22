@@ -119,15 +119,19 @@ public:
     /// Blocks [0, archived()) are in the archive.
     int64_t archived() const;
 
-    /// The prompt path of a layer that reads packed blocks (LayerSpec::prompt_packed), after a chunk's selection
-    /// (ids [rows][cap], steps [rows][step_stride] on the card): the packed blocks the rows chose are decoded into the
-    /// layer's reserved slots as the magnifier restores a block, and their entries point there until
-    /// prompt_union_end(). More than `slots` (at most union_slots(); 0: none can be decoded now) chosen: the most chosen
-    /// are decoded, every other packed block is hidden for the chunk, and `reselect` says the selection must run again.
+    /// The prompt path of a layer that reads packed blocks (LayerSpec::prompt_packed), after the selection of a group of
+    /// a chunk's rows (ids [rows][cap], steps [rows][step_stride] on the card): the packed blocks the rows chose are
+    /// decoded into the layer's reserved slots as the magnifier restores a block, and their entries point there until
+    /// prompt_union_end() (fits). More than `slots` (at most union_slots(); 0: none can be decoded now) chosen: with
+    /// `or_hide` false nothing changes (fits false: a smaller group may fit); with it the most chosen are decoded, every
+    /// other packed block is hidden until prompt_union_end(), and `reselect` says the group's selection must run again.
     bool prompt_union(int layer, const int32_t* ids, const int32_t* steps, int64_t rows, int64_t cap, int step_stride,
-                      int width_at, int nkv_at, int64_t slots, void* stream, bool& reselect, std::string& err);
-    /// After the chunk's attention of that layer: its entries back as they were (on `stream`).
+                      int width_at, int nkv_at, int64_t slots, void* stream, bool or_hide, bool& fits, bool& reselect,
+                      std::string& err);
+    /// After the group's attention of that layer: its entries back as they were (on `stream`).
     void prompt_union_end(int layer, void* stream);
+    /// A layer's chunk read in `groups` row groups (for the log line at the next prepare).
+    void prompt_union_chunk(int64_t groups);
 
     /// The MEMORY mode's pool that decode attention reads (pool null: the mode is off): the records, their size, the
     /// codec's tables and the blocks of a layer's table.

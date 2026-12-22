@@ -89,7 +89,7 @@ int64_t ring_blocks() { return tiers().ring_blocks(); }
 bool prompt_reads_packed() { return tiers().prompt_reads_packed(); }
 
 bool prompt_union(const QsaState& st, const int32_t* ids, const int32_t* steps, int64_t rows, int64_t cap, void* stream,
-                  bool& reselect, std::string& err) {
+                  bool or_hide, bool& fits, bool& reselect, std::string& err) {
     // the reserved slots are the ring's last ones: decoded into only when the ring's arena reaches them (a context
     // shorter than the ring has fewer pages) and every slot of it is backed; else the chunk hides its packed blocks
     const KvArena* ring = st.kv_group;
@@ -97,10 +97,12 @@ bool prompt_union(const QsaState& st, const int32_t* ids, const int32_t* steps, 
                       ring->max_cells() / ring->page_cells() >= tiers().ring_slots() && ring->cells() >= ring->max_cells();
     const int64_t slots = room ? tiers().union_slots() : 0;
     return tiers().prompt_union(st.tier_layer, ids, steps, rows, cap, basalt::kernels::kStepCount,
-                                basalt::kernels::kStepWidth, basalt::kernels::kStepNKv, slots, stream, reselect, err);
+                                basalt::kernels::kStepWidth, basalt::kernels::kStepNKv, slots, stream, or_hide, fits,
+                                reselect, err);
 }
 
 void prompt_union_end(const QsaState& st, void* stream) { tiers().prompt_union_end(st.tier_layer, stream); }
+void prompt_union_chunk(int64_t groups) { tiers().prompt_union_chunk(groups); }
 
 bool attach(QsaState& st, const std::vector<std::pair<uint8_t*, uint64_t>>& arrays, int64_t pages,
             const basalt::kernels::QsaShapes& s, std::string& err) {
