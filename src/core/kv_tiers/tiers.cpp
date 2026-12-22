@@ -54,7 +54,7 @@ struct Layer {
     TierTable table;                   // what the kernels read
     Magnifier heat;                    // the archived blocks' heat
     ProbeSchedule schedule;
-    std::FILE* f = nullptr;            // exact records (no codec)
+    std::FILE* f = nullptr;            // exact records (no codec, or beside the codec's: State::exact_beside)
     std::string path;
     int64_t loaded = 0;
     __half* keys = nullptr;
@@ -95,6 +95,9 @@ struct Tiers::State {
     std::vector<Layer*> order;                    // the live layers, in registration order
     kvtc::Codec codec;
     bool coded = false, measured = false;
+    // --exp kv_exact=1: with a codec, each layer's exact records are kept beside the codec's, and a block that comes back
+    // (the magnifier, a rewind) is read from them. The parts of earlier conversations and the pool stay coded.
+    bool exact_beside = false;
     std::FILE* cf = nullptr;     // the codec's live records
     std::string cpath;
     std::vector<uint8_t> recs;   // host records, kvtc::Codec::kBatch of them
@@ -144,6 +147,7 @@ struct Tiers::State {
     bool upload(Layer& L, std::string& err);
     basalt::kernels::KvtcPools pools_of(int array) const;
     bool write_exact(Layer& L, int64_t b0, int64_t b1, std::string& err);
+    void drop_exact(const std::string& why);
     bool archive_to(int64_t b1, std::string& err);
     bool tap_blocks(int64_t b0, int64_t b1, std::string& err);
     void tap_write(bool always);
@@ -206,7 +210,7 @@ bool Tiers::State::staging(uint64_t rec, int64_t blocks, std::string& err) {
         return false;
     }
     const uint64_t need = rec * (uint64_t) kBatch;
-    if (coded || buf_bytes >= need) return true;
+    if ((coded && !exact_beside) || buf_bytes >= need) return true;
     if (d_buf) cudaFree(d_buf);
     if (h_buf) cudaFreeHost(h_buf);
     if (d_phys) cudaFree(d_phys);
@@ -278,6 +282,20 @@ bool Tiers::State::write_exact(Layer& L, int64_t b0, int64_t b1, std::string& er
     }
     std::fflush(L.f);
     return true;
+}
+
+// the exact records beside a codec's are given up (the disk is full, say): from here on blocks come back from the
+// codec's records, which hold every archived block
+void Tiers::State::drop_exact(const std::string& why) {
+    basalt::log::warn("basalt", "%s: the exact copies are given up, archived blocks come back from the KVTC records",
+                      why.c_str());
+    exact_beside = false;
+    for (Layer* L : order) {
+        if (L->f) std::fclose(L->f);
+        L->f = nullptr;
+        std::error_code ec;
+        std::filesystem::remove(L->path, ec);
+    }
 }
 
 // the calibration's tap over resident blocks [b0, b1): the attention sinks (block 0) and the zone are left out
@@ -386,6 +404,12 @@ bool Tiers::State::archive_to(int64_t b1, std::string& err) {
                 return false;
             }
     if (c0 < b1 && !tap_blocks(c0, b1, err)) return false;
+    if (c0 < b1 && exact_beside)
+        for (Layer* L : order)
+            if (std::string why; !write_exact(*L, c0, b1, why)) {
+                drop_exact(why);
+                break;
+            }
     if (c0 >= b1) {
         // all of them in the archive already
     } else if (!coded) {
@@ -425,17 +449,18 @@ bool Tiers::State::archive_to(int64_t b1, std::string& err) {
 bool Tiers::State::read_blocks(Layer& L, const std::vector<int32_t>& blocks, const std::vector<int32_t>& slots,
                                std::string& err) {
     if (blocks.empty()) return true;
-    const uint64_t rec = coded ? (uint64_t) codec.record_bytes() : L.pages.rec;
-    const size_t batch = coded ? (size_t) kvtc::Codec::kBatch : (size_t) kBatch;
-    std::FILE* f = coded ? cf : L.f;
-    uint8_t* buf = coded ? recs.data() : h_buf;
+    const bool from_code = L.f == nullptr;   // the codec's records; else the layer's exact ones
+    const uint64_t rec = from_code ? (uint64_t) codec.record_bytes() : L.pages.rec;
+    const size_t batch = from_code ? (size_t) kvtc::Codec::kBatch : (size_t) kBatch;
+    std::FILE* f = from_code ? cf : L.f;
+    uint8_t* buf = from_code ? recs.data() : h_buf;
     for (size_t at = 0; at < blocks.size(); at += batch) {
         const size_t n = std::min(batch, blocks.size() - at);
         for (size_t i = 0; i < n;) {   // consecutive blocks in one read
             size_t j = i + 1;
             while (j < n && blocks[at + j] == blocks[at + j - 1] + 1) ++j;
             const size_t bytes = (j - i) * (size_t) rec;
-            const int64_t first = coded ? zone : 0;   // the live records sit from the conversation's first own block
+            const int64_t first = from_code ? zone : 0;   // the codec's sit from the conversation's first own block
             if (seek(f, ((int64_t) blocks[at + i] - first) * (int64_t) rec) != 0 ||
                 std::fread(buf + i * rec, 1, bytes, f) != bytes) {
                 err = "K/V archive: reading block " + std::to_string(blocks[at + i]) + " failed";
@@ -443,7 +468,7 @@ bool Tiers::State::read_blocks(Layer& L, const std::vector<int32_t>& blocks, con
             }
             i = j;
         }
-        if (coded) {
+        if (from_code) {
             if (!codec.decompress(pools_of(0), pools_of(1), L.index, blocks.data() + at, slots.data() + at,
                                   (int64_t) n, L.cos_tab, L.sin_tab, buf, stream, err))
                 return false;
@@ -709,6 +734,7 @@ int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
         }
         a.measured = basalt::core::exp_flag("kvtc_error", 0) != 0;   // --exp kvtc_error=1: the code's error logged
         a.codec.measure(a.measured);
+        a.exact_beside = basalt::core::exp_flag("kv_exact", 0) != 0;
         if (!a.codec.load(a.codec_path, 0, err)) return -1;
         a.coded = true;
         a.recs.assign((size_t) (kvtc::Codec::kBatch * a.codec.record_bytes()), 0);
@@ -754,6 +780,10 @@ int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
         }
         basalt::log::info("basalt", "K/V archive: KVTC records of %lld bytes a block (codec %016llx)",
                           (long long) a.codec.record_bytes(), (unsigned long long) a.codec.id());
+        if (a.exact_beside)
+            basalt::log::info("basalt", "K/V archive: exact records beside the KVTC ones, %.1f KB a cell on disk; blocks "
+                              "come back exact", (double) (a.codec.layers() * (spec.arrays[0].second + spec.arrays[1].second)) /
+                              (double) a.page / 1000.0);
     }
     if (basalt::core::exp_flag("kvtc_moments", 0) != 0) {
         // the calibration's tap reads the pages as the codec does
@@ -792,7 +822,7 @@ int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
     a.readers = a.readers && spec.packed;
     L->table.init(spec.table, spec.blocks, spec.slot_mul, L->ring);   // the card's table starts as this
     L->heat.init(spec.blocks, kDecay, kHold);
-    if (!a.coded) {
+    if (!a.coded || a.exact_beside) {
         L->path = live_layer_path(a.dir, L->index);
         L->f = std::fopen(L->path.c_str(), "w+b");
         if (L->f == nullptr) {
