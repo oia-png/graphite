@@ -41,6 +41,8 @@ struct KvtcTables {
 
 /// Bytes past the last record a pool keeps readable: the loaders read whole words around a group's symbols.
 inline constexpr size_t kKvtcPoolTail = 16;
+/// The low bits of a position in KvtcAttnArgs::rope_lo.
+inline constexpr int kKvtcRopeLoBits = 10;
 
 /// The packed path's scratch, carved from one allocation (kvtc_attn_scratch_bytes); `mark` starts all -1.
 struct KvtcAttnScratch {
@@ -86,6 +88,11 @@ struct KvtcAttnArgs {
     int rows = 0, cap = 0;
     const float* cos_tab = nullptr;  ///< [pos][32]
     const float* sin_tab = nullptr;
+    /// Optional: the rotation of a cell composed from two small tables in place of cos_tab / sin_tab (which may then be
+    /// far from the card): rope_hi [pos >> kKvtcRopeLoBits][32] holds (cos, sin) of the high part's angle times the
+    /// table's scale, rope_lo [1 << kKvtcRopeLoBits][32] (cos, sin) of the low part's.
+    const float2* rope_hi = nullptr;
+    const float2* rope_lo = nullptr;
     /// The merge's partials: row r's at part + r * stride: acc [n_chunks * 2][8][256], m [n_chunks * 2][8], l likewise;
     /// KV head h's packed chunk is slot h * n_chunks + chunk.
     float* part = nullptr;

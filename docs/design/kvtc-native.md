@@ -1,7 +1,7 @@
 # KVTC calibrated in the engine, read natively by the kernels, and the MEMORY mode: design
 
-Status: (a) the calibrator is built; (b) decode and (c) the MEMORY mode on the card are built; the prompt path's reading
-of packed blocks and the zone of packed part blocks are the next step. It builds on the K/V tiers
+Status: (a) the calibrator is built; (b) decode, (c) the MEMORY mode on the card and the prompt path's reading of packed
+blocks are built; the zone of packed part blocks is the next step. It builds on the K/V tiers
 ([kv-tiers.md](kv-tiers.md): window, archive, magnifier, parts, the block table) and the KVTC codec
 (`core/kv_tiers/kvtc_codec.hpp`, file KVTCQW40 v1).
 
@@ -76,7 +76,12 @@ row:
 - keys, split at the rotation: `q . k = q_pass . (mu_pass + Y B_pass) + q_rot . R(pos) (mu_rot + Y B_rot)`. The pass
   part (192 dims a head) is the coefficients times `P = B_pass q_pass` (`[kept][16]`, once per row); the rotated part
   (64 dims a head) is rebuilt once per window for the union of the rows' blocks (`Y B_rot`, `[kept][128]`) and turned
-  by each cell's own position.
+  by each cell's own position. The turn is composed from two small tables (`cos`/`sin` of the position's high bits
+  times 1024 and of its low ten bits, 256 KiB each, in the L2), so the RoPE table itself may live in page-locked host
+  memory (`--exp rope_host=1`: 256 bytes a cell, 256 MiB per million cells off the card), where the other readers
+  take only the rows of the current positions, while these cells are anywhere in the context (read across the bus
+  they cost three times the partial). It stays on the card by default until decode and prompt reads are shown not
+  to be slower with it in host memory.
 - values in coefficient space: `z = sum_j p_j y_j` (`P [16][cells] x Y_V [cells][kept]`), then once per row
   `out = l (mu_V + (z / l) B_V)` with `B_V` taken into the Hadamard domain at load, so the partial joins the exact
   ones as they are (`z / l` keeps the fp16 operand in range).
@@ -120,8 +125,8 @@ tokens; 0.5 bit half that), allocated while the layers are built, so before the 
 left, and logged with its rate and size per 1M cells. The rate is the calibration file's: both copies are the same
 bytes. The pool is a ring (`core/kv_tiers/packed_ring.hpp`): past `N` the oldest packed block leaves the card (hidden
 again), its record stays in the archive; a rewind drops the copies of the stale blocks, a new conversation empties it.
-The table shows a packed block as packed to decode (`Tiers::ensure`) and as hidden to the prompt path
-(`Tiers::prepare`). A start that cannot place the pool is refused with the largest `N` that fits. The verify windows'
+The table shows a packed block as packed to decode (`Tiers::ensure`) and to the prompt path's selection
+(`Tiers::prepare`); the prompt kernels meet it only decoded (**Prompt**, above). A start that cannot place the pool is refused with the largest `N` that fits. The verify windows'
 scratch for the packed path is counted with their arena before the cache is sized.
 
 **Earlier conversations.** A record has no position (its keys are stored without RoPE; the kernel applies the cell's),
@@ -156,6 +161,7 @@ disk.
 
 1. The calibrator and a calibration on NVFP4 pages. Done.
 2. The packed pool and its table entries for QSA layers; decode reads packed cells (coefficient path) with the parity
-   tests; `--memory N` with both copies; prompts read packed blocks as hidden. Done.
-3. Prompt unions decode their packed blocks; the zone of packed part blocks.
-4. Measurements, then defaults.
+   tests; `--memory N` with both copies. Done.
+3. Prompt unions decode their packed blocks (row groups, at most four a chunk). Done. The zone of packed part blocks:
+   next.
+4. Measurements (recall at 285K and 1M by rate and with the magnifier; KL; read times), then defaults.

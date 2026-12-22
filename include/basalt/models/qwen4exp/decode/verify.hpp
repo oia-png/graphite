@@ -928,6 +928,9 @@ private:
     // --memory: the scratch of the attention over packed cells (kernels/kvtc_attn.hpp); null without the mode
     void* packed_mem_ = nullptr;
     basalt::kernels::KvtcAttnScratch packed_s_{};
+    // and the composed rotation it reads in place of the RoPE table (rope_hi, then rope_lo; kvtc_attn.hpp)
+    float2* packed_rope_ = nullptr;
+    int64_t packed_rope_hi_ = 0;   // rope_hi's rows
 };
 
 static_assert(Verifier::batch_graph_bucket(1, 256) == 1 && Verifier::batch_graph_bucket(32, 256) == 32);

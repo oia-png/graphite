@@ -1,5 +1,6 @@
 // src/models/qwen4exp/decode/layer.cpp - the QSA layer's state: KV layout and pools, prompt layout, cell copy, attention pools.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
 #include "layer_internal.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -348,18 +349,44 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             page_bytes.push_back((uint64_t) (s.page_size / s.idx_block) * row);
             tails.push_back(2 * row);
         }
+        // --exp rope_host=1: the table in page-locked host memory the card reads through the bus (no VRAM: 256 bytes a
+        // cell; the kernels read it as before, the few rows of the current positions; the packed cells' attention,
+        // which turns cells anywhere in the context, composes its rotation from two small tables either way:
+        // verify/lifecycle.cpp); else two arrays of the arena
+        static const bool rope_host = basalt::core::exp_flag("rope_host", 0) != 0;
+        const bool rope_in_arena = share_rope == nullptr && !rope_host;
         const size_t rope_at = page_bytes.size();   // the cos array (sin follows), when this state owns the table
-        if (share_rope == nullptr) {
+        if (rope_in_arena) {
             page_bytes.push_back((uint64_t) s.page_size * rope_row);
             page_bytes.push_back((uint64_t) s.page_size * rope_row);
             tails.resize(page_bytes.size(), 0);
         }
         // the table is built on the host (as below) and kept by the arena, which fills each page it maps from it
-        if (share_rope == nullptr) {
+        if (rope_in_arena) {
             rope_cos_host.resize((size_t) max_cells * rope_row);
             rope_sin_host.resize((size_t) max_cells * rope_row);
             basalt::kernels::build_rope_table((int) s.n_rot, basalt::kernels::rope_scaling(), (int) max_cells,
                                               (float*) rope_cos_host.data(), (float*) rope_sin_host.data());
+        } else if (share_rope == nullptr) {
+            void* h = nullptr;
+            const size_t bytes = (size_t) max_cells * rope_row;
+            if (cudaHostAlloc(&h, 2 * bytes, cudaHostAllocMapped) != cudaSuccess) {
+                (void) cudaGetLastError();
+                basalt::log::error("basalt", "elastic KV: no page-locked host memory for the RoPE table (%.0f MiB)",
+                                   2.0 * (double) bytes / 1048576.0);
+                return 0;
+            }
+            st.rope_host = h;
+            basalt::kernels::build_rope_table((int) s.n_rot, basalt::kernels::rope_scaling(), (int) max_cells, (float*) h,
+                                              (float*) ((uint8_t*) h + bytes));
+            void* d = nullptr;
+            if (cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                basalt::log::error("basalt", "elastic KV: the RoPE table's host memory is not mapped for the card");
+                return 0;
+            }
+            st.cos_tab = (float*) d;
+            st.sin_tab = (float*) ((uint8_t*) d + bytes);
         }
         // a state whose arrays are all the group's has no range of its own
         KvArena* a = page_bytes.empty() ? nullptr : new KvArena();
@@ -368,7 +395,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             delete a;
             return 0;
         }
-        if (share_rope == nullptr) {
+        if (rope_in_arena) {
             a->set_contents(rope_at, std::move(rope_cos_host));
             a->set_contents(rope_at + 1, std::move(rope_sin_host));
         }
@@ -402,7 +429,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             st.idx_pooled = (__half*) a->array(n_own);
             st.idx_pooled_stride = s.idx_dim;
         }
-        if (share_rope == nullptr) {
+        if (rope_in_arena) {
             st.cos_tab = (float*) a->array(rope_at);
             st.sin_tab = (float*) a->array(rope_at + 1);
         }
@@ -579,6 +606,10 @@ void qsa_state_release(QsaState& st) {
     qsa_tiers::release(st);
     delete st.kv_arena;
     st.kv_arena = nullptr;
+    if (st.rope_host != nullptr) {
+        cudaFreeHost(st.rope_host);
+        st.rope_host = nullptr;
+    }
     if (st.host_step != nullptr) { cudaFreeHost(st.host_step); st.host_step = nullptr; }
     if (st.host_pos != nullptr) { cudaFreeHost(st.host_pos); st.host_pos = nullptr; }
     if (st.host_pinned != nullptr) {
