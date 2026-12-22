@@ -351,8 +351,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     };
     // the MEMORY mode: the packed blocks a row group chose are decoded into the layer's reserved slots and their
     // entries point there for the group's attention, so the prompt kernels never meet a packed entry; a group whose
-    // blocks do not fit is halved, and one of eight rows that still does not fit decodes the most chosen, hides the
-    // rest and selects again (the entries go back after each group, and on every way out)
+    // blocks do not fit is halved, down to a quarter of the chunk (rows far apart share few blocks, so more groups
+    // would decode the same blocks again and again) or a tile of eight rows; a group of that size that still does not
+    // fit decodes its most chosen blocks, hides the rest and selects its rows again (the entries go back after each
+    // group, and on every way out)
     struct UnionEnd {
         const core::QsaState* st = nullptr;
         void* cs = nullptr;
@@ -363,19 +365,20 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (st.tier_layer < 0 || !core::qsa_tiers::prompt_reads_packed()) {
         if (!attend(0, T)) return false;
     } else {
-        constexpr int64_t kMinGroup = 8;   // a tile of the union kernels: a query's bits depend on its tile only
+        constexpr int64_t kTile = 8, kMaxGroups = 4;   // a query's bits depend on its tile of eight only
+        const int64_t min_group = std::max(kTile, (T / kMaxGroups + kTile - 1) / kTile * kTile);
         int64_t groups = 0;
         for (int64_t g0 = 0, gn = T; g0 < T;) {
             gn = std::min(gn, T - g0);
             UnionEnd union_end{&st, (void*) m.cs};
             bool fits = false, reselect = false;
-            const bool last = gn <= kMinGroup;
+            const bool last = gn <= min_group;
             if (!core::qsa_tiers::prompt_union(st, m.sel_ids + g0 * m.cap, m.steps_dev + g0 * basalt::kernels::kStepCount,
                                                gn, m.cap, m.cs, last, fits, reselect, err))
                 return false;
             if (!fits) {
                 union_end.st = nullptr;   // nothing was changed
-                gn = std::max(kMinGroup, (gn / 2 + kMinGroup - 1) / kMinGroup * kMinGroup);
+                gn = std::max(min_group, (gn / 2 + kTile - 1) / kTile * kTile);
                 continue;
             }
             if (reselect && !select_rows(g0, g0 + gn)) return false;
