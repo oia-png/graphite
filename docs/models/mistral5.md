@@ -114,7 +114,7 @@ and reads a prompt of 8,000 tokens in 15 seconds.
 - The free RAM at the start sets the speed, so close other programs first. On a machine that runs nothing else,
   `--ram-reserve-mib 1024 --vram-reserve-mib 256` give the experts more room than the defaults (2048 and 512).
 - Keep the pack on an NVMe SSD, and let no other program have it open: on Windows an open copy halves the read rate.
-- Several conversations at once work in this mode, but each long prompt makes the others wait.
+- Keep one conversation at a time (the default, `--max-running 1`): several at once are not tuned for this mode.
 
 ## Chat format
 
