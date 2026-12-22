@@ -30,6 +30,14 @@ def test_package_includes_bench_device_helper(tmp_path, windows):
     assert f"bin/basalt-device{suffix}" in executables
 
 
+def test_package_holds_every_licence():
+    # Basalt's MIT text and the notices must be in every copy; the packed README links to them
+    root = Path(package.__file__).resolve().parents[1]
+    for name in ("LICENSE", "LICENSE-BASALT", "NOTICE", "THIRD_PARTY_LICENSES"):
+        assert name in package.FILES
+        assert (root / name).is_file()
+
+
 def folder(tmp_path):
     a, meta = tmp_path / "a", tmp_path / "meta"
     a.mkdir(); meta.mkdir()
