@@ -18,6 +18,7 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <atomic>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -229,6 +230,16 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         windows = true;
         return true;
     };
+    if (tier->visit_reads()) {   // the pack is not mapped: only a visit reads a file expert, so the prompt reads in windows
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true))
+            basalt::log::info("basalt mistral5", "prompt path: the visits read the file experts (--exp file-path): prompts read in "
+                              "decode windows");
+        free_all();
+        if (!restore_tier(st, err)) return false;
+        windows = true;
+        return true;
+    }
     const auto most_off = [&] {
         int most = 0;
         for (int l = 0; l < NL; ++l) {
