@@ -91,4 +91,14 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1);
 
+/// Whether `f`'s down matrix can be kept by hidden unit (mxfp4_units.hpp) on this CPU: a gateless MXFP4 expert, whose hidden
+/// values are never negative and mostly zero, where the by-unit product has the bits of the row product this CPU runs.
+bool native_units_fit(const NativeFmt& f);
+/// native_down_rows of a blob whose down tiles in `units` (bit t: tile t, mxfp4_units.hpp) are by unit, the others in rows.
+/// r0 and r1 are multiples of 64.
+void native_down_units(const NativeFmt& f, const uint8_t* blob, uint32_t units, const void* const* hq, int nt, float* const* out,
+                       int r0, int r1);
+/// The blob as its pack has it, into `dst` (f.bytes): the tiles in `units` back to rows.
+void native_blob_rows(const NativeFmt& f, const uint8_t* blob, uint32_t units, uint8_t* dst);
+
 }  // namespace basalt::kernels::cpu

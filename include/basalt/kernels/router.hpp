@@ -45,4 +45,10 @@ void router_bf16(const float* x, const uint16_t* gate, const float* bias, int n_
 void router_select(const float* logits, const float* bias, int n_tokens, const RouterArgs& a, int32_t* ids, float* weights,
                    void* stream);
 
+/// How near router_select came to choosing each expert, for `n_gates` gates at once: logits [n_gates][stride][n_expert], bias
+/// [n_gates][n_expert] (or null), of which the first n_tokens rows count. ages[gate][token][expert] is 0 for a chosen one,
+/// else what its logit lacked to be the last chosen times `per_logit`, rounded up, at most 255.
+void router_near(const float* logits, const float* bias, int n_gates, int stride, int n_tokens, const RouterArgs& a, float per_logit,
+                 uint8_t* ages, void* stream);
+
 }  // namespace basalt::kernels

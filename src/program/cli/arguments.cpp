@@ -2,6 +2,7 @@
 #include "help.hpp"
 #include "tokens.hpp"
 
+#include "basalt/core/expert_fingerprint.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/kv_floor.hpp"
 #include "basalt/core/start_refusal.hpp"
@@ -221,6 +222,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::conversation_cache_disk_min_tokens: o.conversation_cache_disk_min_tokens = (int) v.number; break;
     case Flag::ram_reserve_mib: o.ram_reserve_mib = v.number; break;
     case Flag::ram_mode: basalt::platform::set_ram_fixed(text == "fixed"); break;
+    case Flag::expert_fingerprints: basalt::core::set_expert_fingerprints(true); break;
     case Flag::checkpoint_pool_mib: o.checkpoint_pool_mib = v.number; break;
     case Flag::conversation_cache_slots: o.conversation_cache_slots = (int) v.number; break;
     case Flag::conversation_cache_eviction:
@@ -294,6 +296,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::suffix_draft: o.suffix_draft = (int) v.number; break;
     case Flag::draft_log: diag.draft_log = text; break;
     case Flag::dump_hidden: diag.dump_hidden = text; break;
+    case Flag::diag_route_tap: diag.route_tap = text; break;
     case Flag::diag_teacher: o.diag_teacher = true; break;
     case Flag::diag_rows: o.diag_rows = (int) v.number; break;
     case Flag::diag_drafter_gpu: o.drafter_device = (int) v.number; break;

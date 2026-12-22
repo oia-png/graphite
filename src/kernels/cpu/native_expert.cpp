@@ -13,6 +13,7 @@
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/kernels/cpu/mxfp4_neon.hpp"
+#include "basalt/kernels/cpu/mxfp4_units.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -587,6 +588,49 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
             out[t][r] = f.tail ? s * sd : s;
         }
     }
+}
+
+bool native_units_fit(const NativeFmt& f) {
+    // (the AVX-512 and NEON row products add their lanes in another order: their bits are not the by-unit product's)
+    return cpu_avx2_ok() && !cpu_avx512_ok() && f.d_type == GGML_TYPE_MXFP4 && f.relu2_cap > 0.f && f.tail == 0 &&
+           mxfp4_256_fits((int) f.n_embd, (int) f.n_ff) && mxfp4_units_fits(f.n_ff, f.n_embd) && f.n_embd % kMxfp4UnitPart == 0 &&
+           mxfp4_unit_tiles(f.n_embd) <= 32;
+}
+
+void native_down_units(const NativeFmt& f, const uint8_t* blob, uint32_t units, const void* const* hq, int nt, float* const* out,
+                       int r0, int r1) {
+    float* at[64];
+    for (int r = r0; r < r1;) {
+        const int t = r / kMxfp4UnitTile, first = t * kMxfp4UnitTile, end = (std::min)(r1, first + kMxfp4UnitTile);
+        if ((units >> t & 1u) == 0) {
+            native_down_rows(f, blob, hq, nt, out, r, end);
+        } else {
+            const uint8_t* tile = blob + f.down_off + (size_t) t * mxfp4_tile_bytes(f.n_ff);
+            for (int k0 = 0; k0 < nt; k0 += 64) {
+                const int k = (std::min)(nt - k0, 64);
+                for (int i = 0; i < k; ++i) at[i] = out[k0 + i] + first;
+                mxfp4_units_down(tile, (int) f.n_ff, mxfp4_tile_outputs(f.n_embd, t), hq + k0, k, at, r - first, end - first);
+            }
+        }
+        r = end;
+    }
+}
+
+void native_blob_rows(const NativeFmt& f, const uint8_t* blob, uint32_t units, uint8_t* dst) {
+    if (units == 0) {
+        std::memcpy(dst, blob, f.bytes);
+        return;
+    }
+    std::memcpy(dst, blob, f.down_off);
+    const size_t step = mxfp4_tile_bytes(f.n_ff);
+    for (int t = 0; t < mxfp4_unit_tiles(f.n_embd); ++t) {
+        const int outs = mxfp4_tile_outputs(f.n_embd, t);
+        const size_t at = f.down_off + (size_t) t * step;
+        if (units >> t & 1u) mxfp4_units_to_rows(blob + at, dst + at, (int) f.n_ff, outs, 0, (int) f.n_ff / 32);
+        else std::memcpy(dst + at, blob + at, (size_t) outs * f.d_row);
+    }
+    const size_t end = f.down_off + (size_t) f.n_embd * f.d_row;
+    std::memcpy(dst + end, blob + end, f.bytes - end);
 }
 
 }  // namespace basalt::kernels::cpu

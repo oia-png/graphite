@@ -165,6 +165,7 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
     if (cards() > 1) {   // the profile ranks every MoE layer; a split card's tier holds a slice and takes its slice of it
         s.profile_layers = g.n_layers - g.n_dense;
         s.profile_layer_lo = lo - g.n_dense;
+        s.split_stage = true;
     }
     s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;

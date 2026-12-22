@@ -261,7 +261,9 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
         return false;
     }
     impl_->size = (uint64_t) sz.QuadPart;
-    impl_->port = CreateIoCompletionPort(impl_->file, nullptr, 0, 1);
+    // No limit on the threads that take completions while others run: with one, a thread that waited here before and now
+    // spins on something else would count as the running one and keep every completion from the thread that waits.
+    impl_->port = CreateIoCompletionPort(impl_->file, nullptr, 0, 0);
     if (impl_->port == nullptr) {
         err = "DirectFile: CreateIoCompletionPort failed (error " + std::to_string(GetLastError()) + ")";
         close();
@@ -294,12 +296,20 @@ void DirectFile::close() {
 }
 
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
+const char* DirectFile::how() const { return "overlapped"; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
 uint64_t DirectFile::size() const { return impl_->size; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     const ReadRequest req{offset, buffer, length, tag};
     return submit_batch(&req, 1, err) == 1;
+}
+
+bool DirectFile::issue(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
+    if (!is_open()) { err = "DirectFile: not open"; return false; }
+    if (!valid_request(ReadRequest{offset, buffer, length, tag})) { err = "DirectFile: unaligned request"; return false; }
+    impl_->issue(Pending{offset, buffer, length, tag});
+    return true;
 }
 
 size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::string& err) {
@@ -768,8 +778,18 @@ void DirectFile::close() {
 }
 
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
+const char* DirectFile::how() const {
+#if defined(BASALT_HAS_IO_URING)
+    if (impl_->uring.active) return "io_uring";
+#endif
+    return "threads";
+}
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
 uint64_t DirectFile::size() const { return impl_->size; }
+
+bool DirectFile::issue(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
+    return submit(offset, buffer, length, tag, err);
+}
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     const ReadRequest req{offset, buffer, length, tag};

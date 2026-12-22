@@ -201,6 +201,10 @@ public:
     /// when it is on and holds no copy of them yet, the others are dropped), the checkpoint blocks kept for reuse are
     /// freed and the heap's free pages return to the OS. The checkpoints stay: a request may already resume from one.
     void shed_if_low();
+    /// The model's RAM follows what other programs leave (ModelSession::follow_ram), with no window in flight; whether it
+    /// gave any back.
+    bool follow_ram();
+    bool follows_ram_ = true;   ///< false once the model said it has none to give
     /// `CACHE CLEAR`, between requests and windows: the parked conversations leave RAM and the disk tier's conversations
     /// are deleted, none written on the way. What a request holds (its slot, its checkpoints, a conversation it took from
     /// the cache) is not touched, and a conversation dropped here is read again by the turn that would have resumed it.

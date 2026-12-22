@@ -103,6 +103,8 @@ std::vector<Session::CardExperts> Session::experts_by_card() const {
 
 // SLEEP: the card's expert copies go back to the driver (every expert is in RAM); WAKE takes them again, refilled with the
 // ones it held.
+int64_t Session::follow_ram() { return m_.experts()->follow_ram(); }
+
 model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     std::string e;
     core::ExpertTier* t = m_.tier();

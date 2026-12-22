@@ -106,6 +106,9 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_compact_.assign((size_t) n_layers_, 0);
     ram_compact_span_.assign((size_t) n_layers_, 0);
     ram_compact_off_.assign((size_t) n_layers_ * n_expert_, 0);
+    span_places_ = cover_ + 1;
+    place_owner_.assign((size_t) n_layers_ * (size_t) span_places_, -1);
+    shut_.clear();
     if (cover_ > 0) {
         for (int l = 0; l < n_layers_; ++l) {
             // When all RAM-homed experts of a v8 layer stay pinned in RAM with zero file spill,
@@ -123,8 +126,16 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     }
                 }
                 ram_compact_span_[(size_t) l] = off;
-            } else {
-                spare_[(size_t) l] = cover_;   // one more RAM place per layer takes the experts on the move
+            } else {   // the places as one pool: the layer's span is places [l * span_places_, (l + 1) * span_places_)
+                const size_t base = (size_t) l * n_expert_;
+                const int32_t first = (int32_t) l * span_places_;
+                for (int e = 0; e < n_expert_; ++e)
+                    if (int32_t& r = ram_idx_[base + (size_t) e]; r >= 0) {
+                        r += first;
+                        place_owner_[(size_t) r] = (int32_t) (base + (size_t) e);
+                    }
+                spare_[(size_t) l] = first + cover_;   // one more RAM place per layer takes the experts on the move
+                place_owner_[(size_t) spare_[(size_t) l]] = -2;
             }
         }
     }
@@ -143,10 +154,12 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
     const bool all_devices = !peers_.empty();
     for (int l = 0; l < n_layers_; ++l) {
+        const core::RamKind kind = s_.diag_pageable_from >= 0 && l >= s_.diag_pageable_from ? core::RamKind::Registered
+                                                                                            : core::ram_kind();
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
+        if (!ram_allocations_[(size_t) l].allocate(span, kind, huge, all_devices)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }
@@ -187,6 +200,17 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
 
 bool ExpertTier::attach(std::string& err) {
     if (!land_ram(err)) return false;
+    if (visit_ && reads_.is_open() && reads_.unbuffered() && s_.release_fd) {
+        s_.release_fd();   // (s_.fd is of no use from here on: only the load read through it)
+        reads_.reopen();
+    }
+    open_units();
+    if (visit_)
+        basalt::log::info(s_.area.c_str(), "file experts: the visits read them (pieces of %u KiB, %s%s); the card's use counts halve "
+                          "every %d tokens, a copy moves for %d more uses, %zu buffers for copies from RAM; down matrices in RAM by %s; "
+                          "a doubling of its uses keeps a place %d tokens longer",
+                          reads_.piece() >> 10, reads_.how(), reads_.driven() ? ", issued by the visits" : "", s_.victim_half_life,
+                          s_.admit_margin, free_stages_.size(), units_ ? "hidden unit" : "row", s_.keep_use);
     if (homes_.main == 0 && !seed_copies(0, /*base_shares=*/true)) {
         err = s_.name + ": failed to seed the VRAM expert tier";
         return false;
@@ -194,6 +218,7 @@ bool ExpertTier::attach(std::string& err) {
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
+    turn_all();
     return true;
 }
 
@@ -349,11 +374,25 @@ bool ExpertTier::land_ram(std::string& err) {
         for (const auto& a : ram_allocations_)
             if (a.allocation_pinned()) host_pinned += a.capacity();
         ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
+        for (size_t l = 0; s_.diag_pageable_from >= 0 && l < ram_pins_.size(); ++l) {
+            if ((int) l < s_.diag_pageable_from) continue;
+            core::unpin_ram(ram_[l], ram_pins_[l]);
+            ram_pins_[l] = {};
+        }
         if (host_pinned)
-            basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through host VMM", host_pinned / 1073741824.0);
+            basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through %s", host_pinned / 1073741824.0,
+                              core::ram_kind_name(core::ram_kind()));
         int unpinned = 0;
-        for (const core::RamPin& p : ram_pins_) unpinned += p.registered_bytes == 0;
-        if (unpinned > 0)
+        uint64_t registered = 0;
+        for (const core::RamPin& p : ram_pins_) {
+            unpinned += p.registered_bytes == 0;
+            if (!p.allocation_backed) registered += p.registered_bytes;
+        }
+        if (registered)
+            basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through registration", registered / 1073741824.0);
+        if (unpinned > 0 && visit_)   // (these places go back to the system when it runs short, shift_ram)
+            basalt::log::info(s_.area.c_str(), "RAM expert tier: %d of %d layers in ordinary memory, past what the driver pins", unpinned, n_layers_);
+        else if (unpinned > 0)
             basalt::log::warn(s_.area.c_str(), "RAM expert tier: %d of %d layers not pinned, locked: %s", unpinned, n_layers_,
                               ram_pins_[(size_t) n_layers_ - 1].lock_note.c_str());
         // Pinned past what the driver backs, the runtime stops answering on every card, and returning the pages does not

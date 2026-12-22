@@ -1,13 +1,18 @@
 // tests/core/file_reads_test.cpp - FileReads lands every blob byte for byte, whatever its alignment (no GPU).
 #include "basalt/core/file_reads.hpp"
 
+#include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifndef BASALT_TEST_TMPDIR
@@ -69,10 +74,11 @@ int main() {
 
     // the same blobs read around the file cache, as a split stage or a peer tier sized by itself refills them (on
     // Windows too): the misaligned pieces go through the staging buffer and the last one is a short read at the end of
-    // the file
-    {
+    // the file; by the stream's thread and by the caller
+    for (const bool driven : {false, true}) {
         FileReads around;
-        CHECK(around.open(path, fd, err, /*mapped_elsewhere=*/false));
+        CHECK(around.open(path, fd, err, /*mapped_elsewhere=*/false, 0, 0, 0, driven));
+        CHECK(around.is_open() && around.driven() == driven);
         std::printf("file_reads_test: refills %s\n", around.unbuffered() ? "unbuffered" : "through the file cache");
         std::vector<std::vector<uint8_t>> dst;
         std::vector<FileReads::Blob> blobs;
@@ -123,6 +129,200 @@ int main() {
     // an empty batch completes at once
     areads.start({});
     CHECK(areads.wait(err));
+
+    // the stream: blobs queued in the later lane, then urgent ones; each lands whole with its ticket, a hurried one too,
+    // and a dropped one that had not started is never written (direct and through the cache)
+    FileReads dreads;   // ... and by the caller's own turns
+    CHECK(dreads.open(apath, afd, err, /*mapped_elsewhere=*/false, 0, 0, 0, /*driven=*/true));
+    for (FileReads* r : {&reads, &areads, &dreads}) {
+        const bool al = r != &reads;
+        const std::vector<uint8_t>& src = al ? adata : data;
+        const uint64_t piece = 1u << 20;
+        std::vector<uint8_t*> dst;
+        std::vector<uint64_t> tk, off;
+        for (int i = 0; i < 5; ++i) {   // later: four pieces each where the file has room
+            const uint64_t o = al ? (uint64_t) (i % 2) * piece : (uint64_t) i * 1000 + 3;
+            off.push_back(o);
+            dst.push_back((uint8_t*) basalt::platform::alloc_aligned(2 * piece, 4096));
+            std::memset(dst.back(), 0, 2 * piece);
+            tk.push_back(r->submit({o, 2 * piece, dst.back()}, false));
+        }
+        for (int i = 0; i < 2; ++i) {   // urgent
+            const uint64_t o = al ? (uint64_t) (i + 2) * piece : (uint64_t) i * 777 + 11;
+            off.push_back(o);
+            dst.push_back((uint8_t*) basalt::platform::alloc_aligned(2 * piece, 4096));
+            std::memset(dst.back(), 0, 2 * piece);
+            tk.push_back(r->submit({o, 2 * piece, dst.back()}, true));
+        }
+        r->hurry(tk[4]);
+        const bool dropped = r->drop(tk[3]);   // dropped only when it had not started
+        for (int i : {5, 6, 4}) {
+            CHECK(r->wait_for(tk[(size_t) i], err));
+            CHECK(r->landed(tk[(size_t) i]));
+            CHECK(std::memcmp(dst[(size_t) i], src.data() + off[(size_t) i], 2 * piece) == 0);
+        }
+        for (size_t i = 0; i < dst.size(); ++i) {
+            CHECK(r->wait_for(tk[i], err));   // (a dropped one at once)
+            CHECK(r->landed(tk[i]));
+            if (i == 3 && dropped) {
+                bool zero = true;
+                for (uint64_t b = 0; b < 2 * piece && zero; ++b) zero = dst[i][b] == 0;
+                CHECK(zero);
+            } else {
+                CHECK(std::memcmp(dst[i], src.data() + off[i], 2 * piece) == 0);
+            }
+            basalt::platform::free_aligned(dst[i]);
+        }
+        std::printf("file_reads_test: stream %s, the later blob %s\n", r == &dreads ? "driven" : al ? "direct" : "cached",
+                    dropped ? "dropped" : "already reading");
+    }
+    CHECK(reads.blobs_read() > 0 && reads.bytes_read() > 0);
+
+    // a caller that works on its blobs as they land: each wait returns with at least one more, whose bytes are all there
+    // at that moment, until none is left; a blob already in place (ticket 0) counts at once, one with no place (kNone)
+    // never; at several depths and piece sizes, the odd one rounded down to the alignment
+    struct Case {
+        int depth;
+        uint32_t piece, want;
+    };
+    const Case cases[] = {{0, 0, FileReads::kMaxPiece}, {4, 65536, 65536}, {2, 100000, 98304}, {1, 1, 4096}, {32, 1u << 30, FileReads::kMaxPiece}};
+    for (const auto& [depth, piece, want_piece] : cases) for (const bool driven : {false, true}) {
+        FileReads r;
+        CHECK(r.open(apath, afd, err, /*mapped_elsewhere=*/false, depth, piece, 0, driven));
+        CHECK(r.piece() == want_piece);
+        CHECK(r.depth() == (depth > 0 ? depth : FileReads::kMaxDepth));
+        constexpr int kN = 6;
+        constexpr uint64_t kBlob = 816 * 1024;   // no whole number of the larger pieces
+        std::vector<uint8_t*> dst;
+        std::vector<uint64_t> tk;
+        for (int i = 0; i < kN; ++i) {
+            dst.push_back((uint8_t*) basalt::platform::alloc_aligned(kBlob, 4096));
+            std::memset(dst.back(), 0, kBlob);
+            tk.push_back(r.submit({(uint64_t) i * kBlob, kBlob, dst.back()}, i % 3 != 2));   // two of three urgent
+        }
+        tk.push_back(0);
+        tk.push_back(FileReads::kNone);
+        std::vector<uint8_t> in(tk.size(), 0), seen(tk.size(), 0);
+        int total = 0;
+        for (int got; (got = r.wait_some(tk.data(), (int) tk.size(), in.data(), false, err)) != 0;) {
+            CHECK(got > 0);
+            if (got < 0) break;
+            total += got;
+            for (int i = 0; i < kN; ++i) {
+                if (!in[(size_t) i] || seen[(size_t) i]) continue;
+                seen[(size_t) i] = 1;
+                CHECK(r.landed(tk[(size_t) i]));
+                CHECK(std::memcmp(dst[(size_t) i], adata.data() + (size_t) i * kBlob, kBlob) == 0);
+            }
+        }
+        CHECK(total == kN + 1);
+        CHECK(in[kN] == 1 && in[kN + 1] == 0);
+        // all of them at once
+        for (int i = 0; i < kN; ++i) tk[(size_t) i] = r.submit({(uint64_t) i * kBlob, kBlob, dst[(size_t) i]}, true);
+        std::fill(in.begin(), in.end(), (uint8_t) 0);
+        CHECK(r.wait_some(tk.data(), kN, in.data(), true, err) == kN);
+        // one that cannot be read: the wait says so and keeps saying so until the caller settles that ticket
+        const uint64_t bad = r.submit({kABytes - 4096, 8192, dst[0]}, false);
+        const uint64_t pair[2] = {tk[1], bad};
+        uint8_t mark[2] = {1, 0};
+        CHECK(r.wait_some(pair, 2, mark, false, err) == -1);
+        CHECK(r.state(bad) == FileReads::State::failed && !r.landed(bad));
+        CHECK(!r.wait_for(bad, err));
+        CHECK(r.wait_for(bad, err));
+        for (uint8_t* d : dst) basalt::platform::free_aligned(d);
+    }
+
+    // the later lane holds back: with more of its bytes queued than it may have in flight, urgent blobs that come after
+    // land before the queued ones are through, and a later blob whose turn has not come can still be taken back
+    for (const bool driven : {false, true}) {
+        FileReads r;
+        CHECK(r.open(apath, afd, err, /*mapped_elsewhere=*/false, 0, 0, 0, driven));
+        std::vector<uint8_t*> dst;
+        std::vector<uint64_t> later;
+        for (int i = 0; i < 16; ++i) {
+            dst.push_back((uint8_t*) basalt::platform::alloc_aligned(2u << 20, 4096));
+            later.push_back(r.submit({(uint64_t) (i % 3) << 21, 2u << 20, dst.back()}, false));
+        }
+        uint8_t* now = (uint8_t*) basalt::platform::alloc_aligned(1u << 20, 4096);
+        const uint64_t t = r.submit({1u << 20, 1u << 20, now}, true);
+        CHECK(r.wait_for(t, err));
+        CHECK(std::memcmp(now, adata.data() + (1u << 20), 1u << 20) == 0);
+        int back = 0;
+        for (const uint64_t l : later) back += r.drop(l);
+        for (const uint64_t l : later) CHECK(r.wait_for(l, err));
+        std::printf("file_reads_test: %d of 16 later blobs taken back behind an urgent one\n", back);
+        for (uint8_t* d : dst) basalt::platform::free_aligned(d);
+        basalt::platform::free_aligned(now);
+    }
+
+    // a driven stream: a turn without waiting sends the pieces out, and later turns alone bring the blob in; several
+    // threads at once, each with blobs of its own, take each other's pieces in; the file opened again in between
+    {
+        FileReads r;
+        CHECK(r.open(apath, afd, err, /*mapped_elsewhere=*/false, 6, 256u << 10, 0, /*driven=*/true));
+        uint8_t* one = (uint8_t*) basalt::platform::alloc_aligned(2u << 20, 4096);
+        const uint64_t t = r.submit({1u << 20, 2u << 20, one}, true);
+        CHECK(r.state(t) == FileReads::State::reading);
+        for (int i = 0; i < 100000000 && !r.landed(t); ++i) r.drive();
+        CHECK(r.landed(t) && std::memcmp(one, adata.data() + (1u << 20), 2u << 20) == 0);
+        basalt::platform::free_aligned(one);
+        r.reopen();
+        CHECK(r.is_open() && r.unbuffered());
+        std::vector<std::thread> callers;
+        std::atomic<int> bad{0};
+        for (int c = 0; c < 4; ++c)
+            callers.emplace_back([&, c] {
+                std::mt19937 rr(100 + c);
+                std::vector<uint8_t*> d;
+                for (int i = 0; i < 3; ++i) d.push_back((uint8_t*) basalt::platform::alloc_aligned(1u << 20, 4096));
+                for (int turn = 0; turn < 60; ++turn) {
+                    uint64_t tk[3], at[3], len[3];
+                    for (int i = 0; i < 3; ++i) {
+                        // whole pages, or a run that starts and ends inside them (through a staging buffer)
+                        const bool odd = rr() % 3 == 0;
+                        at[i] = odd ? rr() % (kABytes - (1u << 20)) : rr() % ((kABytes >> 12) - 256) << 12;
+                        len[i] = odd ? 1 + rr() % (1u << 20) : (1 + rr() % 256) << 12;
+                        tk[i] = r.submit({at[i], len[i], d[(size_t) i]}, i != 2);
+                    }
+                    uint8_t in[3] = {};
+                    std::string e;
+                    if (r.wait_some(tk, 3, in, turn % 2 == 0, e) <= 0) ++bad;
+                    for (int i = 0; i < 3; ++i) {
+                        if (!r.wait_for(tk[i], e)) ++bad;
+                        if (std::memcmp(d[(size_t) i], adata.data() + at[i], len[i]) != 0) ++bad;
+                    }
+                }
+                for (uint8_t* p : d) basalt::platform::free_aligned(p);
+            });
+        for (std::thread& c : callers) c.join();
+        CHECK(bad == 0);
+        std::printf("file_reads_test: driven by four threads, %lld blobs\n", (long long) r.blobs_read());
+    }
+
+    // a thread that took its reads in here before and now spins on something else does not keep them from another
+    {
+        FileReads r;
+        CHECK(r.open(apath, afd, err, /*mapped_elsewhere=*/false, 0, 0, 0, /*driven=*/true));
+        uint8_t* first = (uint8_t*) basalt::platform::alloc_aligned(1u << 20, 4096);
+        uint8_t* second = (uint8_t*) basalt::platform::alloc_aligned(1u << 20, 4096);
+        std::atomic<int> step{0};
+        std::thread busy([&] {
+            std::string e;
+            step = r.wait_for(r.submit({0, 1u << 20, first}, true), e) ? 1 : 2;
+            while (step != 3) basalt::platform::cpu_relax();
+        });
+        while (step == 0) std::this_thread::yield();
+        CHECK(step == 1);
+        const uint64_t t = r.submit({1u << 20, 1u << 20, second}, true);
+        const auto t0 = std::chrono::steady_clock::now();
+        while (!r.landed(t) && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5)) r.drive();
+        CHECK(r.landed(t) && std::memcmp(second, adata.data() + (1u << 20), 1u << 20) == 0);
+        step = 3;
+        busy.join();
+        CHECK(r.wait_for(t, err));
+        basalt::platform::free_aligned(first);
+        basalt::platform::free_aligned(second);
+    }
 
     basalt::platform::close_fd(afd);
     std::remove(apath.c_str());

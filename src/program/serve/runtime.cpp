@@ -232,8 +232,14 @@ int Runtime::next_idle_line(int ms) {
         (void) check_park_pool_ram();
         if (ms > 0) ms -= wait;
     }
+    while (ms < 0 && follows_ram_ && !asleep && !batch_on()) {   // idle: another program's peak is met between requests too
+        if (const int got = next_line_within(line, 1000); got != 0) return got;
+        (void) follow_ram();
+    }
     if (ms < 0) return next_line(line) ? 1 : -1;
-    return ms > 0 ? next_line_within(line, ms) : 0;
+    const int got = ms > 0 ? next_line_within(line, ms) : 0;
+    if (got == 0 && ms > 0) (void) follow_ram();
+    return got;
 }
 
 void Runtime::start_guard() {
@@ -294,6 +300,13 @@ void Runtime::clear_conversation_cache() {
                 gone.conversations, (unsigned long long) (gone.bytes >> 20));
     std::fflush(stdout);
     report_conversations();
+}
+
+bool Runtime::follow_ram() {
+    if (!follows_ram_ || asleep || batch_on()) return false;
+    const int64_t gave = slot_session(0).follow_ram();
+    follows_ram_ = gave >= 0;
+    return gave > 0;
 }
 
 void Runtime::shed_if_low() {

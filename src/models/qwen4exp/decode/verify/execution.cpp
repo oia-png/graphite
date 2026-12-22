@@ -1,6 +1,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
 #include "common.hpp"
+#include "basalt/core/route_tap.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
@@ -439,6 +440,8 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         return false;
     }
     if (!ar_plan_intact(err)) return false;
+    // --diag-route-tap: the window's router inputs and choices landed with the sync; commit() marks the kept rows
+    if (tap_ != nullptr && !last_batch_) tap_->window(T, h_tok_, pos0, tap_x_, tap_ids_, max_t_, tap_res_);
     if (fl_.do_ple && ple_dev_ != nullptr) {   // --exp ple_dev=2: the device's rows against the host's
         const size_t nf = (size_t) T * (size_t) g.n_embd;
         std::vector<float> dv(nf);

@@ -1,7 +1,9 @@
 // tests/kernels/native_expert_parity_gateless.cpp - a gateless squared-ReLU expert (no gate rows: h = relu(c tanh(u /
 // c))^2) in MXFP4 at a 768-wide latent and 4,096 inner values, three ways: the float reference over ggml's dequantized
 // rows, the CPU tier (native_fmt_gateless) and the GPU's grouped kernel (native_expert_gateless). Each differs from the
-// reference by its activation rounding only; each token's rows are the same bits alone and beside the others.
+// reference by its activation rounding only, and from the other by no more (they round apart, so their bits differ: a
+// tier whose split moves an expert between them keeps the values, not the bits); each token's rows are the same bits
+// alone and beside the others.
 #include "native_expert_parity.hpp"
 
 namespace native_expert_parity_test {
@@ -137,10 +139,10 @@ int check_gateless(cudaStream_t s) {
             cudaMemcpy(alone.data(), dout, GH * 4, cudaMemcpyDeviceToHost);
             same = same && std::memcmp(alone.data(), got_g.data() + k * GH, GH * 4) == 0;
         }
-        const double r = rel(got_g, ref);
-        std::printf("gateless mxfp4 gpu: rel %.2e vs float, %.2e vs the CPU; a token alone: %s\n", r, rel(got_g, got_c),
+        const double r = rel(got_g, ref), sides = rel(got_g, got_c);
+        std::printf("gateless mxfp4 gpu: rel %.2e vs float, %.2e vs the CPU; a token alone: %s\n", r, sides,
                     same ? "bitwise equal" : "MISMATCH");
-        if (r > 2e-2 || !same || cudaGetLastError() != cudaSuccess) ++failures;
+        if (r > 2e-2 || sides > 2e-2 || !same || cudaGetLastError() != cudaSuccess) ++failures;
         // microbench: one window token through the expert
         const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < 100; ++i)

@@ -42,6 +42,11 @@ bool Verifier::WindowRecorder::run() {
         if (l + 1 < v_.le_ && !pre(l + 1)) return false;
     }
     if (lz_open) cudaStreamWaitEvent(cs, v_.lz_join_, 0);
+    if (v_.tap_ != nullptr && !v_.batch_rec_) {   // --diag-route-tap: the card residency the window's lookups met
+        const int32_t* res = dm ? v_.dm_->res0 : v_.hits_.d_res;
+        if (res != nullptr)
+            cudaMemcpyAsync(v_.tap_res_, res, (size_t) (g.n_layers * NE) * sizeof(int32_t), cudaMemcpyDeviceToHost, cs);
+    }
     if (v_.le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         float* hout = v_.hand_out_;
         copy_from_mapped(hout, v_.R_, (int64_t) T * HC * N, cs);

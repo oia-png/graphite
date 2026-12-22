@@ -7,6 +7,7 @@
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/mxfp4_neon.hpp"
+#include "basalt/kernels/cpu/mxfp4_units.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -391,6 +392,98 @@ void run_bench() {
     }
 }
 
+// The down matrix kept by hidden unit (mxfp4_units.hpp): there and back gives the rows again, a product has the row
+// kernel's bits whatever share of the hidden values is zero, and a gateless expert's blob with tiles in either layout
+// computes and copies as the pack's blob does.
+int check_units(int n_out, int n_ff) {
+    constexpr size_t kBlock = 17;
+    int bad = 0;
+    const auto differs = [&](const char* what, int kind, double share, int nt) {
+        std::printf("MISMATCH by unit: %s (%d outputs, %d hidden, scales %d, share %g, %d tokens)\n", what, n_out, n_ff, kind, share, nt);
+        ++bad;
+    };
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, n_out, n_ff, f, err)) {
+        std::printf("native_fmt: %s\n", err.c_str());
+        return 1;
+    }
+    cpu::native_fmt_gateless(f, 16.f);
+    const bool in_blobs = cpu::native_units_fit(f);   // (not where another row kernel runs, nor for uneven parts)
+    if (!cpu::mxfp4_units_fits(n_ff, n_out) || in_blobs != (!cpu::cpu_avx512_ok() && n_out % cpu::kMxfp4UnitPart == 0)) {
+        std::printf("FAIL: which layouts fit %d outputs of %d hidden values\n", n_out, n_ff);
+        return 1;
+    }
+    const size_t row = (size_t) n_ff / 32 * kBlock, bytes = (size_t) n_out * row;
+    std::mt19937 rng((uint32_t) (n_out * 31 + n_ff));
+    std::uniform_real_distribution<float> u(0.f, 1.f);
+    std::vector<uint8_t> blob(f.bytes), units(bytes), back(bytes), whole(f.bytes), tmp(cpu::mxfp4_tile_bytes(n_ff));
+    const int blocks = n_ff / 32, tiles = cpu::mxfp4_unit_tiles(n_out);
+    for (int kind = 0; kind < 3; ++kind) {   // ordinary scales, the smallest ones, any
+        for (size_t i = 0; i < f.bytes; ++i) {
+            blob[i] = (uint8_t) rng();
+            if (i % kBlock == 0) blob[i] = kind == 0 ? (uint8_t) (110 + rng() % 30) : kind == 1 ? (uint8_t) (rng() % 4) : (uint8_t) (rng() % 200);
+        }
+        const uint8_t* rows = blob.data() + f.down_off;
+        for (int b = 0; b < blocks; b += 5) cpu::mxfp4_rows_to_units(rows, units.data(), n_ff, n_out, b, std::min(b + 5, blocks));
+        cpu::mxfp4_units_to_rows(units.data(), back.data(), n_ff, n_out, 0, blocks);
+        if (std::memcmp(rows, back.data(), bytes) != 0) differs("there and back", kind, 0, 0);
+
+        // a blob's tiles in their places: one told to stop stays as it was, one turned there and back leaves the pack's blob
+        std::vector<uint8_t> mixed = blob;
+        uint8_t* down = mixed.data() + f.down_off;
+        const std::atomic<bool> stop{true};
+        for (int t = 0; t < tiles; ++t) {
+            if (cpu::mxfp4_turn_tile(down, n_ff, n_out, t, true, tmp.data(), &stop) || mixed != blob) differs("a stopped tile", kind, 0, 0);
+            if (!cpu::mxfp4_turn_tile(down, n_ff, n_out, t, true, tmp.data())) differs("a tile that did not turn", kind, 0, 0);
+            cpu::native_blob_rows(f, mixed.data(), 1u << t, whole.data());
+            if (whole != blob) differs("a blob with a tile by unit", kind, 0, 0);
+            cpu::mxfp4_turn_tile(down, n_ff, n_out, t, false, tmp.data());
+            if (mixed != blob) differs("a tile turned back", kind, 0, 0);
+        }
+        uint32_t mask = 0;   // every other tile by unit
+        for (int t = 0; t < tiles; t += 2)
+            if (cpu::mxfp4_turn_tile(down, n_ff, n_out, t, true, tmp.data())) mask |= 1u << t;
+        cpu::native_blob_rows(f, mixed.data(), mask, whole.data());
+        if (whole != blob) differs("a blob of both layouts", kind, 0, 0);
+
+        for (const double share : {0.0, 0.02, 0.15, 0.5, 1.0})
+            for (const int nt : {1, 2, 3, 8}) {
+                std::vector<std::vector<uint8_t>> q((size_t) nt, std::vector<uint8_t>(f.h_bytes + 64));
+                std::vector<const void*> act;
+                std::vector<float> h((size_t) n_ff);
+                for (auto& t : q) {
+                    for (float& v : h) {
+                        const float x = 0.2f + u(rng);
+                        v = u(rng) < share ? x * x : 0.f;
+                    }
+                    cpu::native_quant_h(f, h.data(), t.data());
+                    act.push_back(t.data());
+                }
+                std::vector<std::vector<float>> want((size_t) nt, std::vector<float>((size_t) n_out, -1.25e30f)), got(want), portable(want), of_blob(want);
+                std::vector<float*> w, g, p, b;
+                for (size_t t = 0; t < (size_t) nt; ++t) {
+                    w.push_back(want[t].data());
+                    g.push_back(got[t].data());
+                    p.push_back(portable[t].data());
+                    b.push_back(of_blob[t].data());
+                }
+                cpu::mxfp4_256_down_rows(rows, row, n_ff, act.data(), nt, w.data(), 0, n_out);
+                for (int r = 0; r < n_out; r += 64) cpu::mxfp4_units_down(units.data(), n_ff, n_out, act.data(), nt, g.data(), r, r + 64);
+                cpu::mxfp4_units_down_scalar(units.data(), n_ff, n_out, act.data(), nt, p.data(), 0, n_out);
+                if (in_blobs)
+                    for (int r = 0; r < n_out; r += 128) cpu::native_down_units(f, mixed.data(), mask, act.data(), nt, b.data(), r, r + 128);
+                const size_t len = (size_t) n_out * sizeof(float);
+                for (size_t t = 0; t < (size_t) nt; ++t) {
+                    if (std::memcmp(w[t], g[t], len) != 0) differs("the product", kind, share, nt);
+                    if (std::memcmp(w[t], p[t], len) != 0) differs("the portable product", kind, share, nt);
+                    if (in_blobs && std::memcmp(w[t], b[t], len) != 0) differs("the product of a blob of both layouts", kind, share, nt);
+                }
+            }
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -436,6 +529,8 @@ int main(int argc, char** argv) {
         if (cpu::mxfp4_256_fits(0, 64) || cpu::mxfp4_256_fits(64, 0) || cpu::mxfp4_256_fits(-64, 64) ||
             !cpu::mxfp4_256_fits(64, 64))
             ++bad;
+        for (const auto [n_out, n_ff] : {std::pair<int, int>{64, 128}, {128, 64}, {320, 192}, {640, 1024}, {768, 4096}})
+            bad += check_units(n_out, n_ff);
     }
     for (Mode m : modes) {
         if (m == Mode::Avx512) continue;

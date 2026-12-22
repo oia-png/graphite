@@ -1,6 +1,7 @@
 // include/basalt/core/diag.hpp - the engine's diagnostic switches, set from the command line before any work starts.
 #pragma once
 
+#include <cstdlib>
 #include <map>
 #include <string>
 
@@ -18,6 +19,7 @@ struct Diag {
     double trace_gap_ms = 0;   ///< --trace-gap-ms MS: a decode gap of MS or more dumps the flight recorder (at most once a minute)
     std::string draft_log;     ///< --draft-log FILE: one line per verify window (width, accepted, ms)
     std::string dump_hidden;   ///< --dump-hidden FILE: the dense stack's prompt chunks' final hidden rows (gru_train's data)
+    std::string route_tap;     ///< --diag-route-tap DIR: each decode row's router inputs and choices (core/route_tap.hpp)
     bool zero_doorbell = false;   ///< --force-zero-doorbell: every window on the zero-doorbell graph (a scheduling test)
     bool main_card_bits = false;   ///< --diag-main-card-bits: a stage on another card computes the main card's bits (its cuBLAS algorithms, the SM count its kernels plan by): the bitwise A/B of a peer or a split against one card
     std::map<std::string, double> exp;   ///< --exp NAME=V: short-lived experiment gates, removed when they resolve
@@ -27,6 +29,23 @@ struct Diag {
 inline Diag& diagnostics() {
     static Diag d;
     return d;
+}
+
+// --exp NAME=VALUE[,...]: each gate into diagnostics().exp; false (with `err`) at an entry without a name and value.
+inline bool parse_exp(const std::string& list, std::string& err) {
+    for (size_t at = 0; at < list.size();) {
+        size_t end = list.find(',', at);
+        if (end == std::string::npos) end = list.size();
+        const std::string kv = list.substr(at, end - at);
+        at = end + 1;
+        const size_t eq = kv.find('=');
+        if (eq == std::string::npos || eq == 0) {
+            err = "--exp needs NAME=VALUE";
+            return false;
+        }
+        diagnostics().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
+    }
+    return true;
 }
 
 // The value of experiment gate `name` (--exp name=V), or `def` when it was not given.

@@ -22,6 +22,15 @@ class Mistral5Model;
 /// (moe_merge) takes once the ticket is done. A layer without such a pair neither rings nor waits; with every expert on the
 /// card (off_card() false) the windows hold no hand-off at all.
 ///
+/// With the bus on (--exp expert-bus=1), the doorbell's host sends part of a layer's experts in RAM places over the bus
+/// into card slots, as many as the measured split gives (the bus and the pool finishing about together), and the card
+/// computes them on the side stream once they land (bus_pass); the pool computes the rest, and the merge leaves the bus's
+/// pairs.
+///
+/// When the tier's visits read the file experts (ExpertTier::visit_reads), an expert only the file holds has no host bytes
+/// in the tables: the visit reads it into a RAM place (ExpertTier::read_visit) while the pool computes the layer's RAM
+/// experts, and the pool computes it from there once the read lands. Nothing reads the file through a mapping.
+///
 /// The tables follow the placement a window late: a window's choices go through the tier's lookups and promotions once
 /// the next window is launched (issue_copies, on the host while that window runs), the promotions' copies go out behind
 /// each layer's experts in that window (after the layer's recorded event) and land before the one after it, so no copy
@@ -56,6 +65,12 @@ public:
     bool peer() const;
     void ring_peer(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream);
     void merge_peer(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream);
+    /// Whether the doorbell sends part of the experts off the card over the bus (--exp expert-bus=1; bus_pass computes them).
+    bool bus() const;
+    /// After the card's own pairs of the layer that just rang, on the same stream: once the host's bus copies of the layer
+    /// landed, the card computes their pairs from `exq` (the rows' q8_1 codes) into `out` (row r * k + slot), with the grouped
+    /// kernel's `scratch`. A plain launch (no programmatic dependence on the kernels before it).
+    void bus_pass(int rows, const void* exq, void* scratch, float* out, cudaStream_t stream);
     /// After the card's own pairs: the host's rows of layer l into `out` (row r * k + slot); then the layer's event. While
     /// it waits on the host, `warm_bytes` at `warm` (the next weights the window reads) come into L2.
     void merge(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream, const void* warm = nullptr,
@@ -63,6 +78,11 @@ public:
     /// Once the window is launched: the window before's choices through the tier's lookups and promotions, then each
     /// layer's queued copies go out behind its event.
     void issue_copies();
+    /// With the route tap (--diag-route-tap): layer l's router input `x` [rows][n_embd], kept for the tap at end_window.
+    void tap(int l, int rows, const float* x, cudaStream_t stream);
+    /// Where layer l's router logits [rows][n_expert] of a decode window go when the tier learns the router's near misses
+    /// (--exp keep-near=TOKENS), null when it does not.
+    float* near_logits(int l, int rows);
     /// At the window's end (before its sync): the choices' log to the host, for the next window's issue_copies.
     void end_window(int rows, cudaStream_t stream);
     /// A session settled at a position: of the last window's rows, the `kept` from `row0` are tokens it kept. Only kept rows are learned (the tier's recency is a function of the accepted tokens, not of the window shapes);
@@ -71,6 +91,9 @@ public:
     /// Before a prompt: every queued copy lands, the tables follow (the prompt reads the places as they are) and the last
     /// window's choices go through the lookups.
     bool prompt_begin(cudaStream_t stream, std::string& err);
+    /// At rest: the experts' RAM places follow what other programs leave (core::ExpertTier::follow_ram). The experts whose
+    /// places went; -1 where the experts stay whatever happens.
+    int64_t follow_ram();
     /// Whether the doorbell's thread hit an error: the bell is aborted for good.
     bool failed(std::string& err) const;
 

@@ -293,6 +293,38 @@ __global__ void router_select_kernel(const float* __restrict__ logits, const flo
                                 weights + (size_t) t * k, sh, held, prior);
 }
 
+// The logit an expert of bias `b` needs for a biased score of `want`: score's inverse.
+__device__ __forceinline__ float needed_logit(float want, float b, int gate) {
+    const float s = want - b;
+    if (gate == 0) return s <= 0.f ? -INFINITY : s * s > 20.f ? s * s : logf(expm1f(s * s));
+    if (gate == 1) {
+        const float q = fminf(fmaxf(s, 1e-6f), 1.f - 1e-6f);
+        return logf(q / (1.f - q));
+    }
+    return s;
+}
+
+// router_near: a block a token of a gate, a thread an expert. The k-th best biased score is the one k - 1 others are ahead of.
+__global__ void router_near_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int stride, int n_tokens,
+                                   int n_expert, int k, int gate, float per_logit, uint8_t* __restrict__ ages) {
+    pdl_wait();
+    pdl_launch_dependents();
+    __shared__ float sb[kMaxExpert];
+    __shared__ float last;
+    const int g = blockIdx.x / n_tokens, t = blockIdx.x % n_tokens, e = threadIdx.x;
+    const float z = logits[((size_t) g * stride + t) * n_expert + e], b = bias ? bias[(size_t) g * n_expert + e] : 0.f;
+    float s = score(z, gate) + b;
+    if (isnan(s)) s = -INFINITY;
+    sb[e] = s;
+    __syncthreads();
+    int rank = 0;
+    for (int j = 0; j < n_expert; ++j) rank += (sb[j] > s) | ((sb[j] == s) & (j < e));
+    if (rank == k - 1) last = s;
+    __syncthreads();
+    const float lacks = rank < k ? 0.f : ceilf((needed_logit(last, b, gate) - z) * per_logit);
+    ages[((size_t) g * n_tokens + t) * n_expert + e] = rank < k ? 0 : lacks >= 1.f ? (uint8_t) fminf(lacks, 255.f) : lacks < 1.f ? 1 : 255;
+}
+
 // G gate rows per block for n_embd == 2304 (576 float4s = 2 * 256 + 64) with PDL overlap: a block reads its tokens'
 // activations once for G rows (2 for a decode window, 8 for a batch window, where those reads bound the launch) while
 // preserving router_logits_row's exact FP32 summation order bit-for-bit, whatever G.
@@ -530,6 +562,16 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
     else
         launch_pdl(router_select_kernel<false>, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
                    (int) a.gate, ids, weights, a.held, 0.0f);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void router_near(const float* logits, const float* bias, int n_gates, int stride, int n_tokens, const RouterArgs& a, float per_logit,
+                 uint8_t* ages, void* stream) {
+    if (n_gates <= 0 || n_tokens <= 0) return;
+    if (a.n_expert > kMaxExpert || a.k < 1 || a.k > a.n_expert || n_tokens > stride)
+        throw std::invalid_argument("router_near: unsupported geometry");
+    launch_pdl(router_near_kernel, dim3(n_gates * n_tokens), dim3(a.n_expert), 0, (cudaStream_t) stream, logits, bias, stride,
+               n_tokens, a.n_expert, a.k, (int) a.gate, per_logit, ages);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

@@ -35,21 +35,32 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     w.R = R;
     w.streams = f((int64_t) R * kStreams * E);
-    w.xa = f(R * E), w.xr = f(R * E), w.xf = f(R * E), w.upd = f(R * E), w.routed = f(R * E), w.hn = f(R * E);
     // In a prompt the routed experts finish before the mixer starts, and the shared MLP
     // follows it on the same stream. A decode window can run the two streams concurrently.
     const bool chunk = R > kRows && !batch;
+    w.routed = f(R * E);
+    if (!chunk) w.xa = f(R * E), w.xr = f(R * E), w.xf = f(R * E), w.upd = f(R * E), w.hn = f(R * E);
     const size_t proj = (size_t) R * proj_width(g) * sizeof(float);
     w.proj = (float*) a(chunk ? std::max(proj, ExpertBufs::hidden_bytes(g, R)) : proj);
     // A block uses either DeltaProduct or sparse attention.
     const int64_t att = (int64_t) R * g.n_head * g.head_dim, idx = (int64_t) R * g.idx_heads * g.idx_dim;
-    w.conv = f(std::max((int64_t) R * g.gdp.conv_cols(), chunk ? att : 0));
+    // A chunk's other rows lie where the mixer's convolution is while no mixer runs (Session::body): first the routed
+    // experts' outputs, the attention's values and a sublayer's update, each done with before the next is written; then the
+    // inputs of the experts and of the MLPs (and the indexer's normed ones), the final states, the mixer's inputs.
+    const int64_t front = std::max<int64_t>({(int64_t) g.n_used * g.n_latent, (int64_t) g.n_head * g.head_dim, E});
+    w.conv = f((int64_t) R * (chunk ? std::max<int64_t>(g.gdp.conv_cols(), front + 3 * E) : g.gdp.conv_cols()));
+    if (chunk) {
+        w.ex_rows = w.att = w.upd = w.conv;
+        w.xr = w.xf = w.xln = w.conv + (int64_t) R * front;
+        w.hn = w.xr + (int64_t) R * E, w.xa = w.hn + (int64_t) R * E;
+    }
     w.ab = f((int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n()));   // a prompt slice's rows also hold their inner products
     const int64_t out = std::max((int64_t) R * g.gdp.out_cols(), chunk ? idx : 0);
     w.go = f(out), w.gn = f(out);
-    w.xln = f(R * E), w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
+    if (!chunk) w.xln = f(R * E);
+    w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
     w.qf = chunk ? w.gn : f(idx), w.qw = f((int64_t) R * kIdxMaxHeads);
-    w.att = chunk ? w.conv : f(att);
+    if (!chunk) w.att = f(att);
     const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
     const int64_t RW = batch ? R : std::min(R, kRows);   // a window's rows
     w.ffh = f(RW * wide);
@@ -67,7 +78,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
         bk::native_expert_gateless(L, g.clamp);
         w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
     }
-    w.ex_rows = f(P * g.n_latent);
+    if (!chunk) w.ex_rows = f(P * g.n_latent);
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
     w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
@@ -413,18 +424,8 @@ bool Session::settle(int64_t pos, std::string& err) {
     }
     const int n = (int) kept;
     m_.experts()->settle_rows(win_row0_, n);
-    const GdpShape& gs = g_.gdp;
-    const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
-    const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
-    if (n == win_rows_) {
-        cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
-    } else {
-        for (const BlockWeights& b : m_.blocks())
-            if (b.b.kind == Kind::Gdp)
-                gdp_scan(rec_conv_ + (size_t) b.state * kRows * cc, rec_ab_ + (size_t) b.state * kRows * abw, abw,
-                         gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
-    }
-    gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
+    // the MTP block's part first: its tokens' rows may have to be read from the pack, and a call that fails there leaves
+    // the conversation as it was (the states below move in place, once)
     if (m_.mtp()) {
         // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
         const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)
@@ -443,6 +444,18 @@ bool Session::settle(int64_t pos, std::string& err) {
         cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
         mtp_next_ = to;
     }
+    const GdpShape& gs = g_.gdp;
+    const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
+    const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
+    if (n == win_rows_) {
+        cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
+    } else {
+        for (const BlockWeights& b : m_.blocks())
+            if (b.b.kind == Kind::Gdp)
+                gdp_scan(rec_conv_ + (size_t) b.state * kRows * cc, rec_ab_ + (size_t) b.state * kRows * abw, abw,
+                         gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
+    }
+    gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
     win_pos_ = pos;
     win_rows_ = 0;
     return true;

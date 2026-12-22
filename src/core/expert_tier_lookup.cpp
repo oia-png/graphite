@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -20,7 +21,7 @@ namespace basalt::core {
 const uint8_t* ExpertTier::blob_of(int layer, int e) const {
     const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
     if (r >= 0) return ram_ptr(layer, e);
-    return file_.data() + blob_off_at(layer, e);
+    return file_.data() ? file_.data() + blob_off_at(layer, e) : nullptr;   // (unmapped: a visit reads it, read_visit)
 }
 
 const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
@@ -34,9 +35,20 @@ void ExpertTier::apply(const Pending& p) {
     res_[in] = p.slot;
     busy_[(size_t) p.slot] = 0;
     free_events_.push_back(p.event);
+    if (p.stage >= 0) free_stages_.push_back(p.stage);
+    if (p.out >= 0 && units_) units_[(size_t) p.place].store(0, std::memory_order_release);   // the card has rows
+    if (p.out >= 0 && homes_.main == 0) {   // back from the card (card_back); a file read may have given it a place since
+        const size_t out = (size_t) p.layer * n_expert_ + p.out;
+        const bool has = ram_idx_[out] >= 0;
+        if (!has) ram_idx_[out] = p.place;
+        place_owner_[(size_t) p.place] = has ? -1 : (int32_t) out;
+        return;
+    }
     if (p.out >= 0) {   // the home that left has its RAM place, and the one that came gives its own up
         ram_idx_[(size_t) p.layer * n_expert_ + p.out] = p.place;
+        place_owner_[(size_t) p.place] = p.layer * n_expert_ + p.out;
         spare_[(size_t) p.layer] = ram_idx_[in];
+        if (ram_idx_[in] >= 0) place_owner_[(size_t) ram_idx_[in]] = -2;
         ram_idx_[in] = -1;
     }
 }
@@ -47,7 +59,9 @@ void ExpertTier::apply(const PeerMove& m) {
     p->admit(m.layer, m.out, -1);
     p->admit(m.layer, m.in, m.slot);
     ram_idx_[base + m.out] = m.place;
+    place_owner_[(size_t) m.place] = (int32_t) (base + m.out);
     spare_[(size_t) m.layer] = ram_idx_[base + m.in];
+    if (ram_idx_[base + m.in] >= 0) place_owner_[(size_t) ram_idx_[base + m.in]] = -2;
     ram_idx_[base + m.in] = -1;
 }
 
@@ -84,6 +98,18 @@ void ExpertTier::land(int layer) {
     peer_moves_.resize(keep);
 }
 
+int ExpertTier::deepest_moving() const {
+    int l = -1;
+    for (const Pending& p : pending_) l = std::max(l, p.layer);
+    for (const Queued& q : queue_) l = std::max(l, q.p.layer);
+    for (const PeerMove& m : peer_moves_) l = std::max(l, m.layer);
+    return l;
+}
+
+bool ExpertTier::moving_far(int layer) const {
+    return std::any_of(peer_moves_.begin(), peer_moves_.end(), [&](const PeerMove& m) { return m.layer == layer; });
+}
+
 void ExpertTier::land_all() {
     finish_bulk();
     issue(-1, kAllPieces);
@@ -105,6 +131,10 @@ void ExpertTier::settle() {
     for (int l = 0; l < (int) late_.size(); ++l) start_late(l);   // no window is in flight: the promised reads go out
     std::string err;
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
+    // the reads ahead land too: no window reads the places now and the tables take them next (the visits took the unused
+    // ones back, so at most a blob or two is still coming)
+    for (const int32_t o : landing_list_) end_read(o, /*wait=*/true);
+    landing_list_.clear();
     land_all();
     for (const auto& [name, st] : std::array<std::pair<const char*, cudaStream_t>, 3>{
              {{"copy", copy_stream_}, {"out", out_stream_}, {"fetch", fetch_stream_}}}) {
@@ -113,7 +143,16 @@ void ExpertTier::settle() {
     }
 }
 
+void ExpertTier::take_stages_back() {
+    for (Pending& p : pending_)
+        if (p.stage >= 0 && cudaEventQuery(events_[(size_t) p.event]) == cudaSuccess) {
+            free_stages_.push_back(p.stage);
+            p.stage = -1;
+        }
+}
+
 void ExpertTier::begin_token(int n_tokens) {
+    take_stages_back();
     if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) n_tokens))
         for (uint16_t& u : uses_) u >>= 1;
     if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) s_.victim_half_life))
@@ -131,7 +170,9 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     const uint64_t now = ++tick_;
     lk.k = k;
-    if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    if (!last_tick_.empty()) last_tick_[(size_t) layer] = now;
+    if (reads_.is_open() && !visit_ && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    if (visit_) std::fill(lk.reading, lk.reading + k, false);
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
         lk.experts[i] = e;
@@ -181,14 +222,31 @@ void ExpertTier::stamp_rows(int layer, const int32_t* ids, int rows, int k, cons
                             const uint64_t* before) {
     const size_t base = (size_t) layer * n_expert_;
     for (int i = 0; i < n_seen; ++i) stamp_[base + (size_t) seen[i]] = before[i];
-    uint64_t at = tick_;
+    uint64_t at = tick_ - 1;   // (the first kept row has the lookup's own tick: a token stays n_layers_ of them)
     for (int r = 0; r < rows; ++r) {
         if (!keep[r]) continue;
         ++at;
-        for (int j = 0; j < k; ++j)
-            if (const int e = ids[r * k + j]; e >= 0 && e < n_expert_) stamp_[base + (size_t) e] = at;
+        for (int j = 0; j < k; ++j) {
+            const int e = ids[r * k + j];
+            if (e < 0 || e >= n_expert_) continue;
+            const size_t o = base + (size_t) e;
+            stamp_[o] = at;
+            if (often_.empty()) continue;
+            often_[o] = std::log2(std::exp2(often_now(o, at)) + 1.0f);
+            often_at_[o] = at;
+            near_[o] = at + use_worth(o, at);
+        }
     }
-    tick_ = at;   // a stamp is never ahead of the tick
+    tick_ = std::max(tick_, at);   // a stamp is never ahead of the tick
+}
+
+float ExpertTier::often_now(size_t o, uint64_t at) const {
+    return often_[o] - (float) (at - std::min(at, often_at_[o])) / (float) (core::policy::kKeepHalfLife * n_layers_);
+}
+
+uint64_t ExpertTier::use_worth(size_t o, uint64_t at) const {
+    const float doublings = often_.empty() ? 0.0f : often_now(o, at);
+    return doublings > 0.0f ? (uint64_t) (doublings * (float) (s_.keep_use * n_layers_)) : 0;
 }
 
 std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
@@ -245,8 +303,7 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
 }
 
 const uint8_t* ExpertTier::host_blob(int layer, int e) const {
-    if (pinned(layer, e) || homes_.file > 0) return blob_of(layer, e);
-    return nullptr;
+    return pinned(layer, e) || homes_.file > 0 ? blob_of(layer, e) : nullptr;
 }
 
 const uint8_t* ExpertTier::pinned_blob(int layer, int e) const {
@@ -416,13 +473,19 @@ void ExpertTier::finish_cpu() {
     }
 }
 
-int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes) const {
+int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes, const int32_t* skip,
+                                int n_skip) const {
     int32_t slot = -1;
     best = ~0ull;
     uint16_t best_looks = 0;
     uint64_t best_cap = ~0ull;
     bool best_empty = false;
     const size_t base = (size_t) layer * n_expert_;
+    const auto skipped = [&](int32_t o) {
+        for (int i = 0; i < n_skip; ++i)
+            if (skip[i] == o) return true;
+        return false;
+    };
     auto scan = [&](int64_t lo, int64_t n) {
         for (int64_t s = lo; s < lo + n; ++s) {
             if (busy_[(size_t) s]) continue;
@@ -430,6 +493,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             if (need_bytes > 0 && cap < need_bytes) continue;
             const int32_t o = owner_[(size_t) s];
             const bool empty = o < 0;
+            if (!empty && skip && skipped(o)) continue;
             const uint64_t st = empty ? 0 : stamp_[base + o];
             if (!looks_.empty()) {   // by use: an empty slot first (tightest fit), and an expert this very lookup uses stays
                 if (!empty && st == tick_) continue;
@@ -497,11 +561,41 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     const uint64_t out_bytes = out_e >= 0 ? blob_bytes_at(layer, out_e) : slot_stride;
     // `slot` is global (peer_owner_'s); the card is told its own number for it
     const int32_t local = core::policy::local_slot(blocks_, homes_.peer, layer, (int) (slot - (int64_t) layer * homes_.peer));
-    peer_moves_.push_back({layer, e, out_e, local, place, ram_[(size_t) layer] + (size_t) place * slot_stride, src,
-                           in_bytes, out_bytes});
+    peer_moves_.push_back({layer, e, out_e, local, place, place_ptr(place), src, in_bytes, out_bytes});
     peer_owner_[(size_t) slot] = e;
     ++promoted_;
     return true;
+}
+
+int32_t ExpertTier::place_back(int layer, int out) {
+    if (!visit_ || (!ram_compact_.empty() && ram_compact_[(size_t) layer])) return -1;
+    const size_t base = (size_t) layer * n_expert_;
+    int best = -1;
+    uint64_t age = age_of(base + (size_t) out);
+    for (int e = 0; e < n_expert_ && age > 0; ++e) {
+        const size_t i = base + (size_t) e;
+        const int32_t p = ram_idx_[i];
+        // not the experts of this very lookup, whose copies may be queued, nor a place a read still fills
+        if (p < 0 || stamp_[i] == tick_ || landing_[i] != 0 || !cuda_pinned(p / span_places_) || (units_ && turning_[(size_t) p]) ||
+            s_.layers[(size_t) (p / span_places_)].blob_bytes < blob_bytes_at(layer, out))
+            continue;
+        const uint64_t a = res_[i] >= 0 ? 0 : age_of(i);   // the card computes its own: their RAM copies go first
+        if (a < age) {
+            age = a;
+            best = e;
+        }
+    }
+    if (best < 0) return -1;
+    const size_t i = base + (size_t) best;
+    const int32_t p = ram_idx_[i];
+    ram_idx_[i] = -1;
+    place_owner_[(size_t) p] = -2;   // nobody's until the bytes are in it (apply)
+    if (ahead_[i]) {
+        ahead_[i] = 0;
+        ++ahead_lost_;
+    }
+    ++backs_;
+    return p;
 }
 
 int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too, bool whole, bool later) {
@@ -515,6 +609,17 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     if (slot < 0 || best == tick_) return -1;   // every fitting slot is in use by this very lookup
     const bool home = homes_.main > 0 && slot < base_slots();
     if (home && spare_[(size_t) layer] < 0) return -1;   // compact RAM has no swap spare; homes stay pinned
+    int stage = -1;
+    if (pinned(layer, e) && (s_.diag_stage_all || units_ || !ram_registered(layer, e))) {
+        // a pageable place, or one that may be by hidden unit: through a buffer the copy engine reads, filled with rows
+        if (free_stages_.empty()) return -1;
+        stage = free_stages_.back();
+        free_stages_.pop_back();
+        fills_.push_back({stage, layer, e});
+        if (!later) fill_stages();
+        src = stage_pin_ + (size_t) stage * stage_bytes_;
+        ++staged_;
+    }
     const int32_t o = owner_[(size_t) slot];
     if (o >= 0) res_[(size_t) layer * n_expert_ + o] = -1;
     owner_[(size_t) slot] = e;
@@ -532,22 +637,62 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     if (home) {   // the home's bytes first: the stream keeps the order
         place = spare_[(size_t) layer];
         spare_[(size_t) layer] = -1;
+    } else if (s_.card_back && homes_.main == 0 && o >= 0 && !pinned(layer, o)) {
+        place = place_back(layer, o);
     }
+    const bool leaves = place >= 0;   // the slot's expert goes to a RAM place
     const int ev = free_events_.back();
     free_events_.pop_back();
     ++promoted_;
     ++claims_;
     if (later) {
-        Queued q{{layer, e, slot, ev, home ? o : -1, place}, dst, src,
-                 home ? ram_[(size_t) layer] + (size_t) place * slot_stride : nullptr, bytes, home_bytes};
+        Queued q{{layer, e, slot, ev, leaves ? o : -1, place, stage}, dst, src, leaves ? place_ptr(place) : nullptr, bytes, home_bytes};
         queue_.push_back(q);
         return slot;
     }
-    if (home) pieces(ram_[(size_t) layer] + (size_t) place * slot_stride, dst, home_bytes, cudaMemcpyDeviceToHost);
+    if (leaves) pieces(place_ptr(place), dst, home_bytes, cudaMemcpyDeviceToHost);
     pieces(dst, src, bytes, cudaMemcpyHostToDevice);
     cudaEventRecord(events_[(size_t) ev], stream);
-    pending_.push_back({layer, e, slot, ev, home ? o : -1, place});
+    pending_.push_back({layer, e, slot, ev, leaves ? o : -1, place, stage});
     return slot;
+}
+
+const uint8_t* ExpertTier::claim_now(int layer, int e, const uint8_t* src, uint8_t* stage, cudaStream_t stream,
+                                     const int32_t* in_use, int n_use) {
+    if (s_.diag_tier_frozen || tier_failed_ || !src) return nullptr;
+    const size_t idx = (size_t) layer * n_expert_ + (size_t) e;
+    if (res_[idx] >= 0) return slot_ptr(res_[idx]);   // landed since the window's tables were written (they say off the card)
+    if (claims_ >= claim_cap_ || free_events_.empty()) return nullptr;
+    const int64_t lo = homes_.main == 0 ? base_lo_[(size_t) layer] : 0, n = homes_.main == 0 ? live_n(layer) : 0;
+    const auto owns_e = [&](int64_t s0, int64_t count) {
+        for (int64_t s = s0; s < s0 + count; ++s)
+            if (owner_[(size_t) s] == e) return true;
+        return false;
+    };
+    if (owns_e(lo, n) || (ext_per_layer_ && owns_e(base_slots() + (int64_t) layer * ext_per_layer_, ext_per_layer_)))
+        return nullptr;   // a copy of it is under way
+    uint64_t best = ~0ull;
+    const uint64_t bytes = blob_bytes_at(layer, e);
+    const int32_t slot = oldest_slot(layer, /*homes_too=*/false, best, bytes, in_use, n_use);
+    if (slot < 0) return nullptr;
+    if (stage) {
+        std::memcpy(stage, src, bytes);
+        src = stage;
+    }
+    const int32_t o = owner_[(size_t) slot];
+    if (o >= 0) res_[(size_t) layer * n_expert_ + o] = -1;
+    owner_[(size_t) slot] = e;
+    busy_[(size_t) slot] = 1;
+    stamp_[idx] = tick_;
+    uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
+    const int ev = free_events_.back();
+    free_events_.pop_back();
+    ++claims_;
+    ++claimed_now_;
+    cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream);
+    cudaEventRecord(events_[(size_t) ev], stream);
+    pending_.push_back({layer, e, slot, ev, -1, -1});
+    return dst;
 }
 
 void ExpertTier::mark_gap(cudaStream_t main) {
@@ -576,7 +721,13 @@ void ExpertTier::issue_peer(int layer, int pieces) {
         for (PeerMove& m = peer_moves_[i]; m.in_off < m.in_bytes && pieces > 0; --pieces) piece(m);
 }
 
+void ExpertTier::fill_stages() {
+    for (const StageFill& f : fills_) (void) read_host(f.layer, f.expert, stage_pin_ + (size_t) f.stage * stage_bytes_);
+    fills_.clear();
+}
+
 void ExpertTier::issue(int layer, int pieces) {
+    if (!fills_.empty()) fill_stages();
     if (gap_marked_) {
         cudaStreamWaitEvent(copy_stream_, gap_ev_, 0);
         cudaStreamWaitEvent(out_stream_, gap_ev_, 0);
@@ -691,7 +842,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // Without scratch, only an expert that earned a permanent slot goes over the bus; with non-evicting fetch scratch,
     // every pinned RAM miss is eligible (hot ones claim a permanent slot, cold ones stage in scratch without thrashing LRU).
     const auto eligible = [&](int i) {
-        return !lk.dropped[i] && pinned(layer, lk.experts[i]) && cuda_pinned(layer) &&
+        return !lk.dropped[i] && ram_registered(layer, lk.experts[i]) &&
                (use_scratch || s_.admit_uses == 0 || lk.again[i]);
     };
     for (int i = 0; i < lk.k; ++i)
@@ -840,7 +991,11 @@ void ExpertTier::release_fetch(cudaStream_t main) {
 void ExpertTier::promote(int layer, const Lookup& lk) {
     if (s_.diag_tier_frozen) return;
     for (int i = 0; i < lk.k; ++i) {
-        if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i]) || !cuda_pinned(layer)) continue;   // pinned sources only
+        if (lk.dev[i] || lk.fetched[i] || lk.dropped[i]) continue;
+        // from a place the driver knows, or through a buffer
+        if ((units_ || !ram_registered(layer, lk.experts[i])) && (free_stages_.empty() || !pinned(layer, lk.experts[i]))) continue;
+        if (reading_out(layer, lk.experts[i])) continue;   // (a read ahead still filling its place)
+        if (units_ && turning_[(size_t) place_of(layer, lk.experts[i])]) continue;
         // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
         if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) continue;
         if (s_.admit_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its victim

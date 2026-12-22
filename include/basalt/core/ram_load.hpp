@@ -39,7 +39,17 @@ RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const s
                const uint8_t** device = nullptr);
 void unpin_ram(void* base, const RamPin& pin);
 
-/// Owns an expert RAM span. Pinning may come from host VMM, otherwise pin_ram registers it after the read.
+/// How an expert RAM span gets page-locked, which decides how fast a card's copy engine reads it.
+enum class RamKind {
+    Vmm,          ///< host VMM where the platform prefers it, pinned as it is allocated; elsewhere as Registered
+    HostAlloc,    ///< cudaHostAlloc: the driver allocates it page-locked, inside the bounds of the host VMM spans
+    Registered,   ///< ordinary memory, registered with the driver after the read
+};
+const char* ram_kind_name(RamKind kind);
+/// The kind the RAM tiers take: Vmm, or --exp ram-kind=1 HostAlloc, =2 Registered.
+RamKind ram_kind();
+
+/// Owns an expert RAM span. Pinning may come with the allocation (RamKind), otherwise pin_ram registers it after the read.
 /// Ordinary registrations must be removed before reset; allocation-backed pins live until reset.
 class RamAllocation {
 public:
@@ -49,10 +59,10 @@ public:
     RamAllocation& operator=(RamAllocation&& other) noexcept;
     RamAllocation(const RamAllocation&) = delete;
     RamAllocation& operator=(const RamAllocation&) = delete;
-    /// `pin` permits allocation-backed pinning; ordinary memory is registered separately after the read.  `huge`: back
-    /// ordinary memory with transparent huge pages (see pin_reaches_cma).  `all_devices`: map host VMM on all cards
-    /// (true for shared/peer arenas, false for a card-private tier such as a per-card layer split).
-    bool allocate(uint64_t bytes, bool pin = true, bool huge = true, bool all_devices = true);
+    /// A span over the kind's pin budget, or refused by the driver, is ordinary memory.  `huge`: back ordinary memory with
+    /// transparent huge pages (see pin_reaches_cma).  `all_devices`: map the pinned kinds on all cards (true for
+    /// shared/peer arenas, false for a card-private tier such as a per-card layer split).
+    bool allocate(uint64_t bytes, RamKind kind = RamKind::Vmm, bool huge = true, bool all_devices = true);
     void reset();
     uint8_t* data() const { return data_; }
     uint64_t bytes() const { return bytes_; }
@@ -60,9 +70,11 @@ public:
     bool allocation_pinned() const { return allocation_pinned_; }
     bool vmm_capped() const { return vmm_capped_; }
 private:
+    void free_pinned();
     uint8_t* data_ = nullptr;
     uint64_t bytes_ = 0, capacity_ = 0;
     bool allocation_pinned_ = false;
+    bool host_alloc_ = false;   ///< the pinned span is cudaHostAlloc's, not host VMM's
     bool vmm_capped_ = false;
     bool vmm_shared_ = false;
     int vmm_device_ = -1;

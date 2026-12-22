@@ -29,7 +29,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
                                                                 const unsigned long long* __restrict__ tab,
                                                                 const float* __restrict__ x, int width, int layer, float* x_m,
                                                                 int32_t* ids_m, MoeBell* bell, uint32_t* seq, uint32_t mode,
-                                                                const uint8_t* __restrict__ has) {
+                                                                const uint8_t* __restrict__ has, uint32_t* gate) {
     namespace bk = basalt::kernels;
     __shared__ uint32_t off_rows[kBatchCap / 32], any, stopped;
     const int n = rows * k;
@@ -44,7 +44,10 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
         }
     }
     __syncthreads();
-    if (!any) return;
+    if (!any) {
+        if (gate && threadIdx.x == 0) *gate = 0;
+        return;
+    }
     uint32_t ticket = 0;
     if (threadIdx.x == 0) {
         ticket = *seq + 1;
@@ -53,6 +56,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
         stopped = bk::doorbell_load_acquire(&bell->abort);
     }
     __syncthreads();
+    if (gate && threadIdx.x == 0) *gate = stopped ? 0u : ticket;
     if (stopped) return;
     for (int i = threadIdx.x; i < n; i += kRingThreads) {
         const int e = ids[i];
@@ -72,7 +76,8 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
                                                                  const unsigned long long* __restrict__ tab,
                                                                  const float* host_rows, float* __restrict__ out, int width,
                                                                  MoeBell* bell, const uint32_t* seq, int n,
-                                                                 const char* warm, size_t warm_bytes, PeerLink link) {
+                                                                 const char* warm, size_t warm_bytes, PeerLink link,
+                                                                 const uint8_t* bus_pair) {
     namespace bk = basalt::kernels;
     const int p = blockIdx.x;
     if (p >= n) {   // a warming block: the next weights into L2 while a pair waits on the host
@@ -88,8 +93,11 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
     if (e < 0 || tab[e]) return;
     const bool peer = link.has != nullptr && link.has[e];   // the peer card's pair: its flag was waited for (peer_wait)
     __shared__ uint32_t taken;
-    if (threadIdx.x == 0)
+    if (threadIdx.x == 0) {
         taken = peer ? load_flag(link.done) >= load_flag(link.sent) : bk::doorbell_spin(&bell->done, *seq, &bell->abort, 8);
+        // a pair the bus pass computed keeps its row (the host marked it before the ticket was done)
+        if (taken && !peer && bus_pair && *(volatile const uint8_t*) (bus_pair + p)) taken = 0;
+    }
     __syncthreads();
     if (!taken) return;
     const float* src = peer ? link.rows : host_rows;
@@ -97,29 +105,61 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
     for (int c = threadIdx.x; c < width; c += kRingThreads) o[c] = __ldcv(src + (size_t) p * width + c);
 }
 
+// One block: the layer's bus plan from the host's mapped arrays to the card's, once the host decided and the copies landed.
+__global__ void __launch_bounds__(kRingThreads) moe_bus_take_kernel(MoeBusWires w, MoeBell* bell) {
+    namespace bk = basalt::kernels;
+    __shared__ uint32_t n, m;
+    if (threadIdx.x == 0) {
+        n = 0;
+        m = 0;
+        const uint32_t t = *(volatile const uint32_t*) w.gate;
+        if (t != 0 && bk::doorbell_spin(&w.plan->decided, t, &bell->abort, 8)) {
+            const uint32_t g = bk::doorbell_load_relaxed(&w.plan->groups);
+            if (g == 0 || bk::doorbell_spin(w.landed, t, &bell->abort, 8)) {
+                n = g < (uint32_t) kBusSlots ? g : (uint32_t) kBusSlots;
+                m = n ? bk::doorbell_load_relaxed(&w.plan->entries) : 0u;
+            }
+        }
+    }
+    __syncthreads();
+    for (uint32_t i = threadIdx.x; i < n; i += kRingThreads) w.ptr[i] = *(volatile const unsigned long long*) (w.h_ptr + i);
+    for (uint32_t i = threadIdx.x; i <= n; i += kRingThreads) w.start[i] = *(volatile const int32_t*) (w.h_start + i);
+    for (uint32_t i = threadIdx.x; i < m; i += kRingThreads) {
+        w.dst[i] = *(volatile const int32_t*) (w.h_dst + i);
+        w.tok[i] = *(volatile const int32_t*) (w.h_tok + i);
+    }
+    if (threadIdx.x == 0) *w.n_groups = (int32_t) n;
+}
+
 }  // namespace
 
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
-              float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only, const uint8_t* peer_has) {
+              float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only, const uint8_t* peer_has,
+              uint32_t* gate) {
     if (rows <= 0) return;
     if (rows > kBatchCap || rows * k > 16 * kBatchCap || layer < 0 || layer > 0xff)
         throw std::runtime_error("mistral5 moe_ring: rows, pairs or layer");
     moe_ring_kernel<<<1, kRingThreads, 0, (cudaStream_t) stream>>>(ids, rows, k, tab, x, width, layer, x_m, ids_m, bell, seq,
-                                                                   peer_only ? 3u : 1u, peer_only ? nullptr : peer_has);
+                                                                   peer_only ? 3u : 1u, peer_only ? nullptr : peer_has, gate);
     check("moe_ring");
 }
 
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm, size_t warm_bytes,
-               const PeerLink& link) {
+               const PeerLink& link, const uint8_t* bus_pair) {
     if (rows <= 0) return;
     // The return buffer is shared by the layers: wait once on this stream even for a layer without peer picks, so the next
     // layer's copy cannot overwrite it while an earlier one is still in flight.
     if (link.has) peer_wait(link, stream, warm, warm_bytes);
     const int n = rows * k, warmers = warm && warm_bytes ? kWarmBlocks : 0;
     moe_merge_kernel<<<(unsigned) (n + warmers), kRingThreads, 0, (cudaStream_t) stream>>>(
-        ids, tab, host_rows, out, width, bell, seq, n, static_cast<const char*>(warm), warm_bytes, link);
+        ids, tab, host_rows, out, width, bell, seq, n, static_cast<const char*>(warm), warm_bytes, link, bus_pair);
     check("moe_merge");
+}
+
+void moe_bus_take(const MoeBusWires& w, MoeBell* bell, void* stream) {
+    moe_bus_take_kernel<<<1, kRingThreads, 0, (cudaStream_t) stream>>>(w, bell);
+    check("moe_bus_take");
 }
 
 }  // namespace basalt::models::mistral5

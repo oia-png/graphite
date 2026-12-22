@@ -53,12 +53,25 @@ public:
     /// Whether the open file is read around the file cache. False for `mapped_elsewhere` on Windows, or when Linux
     /// fell back to buffered reads after `O_DIRECT` returned `EINVAL`.
     bool bypasses_cache() const;
+    /// How the reads go out, for a log line: "overlapped", "io_uring" or "threads" (one read at a time each).
+    const char* how() const;
+    /// Whether open()'s workers only issue the reads (Windows): one is enough beside a caller that issues them itself.
+    /// Elsewhere, where the system gives no io_uring, a worker holds its read until the read is over.
+#if defined(_WIN32)
+    static constexpr bool kWorkersOnlyIssue = true;
+#else
+    static constexpr bool kWorkersOnlyIssue = false;
+#endif
     uint64_t size() const;
     static constexpr uint32_t alignment() { return 4096; }
 
     /// Queue one read. Returns false (and sets `err`) if the request could not be queued; a queued request
     /// always produces exactly one completion.
     bool submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err);
+
+    /// As submit, but the calling thread issues the read itself: for a caller that waits for a few reads next and would
+    /// otherwise pay for an issuing thread waking up first.
+    bool issue(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err);
 
     /// Queue a batch of reads in one submission; returns how many leading requests were accepted (all `count` on
     /// success; on failure sets `err` and leaves the remaining requests unqueued). Every accepted request produces

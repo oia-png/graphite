@@ -521,6 +521,21 @@ void release_free_heap() {
 #endif
 }
 
+uint64_t discard_pages(void* p, uint64_t bytes) {
+#if defined(_WIN32)
+    static const uintptr_t page = [] { SYSTEM_INFO si; GetSystemInfo(&si); return (uintptr_t) si.dwPageSize; }();
+#else
+    static const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+#endif
+    const uintptr_t lo = ((uintptr_t) p + page - 1) / page * page, hi = ((uintptr_t) p + bytes) / page * page;
+    if (p == nullptr || hi <= lo) return 0;
+#if defined(_WIN32)
+    return DiscardVirtualMemory((void*) lo, (SIZE_T) (hi - lo)) == ERROR_SUCCESS ? hi - lo : 0;
+#else
+    return madvise((void*) lo, (size_t) (hi - lo), MADV_DONTNEED) == 0 ? hi - lo : 0;
+#endif
+}
+
 namespace {
 std::atomic<bool> g_guard_on{false};
 std::atomic<RamLevel> g_guard_level{RamLevel::Ok};

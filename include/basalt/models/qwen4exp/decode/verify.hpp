@@ -54,6 +54,7 @@ class LoadPlan;
 
 class NativeHead;
 class PeerExperts;
+class RouteTap;
 struct DecMoe;
 
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
@@ -514,6 +515,14 @@ private:
     ExpertSource* warm_src_ = nullptr;
     DecMoe* dm_ = nullptr;   // the device-planned MoE tail (null: off)
     int dm_rows_ = 0;        // the rows of a window it holds
+    // --diag-route-tap (core/route_tap.hpp): each layer's router input and choice copied out behind its router, the
+    // residency once a window, handed to the tap at the window's end; null when off
+    RouteTap* tap_ = nullptr;
+    float* tap_x_ = nullptr;       ///< pinned [n_layers][max_t][n_embd]
+    int32_t* tap_ids_ = nullptr;   ///< pinned [n_layers][max_t][k]
+    int32_t* tap_res_ = nullptr;   ///< pinned [n_layers][n_expert]: slot or -1, as the window looked them up
+    bool tap_open(std::string& err);
+    void tap_free();
     /// The rows a window holds when `init` is asked for `max_t`: at most as many as fit their entries in the device plan.
     static int plan_rows(const ModelGeometry& g, int64_t k, int max_t);
     // the window's sizes that the arena's layout reads: the vocabulary, the selection width, the index blocks, the plan

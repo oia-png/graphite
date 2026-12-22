@@ -182,6 +182,7 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     if (cards() > 1) {
         s.profile_layers = g.n_layers - g.n_dense;
         s.profile_layer_lo = lo - g.n_dense;
+        s.split_stage = true;
     }
     s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;

@@ -33,6 +33,7 @@
 #include <mutex>
 #include <semaphore>
 #include <thread>
+#include <string>
 #include <vector>
 
 namespace basalt::kernels::cpu {
@@ -48,6 +49,8 @@ struct ExpertJobMulti {
     const void* nact[MAXT] = {};
     /// optional per-job format override for v8 per-expert layers (falls back to batch format when null).
     const NativeFmt* fmt = nullptr;
+    /// The tiles of the blob's down matrix kept by hidden unit (bit t: tile t; native_down_units), 0: all in rows.
+    uint32_t units = 0;
 };
 
 /// How worker threads are allocated across physical/logical CPU cores.  `All` uses every core and is the default; the
@@ -173,6 +176,19 @@ public:
     /// The native batches' time shared out by bytes, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
+    /// Per worker, over the native batches of start/finish pairs: the batches it joined and the ones that ended without
+    /// it, the ms from a batch's publish until it left the park (wake-up), the ms it drained (busy), the ms from its
+    /// last task until the batch ended (its idle tail), and how many batches it began on a performance core's logical
+    /// processor (the first p_threads of the topology). Each worker writes only its own; read them between batches.
+    struct WorkerTimes {
+        int64_t batches = 0, missed = 0, on_p = 0;
+        double wake_ms = 0, busy_ms = 0, tail_ms = 0;
+    };
+    std::vector<WorkerTimes> worker_times() const;
+    /// worker_times summed over the workers (no allocation: a caller may take it around each batch).
+    WorkerTimes worker_totals() const;
+    /// Their sum as report lines (empty without native batches).
+    std::vector<std::string> worker_report() const;
 
     /// Total `_mm_pause` iterations spent waiting are not counted - see the note on the
     /// atomics below.  Counting needs a LOCKED read-modify-write in the park loop, which would add to the
@@ -276,6 +292,14 @@ private:
     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
                              kWaitDone = -12;
     std::unique_ptr<std::atomic<int32_t>[]> wstate_;
+    /// worker_times' counters: the worker's own line, the tail and missed batches the host's (after wait_done)
+    struct alignas(64) WorkerClock {
+        std::atomic<int64_t> batches{0}, on_p{0}, wake_ns{0}, busy_ns{0}, drain_end{0};
+        std::atomic<uint32_t> last_epoch{0};
+        int64_t tail_ns = 0, missed = 0;
+    };
+    std::unique_ptr<WorkerClock[]> wclock_;
+    std::atomic<int64_t> publish_ns_{0};   ///< when the last batch was published (steady clock, ns)
     std::atomic<int32_t> hstate_{kIdle};
     std::atomic<int64_t> hstate_ms_{0};
     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index

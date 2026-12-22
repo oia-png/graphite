@@ -405,6 +405,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             route_tail_skip(v_.ids_, v_.w_, held, n * (int) K, (int) K, v_.route_tail_skip_, (int) g.n_expert,
                             v_.dm_->route_counts, cs);
     }
+    if (v_.tap_ != nullptr && !v_.batch_rec_) {   // --diag-route-tap: the router's input and choice, behind it on this stream
+        cudaMemcpyAsync(v_.tap_x_ + (size_t) (l * MT) * N, v_.mixed_, (size_t) n * N * sizeof(float), cudaMemcpyDeviceToHost, cs);
+        cudaMemcpyAsync(v_.tap_ids_ + (size_t) (l * MT) * K, v_.ids_, (size_t) n * K * sizeof(int32_t), cudaMemcpyDeviceToHost, cs);
+    }
     if (dm) {   // the tiers, CUDA0's plan, the q8_1 rows and the rings in one launch
         DmRouteArgs ra;
         ra.ids = v_.ids_; ra.x = xm; ra.n_tok = n; ra.k = (int) K; ra.n_embd = (int) N;

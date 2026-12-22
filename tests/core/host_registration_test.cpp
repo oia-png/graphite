@@ -128,7 +128,7 @@ int main() {
     // Both tier layouts use the same owner, including ordinary registration and move/cleanup of a loaded span.
     std::vector<RamAllocation> allocations(2);
     require(allocations[0].allocate(chunk + 1), "allocate shared expert span");
-    require(allocations[1].allocate(chunk + 1, false), "allocate ordinary fallback span");
+    require(allocations[1].allocate(chunk + 1, RamKind::Registered), "allocate ordinary fallback span");
     require(!allocations[1].allocation_pinned(), "pageable allocation became allocation-pinned");
     for (auto& span : allocations) std::memset(span.data(), 0x71, (size_t) span.bytes());
     auto pins = pin_ram_spans(allocations, false);
@@ -158,6 +158,29 @@ int main() {
     require(!moved.allocate(~uint64_t(0)) && !moved.data(), "allocation overflow");
     allocations.clear();
     ck(cudaGetLastError());
+
+    // The driver's own page-locked allocation: pinned as it is allocated, moved and freed by its owner, never registered.
+    for (const bool all : {true, false}) {
+        std::vector<RamAllocation> spans(2);
+        for (auto& s : spans) {
+            require(s.allocate(chunk + 1, RamKind::HostAlloc, true, all), "allocate a driver span");
+            std::memset(s.data(), 0x4e, (size_t) s.bytes());
+        }
+        auto held = pin_ram_spans(spans, false);
+        for (size_t i = 0; i < spans.size(); ++i) {
+            std::printf("driver span %zu: %s\n", i, spans[i].allocation_pinned() ? "pinned by its allocation" : "over the budget");
+            require(held[i].allocation_backed == spans[i].allocation_pinned(), "wrong pin ownership of a driver span");
+            if (spans[i].allocation_pinned()) require(held[i].registered_bytes >= spans[i].bytes(), "a driver span is not covered");
+            roundtrip(spans[i].data(), (size_t) spans[i].bytes(), all ? cards : 1);
+            unpin_ram(spans[i].data(), held[i]);
+        }
+        RamAllocation taken = std::move(spans[0]);
+        require(!spans[0].data() && taken.data()[chunk] == 0x4e, "driver span move lost its bytes");
+        taken.reset();
+        require(!taken.data() && !taken.allocation_pinned(), "driver span reset retained ownership");
+        spans.clear();
+        ck(cudaGetLastError());
+    }
 
     if constexpr (kPreferHostVmm) {
         const bool host_vmm = vmm::host_granularity() > 0;
@@ -199,7 +222,7 @@ int main() {
             require(vmm::driver_entry("cuMemGetAccess", mem_access), "query host mapping permissions");
             ck(cudaSetDevice(0));
             RamAllocation local_span;
-            require(local_span.allocate(chunk + 1, true, true, /*all_devices=*/false) && local_span.allocation_pinned(),
+            require(local_span.allocate(chunk + 1, RamKind::Vmm, true, /*all_devices=*/false) && local_span.allocation_pinned(),
                     "single-device host VMM allocation");
             std::memset(local_span.data(), 0x5c, chunk + 1);
             roundtrip(local_span.data(), chunk + 1, 1);

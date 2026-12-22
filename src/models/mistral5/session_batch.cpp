@@ -62,7 +62,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     core::window_sync::host_sync(b.stage_ev[slot]);
     int32_t* io = b.io_h + (size_t) slot * 2 * b.w.R;
     std::fill(io, io + 2 * b.w.R, 0);
-    std::copy(v.w.tokens.begin(), v.w.tokens.end(), io);
+    if (!m_.embedding().place(v.w.tokens.data(), (int) v.w.tokens.size(), io, stream_, err)) return false;
     std::copy(v.w.positions.begin(), v.w.positions.end(), io + b.w.R);
     cudaMemcpyAsync(b.w.io, io, (size_t) 2 * b.w.R * 4, cudaMemcpyHostToDevice, stream_);
     stage_row_kv(slot, false);
@@ -98,7 +98,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     Work& w = m_.batch().w;
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
-        embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
+        embed_streams(m_.embedding().dev(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
         body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true);
     } catch (const std::exception& e) {
         err = e.what();

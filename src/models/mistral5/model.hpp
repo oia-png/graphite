@@ -5,6 +5,7 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/token_table.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/spec/draft_ctx.hpp"
@@ -97,8 +98,10 @@ public:
     const Geometry& geo() const { return pack_.geo; }
     const std::vector<BlockWeights>& blocks() const { return blocks_; }
     const MtpWeights* mtp() const { return mtp_ ? &mtp_w_ : nullptr; }
-    const uint16_t* embedding() const { return embd_dev_; }
-    const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
+    /// The token embedding: a window gathers from dev() by the numbers place() gives its tokens.
+    core::TokenTable& embedding() const { return embd_; }
+    /// --exp keep-near's default (experts.cpp).
+    static constexpr int kKeepNear = 32;
     const Mx8& head() const { return head_; }
     /// The MTP block's head: the rows of the draft vocabulary's tokens (draft_map: a row's token), else the whole head
     /// (draft_map null).
@@ -158,6 +161,7 @@ private:
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes);
     bool draft_vocab(std::string& err);
+    bool reads_experts(const model::LoadRequest& req, uint64_t table) const;
     bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
 
     Pack pack_;
@@ -168,8 +172,8 @@ private:
     bool mtp_ = false;
     int drafts_ = 0;
     std::vector<void*> dev_;
-    uint16_t* embd_host_ = nullptr;
-    uint16_t* embd_dev_ = nullptr;
+    uint16_t* embd_host_ = nullptr;    // the whole table in host memory, which embd_ reads (null: in VRAM, or on demand)
+    mutable core::TokenTable embd_;
     Mx8 head_;
     Mx8 dhead_;
     int32_t* dmap_ = nullptr;

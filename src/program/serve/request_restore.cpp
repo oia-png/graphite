@@ -284,7 +284,10 @@ Flow Request::restore() {
     // few tokens (the server's wrap-up after a thinking budget) is part of a reply already streaming: no wait.
     // RAM that stayed low through a whole wait sits there (the machine's steady state): the requests after it start
     // at once, until the guard reads RAM back above its floor.
+    // What the model can fill again later goes first: the guard's next readings then decide the rest.
     mark_first_phase(FirstTokenTiming::Match);
+    if (basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Ok && runtime_.follow_ram())
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
     const basalt::platform::RamLevel ram_at_start = basalt::platform::ram_guard_level();
     if (ram_at_start == basalt::platform::RamLevel::Ok) runtime_.ram_low_steady = false;
     if (!runtime_.batch_on() && ram_at_start != basalt::platform::RamLevel::Ok) {

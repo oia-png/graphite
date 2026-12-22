@@ -54,19 +54,21 @@ __device__ float block_sum(float v) {
 __device__ __forceinline__ float softplusf(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
 
 // The table may sit in host memory (a read there is one round trip over the bus), so a thread issues all its row's loads
-// before its first store, kUnroll values at a time.
+// before its first store, kUnroll values at a time. With `map` a token's row is the one it says, none at all (zeros) below 0.
 __global__ void __launch_bounds__(kThreads) embed_streams_kernel(const uint16_t* __restrict__ table, const int32_t* __restrict__ tokens,
-                                                                  int width, int copies, float* __restrict__ out) {
+                                                                  const int32_t* __restrict__ map, int width, int copies,
+                                                                  float* __restrict__ out) {
     constexpr int kUnroll = 12;
     const int r = blockIdx.x;
-    const uint16_t* row = table + (size_t) tokens[r] * width;
+    const int at = map ? map[tokens[r]] : tokens[r];
+    const uint16_t* row = table + (size_t) (at < 0 ? 0 : at) * width;
     float* o = out + (size_t) r * copies * width;
     for (int base = 0; base < width; base += kThreads * kUnroll) {
         uint16_t b[kUnroll];
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
             const int i = base + u * kThreads + threadIdx.x;
-            b[u] = i < width ? row[i] : (uint16_t) 0;
+            b[u] = i < width && at >= 0 ? row[i] : (uint16_t) 0;
         }
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
@@ -716,13 +718,13 @@ unsigned elems_grid(int64_t n) { return (unsigned) std::min<int64_t>((n + 255) /
 
 void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int width, float* streams, void* stream) {
     if (rows <= 0) return;
-    embed_streams_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(table, tokens, width, kStreams, streams);
+    embed_streams_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(table, tokens, nullptr, width, kStreams, streams);
     check("embed_streams");
 }
 
-void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream) {
+void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream, const int32_t* map) {
     if (rows <= 0) return;
-    embed_streams_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(table, tokens, width, 1, out);
+    embed_streams_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(table, tokens, map, width, 1, out);
     check("embed_rows");
 }
 
