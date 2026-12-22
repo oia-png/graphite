@@ -123,6 +123,7 @@
     "serve": {"type": "boolean", "description": "stay resident and take requests on stdin (the server's mode)"},
     "kv-window": {"type": ["string", "number"], "description": "K/V archive: keep the newest N cells of each attention layer exact in VRAM and move older blocks to the archive (docs/design/kv-archive.md); the dense decoders keep them as a far tier coded on the card. 0 (default): off"},
     "kv-magnifier-cells": {"type": ["string", "number"], "description": "cells per layer the magnifier brings back from the archive (default {default})"},
+    "kv-magnifier-follow": {"type": ["string", "number"], "description": "the magnifier chooses again every N answered tokens, from what the answer itself looks for (default {default}); 0: only prompts choose, which decodes faster"},
     "kv-archive-dir": {"type": ["string", "number"], "description": "the archive's folder: its live records and, with a codec, the parts (earlier conversations, searched by later ones); default: the temporary folder"},
     "kv-archive-codec": {"type": ["string", "number"], "description": "a KVTC calibration: blocks are coded smaller (lossy) and conversations are kept as parts; without it blocks go to disk as they are"},
     "kv-archive-memory": {"type": ["string", "number"], "description": "with a codec: ended conversations stay on disk as parts and each new one starts with a memory zone of their blocks its prompts want (on, default); off keeps the archive for the conversation's own far cells only"},

@@ -93,7 +93,8 @@ Built, one object per model instance (`Tiers`, no global inside core):
 - `TierTable`: a layer's block table, its only writer (host; the upload is the tiers').
 - `Magnifier`: heat per block from a probe's votes (the share of probe rows whose selection named it), decay between
   probes, the hottest within the magnifier's slots, a held block ranked with a margin (`hold`, 0 for Qwen4 as before);
-  `count_votes` turns selections into votes; `ProbeSchedule` decides when a prompt read probes (the zone at a
+  `count_votes` turns selections into votes and `add_row_best` puts each probe row's own best 16 blocks before them (a
+  common vote loses what one row of many looks for); `ProbeSchedule` decides when a prompt read probes (the zone at a
   conversation's first read, every 16K tokens and at a long read's end; the own archive at a read's first and last chunk
   and every 8K tokens). Host.
 - `PartStore`: parts on disk, their budget, the codec mark `part-<id>.codec` (below), the live files (below).
@@ -129,6 +130,7 @@ Only what upstream keeps per model:
 | --- | --- | --- |
 | block geometry (`LayerSpec`): block table, pool arrays and slot bytes, cache format | the page table, K/V arrays, NVFP4 | the pooled range, fp16 |
 | block scores for the magnifier | the indexer's selection of a chunk's probe rows (`Tiers::magnify` takes its ids) | the generic probe |
+| the answer's queries for the magnifier | the decode windows keep the last 64 positions' indexer queries (`answer_rows`); every `--kv-magnifier-follow` tokens the newest 16 choose again | the far tier's probe during decode |
 | keys of the zone (`ScoreKeys`) | the indexer's pooled FP16 keys, scored by the indexer | none (no zone) |
 | positional transform of stored keys | RoPE removed and applied with the rope table's angles | the same function |
 | conversation boundary | the server's (`keep_conversation`, a read from 0) | the same |
@@ -159,7 +161,8 @@ bytes E2M1 nibbles (value j the low nibble of byte j, j + 16 the high one); valu
 
 ## Flags (one set, every model that implements the hooks)
 
-`--kv-window N`, `--kv-magnifier-cells N`, `--kv-archive-dir DIR`, `--kv-archive-codec FILE|none`,
+`--kv-window N`, `--kv-magnifier-cells N`, `--kv-magnifier-follow N` (QSA models; the dense far tier always follows),
+`--kv-archive-dir DIR`, `--kv-archive-codec FILE|none`,
 `--kv-archive-exact on|off` (exact records beside the codec's), `--kv-archive-memory on|off` (parts and the memory zone), `--kv-packed kitty|off` (the packed form, step 3). Rows in
 `data/flags.toml` for the models that implement the hooks. No environment variables.
 

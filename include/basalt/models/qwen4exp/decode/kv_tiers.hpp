@@ -26,7 +26,7 @@ kv_tiers::Tiers& tiers();
 /// cells, the folder, a KVTC calibration (empty or "none": exact records), the MEMORY mode's cells on the card (0: off),
 /// exact records beside the calibration's.
 void configure(int64_t window_cells, int64_t magnifier_cells, int64_t page_cells, const std::string& dir,
-               const std::string& codec, int64_t memory_cells, bool exact);
+               const std::string& codec, int64_t memory_cells, bool exact, bool parts, int64_t follow_every);
 bool on();
 /// The VRAM slots of a layer's ring, and those blocks may hold (the rest are the MEMORY mode's prompt slots).
 int64_t ring_pages();
@@ -56,7 +56,7 @@ bool read_group_fits(int64_t chunk, int64_t group);
 /// A decode window writing [lo, hi): a rewind into what the archive holds (kv_tiers::Tiers::rewind_window).
 bool rewind_window(SessionState& s, int64_t lo, int64_t hi, const kv_tiers::Drain& drain, std::string& err);
 /// Where a decode window keeps its rows' indexer queries (kernels/kv_votes.hpp, kv_rows_keep), or null: with
-/// --exp kv_follow=N the magnifier chooses again every N answered positions, from the queries the answer itself made.
+/// --kv-magnifier-follow N the magnifier chooses again every N answered positions, from the queries the answer itself made.
 struct AnswerRows {
     float* q = nullptr;
     int32_t* pos = nullptr;
