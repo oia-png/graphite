@@ -6,7 +6,10 @@
 
 #include "basalt/front/engine.hpp"
 #include "basalt/front/vision.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
+#include "basalt/platform/shared_memory.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <functional>
 #include <iterator>
@@ -386,9 +389,66 @@ void image_files(const basalt::test::Scratch& dir, const std::string& engine, co
     check(encode({png + "c"}) && rows_files(vision.dir()) == 1, "and go for the next");
 }
 
+// a server that ends without its destructors, as one that crashed: its folder of images stays
+int crash_with_images() {
+    const Vision vision;
+    std::ofstream(vision.dir() + "/0.sve") << "rows";
+    std::ofstream(vision.dir() + "/req-0.sve") << "rows";
+    std::_Exit(3);
+}
+
+// the folders such servers leave are removed by the next one, and nothing else is
+void ended_servers(const basalt::test::Scratch& dir) {
+    namespace fs = std::filesystem;
+    const fs::path temp = dir.path("ended");
+    fs::create_directories(temp);
+    for (const char* name : {"TMP", "TEMP", "TMPDIR"}) basalt::platform::set_env(name, temp.string());
+    const auto folders = [&] { return std::distance(fs::directory_iterator(temp), fs::directory_iterator()); };
+    check(basalt::platform::spawn_and_wait({basalt::platform::module_path(), "--crash-with-images"}) == 3 && folders() == 1, "a server that crashed leaves its folder",
+          std::to_string(folders()));
+    const fs::path left = fs::directory_iterator(temp)->path();
+    const std::string gone = "2000000000", mine = std::to_string(basalt::platform::process_id()), name = "graphite-vision-";
+    const auto folder = [&](const fs::path& at, const std::string& owner) {
+        fs::create_directories(at);
+        std::ofstream(at / "0.sve") << "rows";
+        if (!owner.empty()) std::ofstream(at / "owner") << owner << "\n";
+        return at;
+    };
+    const fs::path restarted = folder(temp / (name + "00000000000a"), mine);   // this number was an earlier process's
+    std::vector<std::pair<std::string, fs::path>> kept;
+    kept.emplace_back("one that names no process", folder(temp / (name + "000000000001"), ""));
+    kept.emplace_back("one whose owner file is no number", folder(temp / (name + "000000000002"), "x"));
+    kept.emplace_back("one with a file that is not a server's", folder(temp / (name + "000000000003"), gone));
+    std::ofstream(kept.back().second / "notes.txt") << "mine";
+    kept.emplace_back("one with a folder in it", folder(temp / (name + "000000000004"), gone));
+    fs::create_directories(kept.back().second / "more.sve");
+    kept.emplace_back("one of another name", folder(temp / (name + "mine"), gone));
+    kept.emplace_back("one with a longer name", folder(temp / (name + "0000000000012"), gone));
+    for (const int pid : {1, 4})   // a process that always runs: the first one, or the system's
+        if (basalt::platform::SharedMemoryRegion::pid_alive((uint64_t) pid)) {
+            kept.emplace_back("one whose process runs", folder(temp / (name + "000000000005"), std::to_string(pid)));
+            break;
+        }
+    check(kept.size() == 7, "a process that runs is found");
+    const fs::path elsewhere = folder(dir.path("elsewhere"), gone), link = temp / (name + "000000000006");
+    std::error_code ec;
+    fs::create_directory_symlink(elsewhere, link, ec);
+    if (ec) basalt::platform::spawn_and_wait({"cmd.exe", "/c", "mklink", "/J", link.string(), elsewhere.string(), ">nul"});   // a junction needs no right
+    check(fs::exists(link / "0.sve"), "a link to a folder elsewhere is made");
+    kept.emplace_back("a link", link);
+    kept.emplace_back("what a link leads to", elsewhere);
+    const Vision running;
+    std::ofstream(running.dir() + "/0.sve") << "rows";
+    kept.emplace_back("one of a server that runs", running.dir());
+    const Vision next;
+    check(!fs::exists(left) && !fs::exists(restarted), "the next server removes it, and one that had its own process number");
+    for (const auto& [what, at] : kept) check(fs::exists(at / "0.sve"), "a folder left alone: " + what);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--crash-with-images") return crash_with_images();
     const basalt::test::Scratch dir("front-server-test");
     const std::string pack = basalt::test::tiny_pack(dir);
     if (pack.empty()) return 1;
@@ -413,6 +473,7 @@ int main(int argc, char** argv) {
         too_long(dir, pack, engine, script);
         image_files(dir, engine, script, temp);
     }
+    ended_servers(dir);
     std::printf("%d failed\n", basalt::test::fails);
     return basalt::test::fails ? 1 : 0;
 }

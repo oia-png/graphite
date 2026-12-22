@@ -104,6 +104,9 @@ A request that waits for a lane keeps its place while its client is there and le
 stream that waits is opened and gets a comment every 10 s. A prompt that does not fit the context is a 400 in the words
 of the API it came by.
 
+Encoded images are kept in a `graphite-vision-*` folder of the temp folder, which the server removes when it ends. A
+server that crashed leaves it; the next one to start removes it, going by the process the folder names and its lock.
+
 The batch slots: a lane per slot of the engine (`--max-running`, the decoder models' default 16), a request in the lane
 of the conversation it continues, else of one it shares a long start with, else an empty one, else the least recently
 used (serve/engine/process.py pick_slot's order); a lone request runs in its lane's slot (BGEN). A model whose state is

@@ -1,6 +1,10 @@
 // src/front/vision.cpp - images in the native front (include/basalt/front/vision.hpp).
 #include "basalt/front/vision.hpp"
 
+#include "basalt/log.hpp"
+#include "basalt/platform/shared_memory.hpp"
+#include "basalt/platform/system.hpp"
+
 #include <atomic>
 #include <algorithm>
 #include <chrono>
@@ -85,6 +89,26 @@ bool read_file(const std::string& path, std::string& data) {
     return true;
 }
 
+// a Vision's folder in the temp folder: this and a random_tag; in it the file that names its process
+const std::string kFolder = "graphite-vision-";
+const char* const kOwner = "owner";
+
+bool is_folder_name(const fs::path& name) {   // by its native characters: the temp folder may hold names that no string here can
+    const auto& s = name.native();
+    if (s.size() != kFolder.size() + 12) return false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const auto c = s[i];
+        if (i < kFolder.size() ? c != (fs::path::value_type) kFolder[i] : !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+// whether `p` is one of these itself, not a link to one
+bool is_itself(const fs::path& p, fs::file_type type) {
+    std::error_code ec;
+    return fs::symlink_status(p, ec).type() == type;
+}
+
 // a format the engine's decoder reads (stb_image: JPEG, PNG, BMP, GIF)
 const char* native_format(const std::string& d) {
     if (d.size() >= 3 && (unsigned char) d[0] == 0xFF && (unsigned char) d[1] == 0xD8 && (unsigned char) d[2] == 0xFF) return "jpeg";
@@ -136,15 +160,54 @@ bool base64_decode(const std::string& in, std::string& out) {
     return true;
 }
 
+size_t remove_ended_image_folders(const std::string& temp) {
+    std::error_code ec;
+    std::vector<fs::path> found;
+    for (fs::directory_iterator it(temp, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec))
+        if (is_folder_name(it->path().filename())) found.push_back(it->path());
+    size_t removed = 0;
+    for (const fs::path& folder : found) {
+        if (!is_itself(folder, fs::file_type::directory)) continue;
+        std::vector<fs::path> files;
+        bool owned = false, only_ours = true;
+        for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+            const fs::path &p = it->path(), end_of = p.extension();
+            const bool owner = p.filename() == kOwner;
+            if (!is_itself(p, fs::file_type::regular) || !(owner || end_of == ".img" || end_of == ".part" || end_of == ".sve")) only_ours = false;
+            else if (owner) owned = true;
+            else files.push_back(p);
+        }
+        if (ec || !owned || !only_ours) continue;
+        const std::string owner = (folder / kOwner).string();
+        int64_t pid = 0;   // (Windows does not even let a locked file be read)
+        if (!(std::ifstream(owner) >> pid) || pid <= 0) continue;
+        // its own number is an earlier process's too: a container's server has the same one after a restart
+        if (pid != platform::process_id() && platform::SharedMemoryRegion::pid_alive((uint64_t) pid)) continue;
+        platform::FileLock lock;
+        if (!platform::try_lock_file(owner, lock)) continue;   // it lives where its number means nothing here (another container)
+        bool gone = true;
+        for (const fs::path& p : files) gone = fs::remove(p, ec) && gone;
+        platform::unlock_file(lock);
+        if (gone && fs::remove(owner, ec) && fs::remove(folder, ec)) ++removed;   // each a file or an empty folder: nothing is followed
+    }
+    return removed;
+}
+
 Vision::Vision(uint64_t cache_bytes) : cache_bytes_(cache_bytes) {
     std::error_code ec;
-    const fs::path d = fs::temp_directory_path(ec) / ("graphite-vision-" + random_tag());
+    const fs::path temp = fs::temp_directory_path(ec), d = temp / (kFolder + random_tag());
+    if (!ec)
+        if (const size_t n = remove_ended_image_folders(temp.string()); n > 0)
+            log::info("basalt serve", "removed the image files of %zu servers that ended without doing it", n);
     fs::create_directories(d, ec);
     dir_ = d.string();
+    const std::string owner = (d / kOwner).string();
+    if (write_file(owner, std::to_string(platform::process_id()) + "\n")) platform::try_lock_file(owner, owner_);
 }
 
 Vision::~Vision() {
     std::error_code ec;
+    platform::unlock_file(owner_);
     fs::remove_all(dir_, ec);
 }
 

@@ -6,6 +6,7 @@
 
 #include "basalt/front/engine.hpp"
 #include "basalt/front/json.hpp"
+#include "basalt/platform/file.hpp"
 
 #include <cstdint>
 #include <map>
@@ -19,6 +20,10 @@ namespace basalt::front {
 std::string sha256_hex(const std::string& data);
 /// Standard or URL-safe base64; false on bad input.
 bool base64_decode(const std::string& in, std::string& out);
+/// Removes from the folder `temp` the image folders of servers that ended without doing it (a crash), and returns how
+/// many. A folder is one of those when it has a Vision's name, is no link, holds nothing but a Vision's own files, and
+/// its owner file names a process that is gone and is not locked. Any other is left as it is.
+size_t remove_ended_image_folders(const std::string& temp);
 
 class Vision {
 public:
@@ -39,6 +44,7 @@ public:
 private:
     void evict(const std::vector<std::string>& keep);   // the cache back within its size, `keep` left alone
     std::string dir_;
+    platform::FileLock owner_;   // its owner file, locked while this process lives (remove_ended_image_folders)
     uint64_t cache_bytes_;
     std::mutex mu_;   // one request encodes at a time: what it found in the cache stays until its file is joined
     struct Entry {
