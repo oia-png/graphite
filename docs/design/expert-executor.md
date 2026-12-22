@@ -231,4 +231,17 @@ the 12-30% of lookups the card answers it is worth little, with the bus copies o
 - Copies compete with the card's own memory traffic (dense weights 4.2 GiB a token); the copy engine is separate.
 - Only about 9 GiB of the RAM tier is pinned on Windows: places in pageable spans are copied to the card through the
   driver's staging. Places of experts likely to go to the card should be the pinned ones.
-- The slots a prompt lends are not given back in decode (`takes back 0.00 of its 0.18 GiB lent`).
+
+## Lent slots taken back in decode (ruled out)
+
+`takes back 0.00 of its 0.18 GiB lent` is not a lost chance: the card has no room for them any more. In 11 runs with
+the 512 MiB reserve, 15 bounded lends of 227 MiB on average met 65 MiB free above the reserve when the prompt ended
+(8 to 129), because the caches had grown and the kernel modules had loaded. A whole 128 MiB segment fitted once.
+
+- With segments fine enough to use all of it, 65 MiB are 20 experts, 0.7 slots a layer: about 2 more lookups a token
+  on the card (one point of hits a slot, the slope between 15 and 30 slots), 0.3 ms.
+- Every lent slot back would be 2.5 a layer, 0.9 ms a token, and there is no memory for it.
+- One run, with the drafter on, lent the whole arena, took back 3 of 12 slots a layer and then ran with 357 MiB free
+  above the reserve: there reclaim still held the kernel modules' room after they had loaded. A new load of that kind
+  is worth a look at that room, not a retry in decode.
+- With visit reads the prompt runs in decode windows and lends nothing; only a growing cache does.
