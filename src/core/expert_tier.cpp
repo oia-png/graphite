@@ -583,7 +583,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         // the RAM guard then holds or stops them), so they go around it. With an explicit budget the room left is the
         // user's to choose, and the reads stay cached and concurrent.
         const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
-        if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/file_.data() != nullptr && !refill_around_cache)) return false;
+        if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/file_.data() != nullptr && !refill_around_cache, s_.read_depth)) return false;
         uses_.assign((size_t) n_layers_ * n_expert_, 0);
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);

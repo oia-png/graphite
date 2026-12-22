@@ -6,13 +6,13 @@
 #include "basalt/platform/memory.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 namespace basalt::core {
 namespace {
 
 constexpr uint32_t kPiece = 1u << 20;    // one unbuffered read
-constexpr int kDepth = 32;               // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
 constexpr int kReaders = 8;              // threads issuing the reads
 constexpr uint64_t kAlign = platform::DirectFile::alignment();
 constexpr size_t kStage = kPiece + kAlign;   // a piece and the alignment its ends round out to
@@ -34,11 +34,13 @@ FileReads::~FileReads() {
     platform::free_aligned(stage_);
 }
 
-bool FileReads::open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere) {
+bool FileReads::open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere, int depth) {
     fd_ = fd;
+    // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
+    depth_ = depth > 0 ? std::min(depth, kMaxDepth) : kMaxDepth;
     std::string why;
     if (direct_.open(path, why, kReaders, mapped_elsewhere)) {
-        stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
+        stage_ = (uint8_t*) platform::alloc_aligned(kStage * (size_t) depth_, kAlign);
         if (stage_ == nullptr) {
             err = "cannot allocate the file read buffers";
             return false;
@@ -84,7 +86,11 @@ void FileReads::run() {
         if (quit_) return;
         ready_ = false;
         lk.unlock();
+        const auto t0 = std::chrono::steady_clock::now();
         const bool ok = direct_.is_open() ? read_direct(batch_) : read_buffered(batch_);
+        busy_us_ += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+        blobs_read_ += (int64_t) batch_.size();
+        for (const Blob& b : batch_) bytes_read_ += b.bytes;
         lk.lock();
         ok_ = ok;
         done_ = true;
@@ -117,8 +123,8 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     const auto by_cache = [&](const Piece& p) { ok = platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip) && ok; };
     size_t next = 0;
     int in_flight = 0;
-    int piece_of[kDepth] = {};
-    bool active[kDepth] = {};
+    int piece_of[kMaxDepth] = {};
+    bool active[kMaxDepth] = {};
     std::string err;
     const auto submit = [&](int buf) {
         while (next < pieces_.size()) {
@@ -134,13 +140,13 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             by_cache(pieces_[i]);
         }
     };
-    for (int buf = 0; buf < kDepth; ++buf) submit(buf);
-    platform::Completion done[kDepth];
+    for (int buf = 0; buf < depth_; ++buf) submit(buf);
+    platform::Completion done[kMaxDepth];
     while (in_flight > 0) {
-        const int n = direct_.wait(done, kDepth, -1);
+        const int n = direct_.wait(done, depth_, -1);
         if (n <= 0) {
             direct_.close();
-            for (int buf = 0; buf < kDepth; ++buf) {
+            for (int buf = 0; buf < depth_; ++buf) {
                 if (active[buf]) {
                     by_cache(pieces_[(size_t) piece_of[buf]]);
                     active[buf] = false;
@@ -151,7 +157,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
         }
         for (int c = 0; c < n; ++c) {
             if (done[c].tag == platform::DirectFile::WAKE_TAG) continue;
-            if (done[c].tag >= (uint64_t) kDepth) continue;
+            if (done[c].tag >= (uint64_t) depth_) continue;
             const int buf = (int) done[c].tag;
             if (!active[buf]) continue;
             const Piece& p = pieces_[(size_t) piece_of[buf]];

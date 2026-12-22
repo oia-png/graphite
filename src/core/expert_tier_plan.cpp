@@ -828,8 +828,10 @@ void ExpertTier::report(const char* tag) const {
     if (claimed_now_ > 0)
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld copies windows claimed for themselves", tag, (long long) claimed_now_);
     if (reads_.is_open())
-        basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
-                          reads_.unbuffered() ? "unbuffered" : "through the file cache");
+        basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s, depth %d): %.0f MB, reading %.0f ms, "
+                          "%.2f GB/s while reading", tag, (long long) read_, reads_.unbuffered() ? "unbuffered" : "through the file cache",
+                          reads_.depth(), (double) reads_.bytes_read() / 1e6, reads_.busy_ms(),
+                          reads_.busy_ms() > 0 ? (double) reads_.bytes_read() / 1e6 / reads_.busy_ms() : 0.0);
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
         for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))

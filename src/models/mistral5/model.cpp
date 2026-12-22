@@ -492,6 +492,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     // the places of the experts the card holds go first
     s.visit_reads = core::exp_flag("file-path") >= 1;
     s.diag_keep_cache_floor = core::exp_flag("file-path") < 2;
+    s.read_depth = (int) core::exp_flag("read-depth", 0);
     s.diag_layer_places = core::exp_flag("file-path") < 3;
     s.diag_card_places = core::exp_flag("file-path") < 4;
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last

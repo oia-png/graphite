@@ -136,6 +136,8 @@ struct ExpertTierSpec {
     /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
     /// without evicting hot resident experts. Callers must call release_fetch(main) after consuming fetched experts.
     int fetch_scratch = 0;
+    /// Unbuffered file reads in flight (core::FileReads), 0: its default.
+    int read_depth = 0;
     /// A model whose lookups run a window late and whose visits compute the experts off the card on the host (a doorbell):
     /// the visits read their file experts into RAM places themselves (read_visit), the lookups read nothing, and the
     /// experts section is not mapped, so the reads go around the file cache, which then keeps no floor beside the tier.

@@ -9,6 +9,7 @@
 
 #include "basalt/platform/direct_file.hpp"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -35,7 +36,14 @@ public:
     /// the process also maps the pack, so Windows reads it through the file cache, concurrently
     /// (platform::DirectFile::open); false reads it around the cache there too, which NTFS runs one read at a time, for a
     /// tier whose RAM is sized to what the machine has left.
-    bool open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere = true);
+    /// `depth`: unbuffered pieces in flight, 1 to kMaxDepth (0: the default).
+    bool open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere = true, int depth = 0);
+    static constexpr int kMaxDepth = 32;
+    int depth() const { return depth_; }
+    /// What the reads did so far: blobs, bytes and the milliseconds a batch was out (from its start until it landed).
+    int64_t blobs_read() const { return blobs_read_.load(std::memory_order_relaxed); }
+    uint64_t bytes_read() const { return bytes_read_.load(std::memory_order_relaxed); }
+    double busy_ms() const { return (double) busy_us_.load(std::memory_order_relaxed) / 1000.0; }
     bool is_open() const { return thread_.joinable(); }
     /// Whether the reads go around the file cache: on Windows only when opened with `mapped_elsewhere` false (the reads
     /// are asynchronous either way); a file that refused the direct open reads through `fd`.
@@ -62,7 +70,11 @@ private:
 
     platform::DirectFile direct_;
     int fd_ = -1;
-    uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each
+    uint8_t* stage_ = nullptr;    ///< depth_ aligned buffers of one piece each
+    int depth_ = kMaxDepth;
+    std::atomic<int64_t> blobs_read_{0};   ///< (written by the reader thread)
+    std::atomic<uint64_t> bytes_read_{0};
+    std::atomic<int64_t> busy_us_{0};
     std::vector<Piece> pieces_;
     std::thread thread_;
     std::mutex mu_;
