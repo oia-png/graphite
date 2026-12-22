@@ -2035,6 +2035,8 @@ bool Front::serve(std::string& err) {
     if (!server_.listen(cfg_.host, cfg_.port, err)) return false;
     std::printf("[server] listening http://%s:%d/v1  model %s\n", cfg_.host.c_str(), server_.port(), cfg_.alias.c_str());
     std::fflush(stdout);
+    if (const std::string bind = host_name(cfg_.host); cfg_.api_key.empty() && bind != "localhost" && !loopback_peer(bind))
+        std::fprintf(stderr, "[server] warning: no api key, open to the network (--api-key KEY)\n");
     server_.serve([this](const http::Request& rq, http::Response& rs) { handle(rq, rs); });
     std::lock_guard<std::mutex> lk(life_mu_);
     if (boot_failed_) {

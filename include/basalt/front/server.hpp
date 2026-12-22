@@ -47,6 +47,11 @@ struct FrontConfig {
 /// A config file (version 2) as the front's settings: server host and port, the first model, its options and engine
 /// flags; a GGUF model stands for its companion pack. False with `err`.
 bool load_config(const std::string& path, FrontConfig& cfg, std::string& err);
+/// An API key as a client can send it: `value` without the spaces and line ends around it, which an HTTP header loses.
+/// False with `err` when nothing is left: an empty key never means "no key".
+bool api_key_of(const std::string& value, std::string& key, std::string& err);
+/// The key in the first line of the file `path` (UTF-8). False with `err` when it cannot be read or holds no key there.
+bool api_key_from_file(const std::string& path, std::string& key, std::string& err);
 /// `basalt serve MODEL [--name value ...]`: the model (.basalt or .gguf) and the options after it as one config entry.
 bool model_config(const std::string& model, const std::vector<std::string>& flags, FrontConfig& cfg, std::string& err);
 
