@@ -138,6 +138,11 @@ struct TierExperts::Impl {
     // a visit's file experts (ExpertTier::visit_reads): the distinct ones (want), the host bytes their reads go to, which
     // round computed them, their current job; the visit's distinct experts (in_use)
     std::vector<int32_t> want, in_use;
+    // reads ahead (--exp read-ahead=N with visit reads): at each visit, up to N predicted file experts of each of the next
+    // ahead_layers layers queue behind the visits' reads (ExpertTier::read_ahead)
+    int ahead_per = 0, ahead_layers = 2;
+    std::vector<int32_t> ahead_ids;
+    int64_t n_ahead = 0;
     std::vector<const uint8_t*> want_host;
     std::vector<uint8_t> want_done;
     std::vector<int> want_job;
@@ -401,7 +406,8 @@ struct TierExperts::Impl {
         const auto t0 = std::chrono::steady_clock::now();
         const cpu::ExpertPool::WorkerTimes w0 = tier->pool()->worker_totals();
         int nv = 0;   // the visit's distinct experts: their places and slots stay while it runs
-        if (nw > 0 || ng > 0)
+        const bool ahead = ahead_per > 0 && !peer_only && layer + 1 < learn_layers;
+        if (nw > 0 || ng > 0 || ahead)
             for (int p = 0; p < n; ++p) {
                 const int e = ids_m[p];
                 if (e < 0 || e >= n_expert) continue;
@@ -413,6 +419,14 @@ struct TierExperts::Impl {
             std::lock_guard<std::mutex> lk(tier_mu);
             read_t0 = std::chrono::steady_clock::now();
             n_read += tier->read_visit(layer, want.data(), nw, in_use.data(), nv, want_host.data());
+            drop_evicted();
+        }
+        if (ahead) {   // then the next layers' predicted file experts, behind them
+            std::lock_guard<std::mutex> lk(tier_mu);
+            for (int d = 1; d <= ahead_layers && layer + d < learn_layers; ++d) {
+                const int np = tier->predict_reads(layer + d, ahead_per, ahead_ids.data());
+                if (np > 0) n_ahead += tier->read_ahead(layer + d, ahead_ids.data(), np, layer, in_use.data(), nv);
+            }
             drop_evicted();
         }
         const bool pooled = nj > 0 && tier->pool()->start_split_multi_native(f, jobs.data(), nj);
@@ -889,6 +903,9 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.fill.assign((size_t) kBusSlots, 0);
     p.order.assign((size_t) p.pairs, 0);
     p.want.assign((size_t) p.pairs, 0);
+    p.ahead_per = std::max(0, (int) core::exp_flag("read-ahead", 0));
+    p.ahead_layers = std::max(1, (int) core::exp_flag("ahead-layers", 2));
+    p.ahead_ids.assign((size_t) std::max(p.ahead_per, 1), 0);
     if ((p.nan_check = core::exp_flag("nan-check") > 0)) {
         p.pack_path = m.flags().paths.front();
         p.blob_off.assign(tab_n, 0);

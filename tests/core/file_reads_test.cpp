@@ -124,6 +124,51 @@ int main() {
     areads.start({});
     CHECK(areads.wait(err));
 
+    // the stream: blobs queued in the later lane, then urgent ones; each lands whole with its ticket, a hurried one too,
+    // a dropped one that had not started is never written, and drain waits for the rest (direct and through the cache)
+    for (FileReads* r : {&reads, &areads}) {
+        const bool al = r == &areads;
+        const std::vector<uint8_t>& src = al ? adata : data;
+        const uint64_t piece = 1u << 20;
+        std::vector<uint8_t*> dst;
+        std::vector<uint64_t> tk, off;
+        for (int i = 0; i < 5; ++i) {   // later: four pieces each where the file has room
+            const uint64_t o = al ? (uint64_t) (i % 2) * piece : (uint64_t) i * 1000 + 3;
+            off.push_back(o);
+            dst.push_back((uint8_t*) basalt::platform::alloc_aligned(2 * piece, 4096));
+            std::memset(dst.back(), 0, 2 * piece);
+            tk.push_back(r->submit({o, 2 * piece, dst.back()}, false));
+        }
+        for (int i = 0; i < 2; ++i) {   // urgent
+            const uint64_t o = al ? (uint64_t) (i + 2) * piece : (uint64_t) i * 777 + 11;
+            off.push_back(o);
+            dst.push_back((uint8_t*) basalt::platform::alloc_aligned(2 * piece, 4096));
+            std::memset(dst.back(), 0, 2 * piece);
+            tk.push_back(r->submit({o, 2 * piece, dst.back()}, true));
+        }
+        r->hurry(tk[4]);
+        const bool dropped = r->drop(tk[3]);   // dropped only when it had not started
+        for (int i : {5, 6, 4}) {
+            CHECK(r->wait_for(tk[(size_t) i], err));
+            CHECK(r->landed(tk[(size_t) i]));
+            CHECK(std::memcmp(dst[(size_t) i], src.data() + off[(size_t) i], 2 * piece) == 0);
+        }
+        CHECK(r->drain(err));
+        for (size_t i = 0; i < dst.size(); ++i) {
+            CHECK(r->landed(tk[i]));
+            if (i == 3 && dropped) {
+                bool zero = true;
+                for (uint64_t b = 0; b < 2 * piece && zero; ++b) zero = dst[i][b] == 0;
+                CHECK(zero);
+            } else {
+                CHECK(std::memcmp(dst[i], src.data() + off[i], 2 * piece) == 0);
+            }
+            basalt::platform::free_aligned(dst[i]);
+        }
+        std::printf("file_reads_test: stream %s, the later blob %s\n", al ? "direct" : "cached", dropped ? "dropped" : "already reading");
+    }
+    CHECK(reads.blobs_read() > 0 && reads.bytes_read() > 0);
+
     basalt::platform::close_fd(afd);
     std::remove(apath.c_str());
     basalt::platform::close_fd(fd);

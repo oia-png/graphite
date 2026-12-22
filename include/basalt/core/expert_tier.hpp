@@ -321,6 +321,16 @@ public:
     /// host[i] is null when no place may be taken (the visit's experts hold the rest): a later call, once those are
     /// computed, gives one. The reads started; visit_evicted() lists the experts whose places they took.
     int read_visit(int layer, const int32_t* want, int n, const int32_t* in_use, int n_use, const uint8_t** host);
+    /// Reads ahead, with visit_reads: the experts of `layer` among `ids` that only the file holds take places as a
+    /// visit's do (never one of `in_use`, the experts of `use_layer` a visit computes now, nor one a read is still filling)
+    /// and their reads queue behind the visits' (core::FileReads' later lane). A visit that needs one of them waits for
+    /// that read alone (read_visit hurries it); visit_evicted() lists the experts whose places they took. The count queued.
+    int read_ahead(int layer, const int32_t* ids, int n, int use_layer, const int32_t* in_use, int n_use);
+    /// What a read ahead of `layer` should take, at most `max` into `out`: its experts with no RAM place and no card
+    /// slot, the last token's first, then the most looked up. The count.
+    int predict_reads(int layer, int max, int32_t* out) const;
+    /// Whether (layer, e)'s RAM place is still being filled by a read.
+    bool reading_out(int layer, int e) const;
     /// The experts (layer * n_expert + e) whose RAM places the last read_visit took: a model that keeps a view of the
     /// places drops theirs (they are in the file again).
     const std::vector<int32_t>& visit_evicted() const { return evicted_; }
@@ -787,6 +797,15 @@ private:
     std::vector<uint8_t> keep_;             ///< [layer * n_expert + e] read_visit: the places that stay
     std::vector<int32_t> victims_;          ///< read_visit: the places that may give way, free first, then least recently used
     std::vector<int32_t> evicted_;          ///< read_visit: the experts whose places it took
+    /// read_visit or read_ahead: the visit's reads join the batch (urgent), the reads ahead queue behind them.
+    int read_into(int layer, const int32_t* want, int n, int use_layer, const int32_t* in_use, int n_use, const uint8_t** host,
+                  bool urgent);
+    std::vector<uint64_t> landing_;         ///< [layer * n_expert + e] the stream ticket filling its place, 0 once landed
+    std::vector<int32_t> landing_list_;     ///< the experts with a landing_ ticket
+    std::vector<uint8_t> ahead_;            ///< [layer * n_expert + e] read ahead, no visit has used it yet
+    std::vector<uint64_t> last_tick_;       ///< [layer] the tick of its last lookup
+    int64_t ahead_n_ = 0, ahead_used_ = 0, ahead_lost_ = 0;
+    mutable std::vector<std::pair<uint32_t, int32_t>> rank_;   ///< predict_reads' scratch
 };
 
 // (inline: the models that do not link the tier's other code call it too)

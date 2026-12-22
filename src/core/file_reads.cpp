@@ -21,13 +21,12 @@ constexpr size_t kStage = kPiece + kAlign;   // a piece and the alignment its en
 
 FileReads::~FileReads() {
     if (thread_.joinable()) {
-        std::string e;
-        wait(e);
         {
             std::lock_guard<std::mutex> g(mu_);
-            quit_ = true;
+            quit_ = true;   // the reads out finish, the queued ones are left
         }
         cv_.notify_all();
+        if (direct_.is_open()) direct_.wake();
         thread_.join();
     }
     direct_.close();
@@ -57,120 +56,232 @@ bool FileReads::open(const std::string& path, int fd, std::string& err, bool map
     return true;
 }
 
-void FileReads::start(const std::vector<Blob>& blobs) {
+uint64_t FileReads::submit(const Blob& blob, bool urgent) {
+    uint64_t t = 0;
     {
         std::lock_guard<std::mutex> g(mu_);
-        batch_ = blobs;
-        ready_ = true;
-        done_ = false;
+        t = next_ticket_++;
+        if (blob.bytes == 0) return t;   // nothing to read: landed
+        Job j;
+        j.b = blob;
+        j.cursor = direct_.is_open() ? blob.off / kAlign * kAlign : blob.off;
+        j.urgent = urgent;
+        jobs_.emplace(t, j);
+        lane_[urgent ? 0 : 1].push_back(t);
     }
     cv_.notify_all();
-    started_ = true;
+    if (direct_.is_open()) direct_.wake();   // a reader waiting on its reads issues the new pieces now
+    return t;
 }
 
-bool FileReads::wait(std::string& err) {
-    if (!started_) return true;
+void FileReads::hurry(uint64_t ticket) {
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        const auto it = jobs_.find(ticket);
+        if (it == jobs_.end() || it->second.urgent) return;
+        it->second.urgent = true;   // its entry in the later lane is passed over from now on
+        if (it->second.cursor < it->second.b.off + it->second.b.bytes) lane_[0].push_back(ticket);
+    }
+    cv_.notify_all();
+    if (direct_.is_open()) direct_.wake();
+}
+
+bool FileReads::drop(uint64_t ticket) {
+    std::lock_guard<std::mutex> g(mu_);
+    const auto it = jobs_.find(ticket);
+    if (it == jobs_.end() || it->second.started) return false;
+    jobs_.erase(it);   // (its lane entry is passed over)
+    return true;
+}
+
+bool FileReads::landed(uint64_t ticket) const {
+    std::lock_guard<std::mutex> g(mu_);
+    return ticket < next_ticket_ && jobs_.find(ticket) == jobs_.end();
+}
+
+bool FileReads::wait_for(uint64_t ticket, std::string& err) {
     std::unique_lock<std::mutex> lk(mu_);
-    cv_.wait(lk, [&] { return done_; });
-    started_ = false;
-    if (ok_) return true;
-    ok_ = true;
+    landed_cv_.wait(lk, [&] { return jobs_.find(ticket) == jobs_.end(); });
+    if (failed_.erase(ticket) == 0) return true;
     err = "cannot read an expert from the pack";
     return false;
 }
 
-void FileReads::run() {
-    std::unique_lock<std::mutex> lk(mu_);
-    for (;;) {
-        cv_.wait(lk, [&] { return quit_ || ready_; });
-        if (quit_) return;
-        ready_ = false;
-        lk.unlock();
-        const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = direct_.is_open() ? read_direct(batch_) : read_buffered(batch_);
-        busy_us_ += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
-        blobs_read_ += (int64_t) batch_.size();
-        for (const Blob& b : batch_) bytes_read_ += b.bytes;
-        lk.lock();
-        ok_ = ok;
-        done_ = true;
-        cv_.notify_all();
-    }
+void FileReads::start(const std::vector<Blob>& blobs) {
+    batch_.clear();
+    for (const Blob& b : blobs) batch_.push_back(submit(b, true));
 }
 
-bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
+bool FileReads::wait(std::string& err) {
     bool ok = true;
-    for (const Blob& b : blobs) ok = platform::pread_all(fd_, b.dst, b.bytes, b.off) && ok;
+    for (const uint64_t t : batch_) {
+        std::string e;
+        ok = wait_for(t, e) && ok;
+    }
+    batch_.clear();
+    if (!ok) err = "cannot read an expert from the pack";
     return ok;
 }
 
-// Each blob in aligned pieces; a landed piece's wanted bytes are copied to their place and its buffer takes the next piece.
-// A piece the unbuffered read fails goes through the file cache.
-bool FileReads::read_direct(const std::vector<Blob>& blobs) {
-    pieces_.clear();
-    for (const Blob& b : blobs) {
-        const uint64_t end = b.off + b.bytes;
-        for (uint64_t at = b.off / kAlign * kAlign; at < end; at += kPiece) {
-            const uint64_t lo = std::max(at, b.off), hi = std::min(at + kPiece, end);
+bool FileReads::drain(std::string& err) {
+    std::unique_lock<std::mutex> lk(mu_);
+    landed_cv_.wait(lk, [&] { return jobs_.empty(); });
+    if (failed_.empty()) return true;
+    failed_.clear();
+    err = "cannot read an expert from the pack";
+    return false;
+}
+
+bool FileReads::next_piece(Piece& p) {
+    const bool direct = direct_.is_open();
+    for (int l = 0; l < 2; ++l) {
+        std::deque<uint64_t>& lane = lane_[l];
+        while (!lane.empty()) {
+            const uint64_t t = lane.front();
+            const auto it = jobs_.find(t);
+            const uint64_t end = it == jobs_.end() ? 0 : it->second.b.off + it->second.b.bytes;
+            // dropped, moved to the urgent lane, or every piece out already
+            if (it == jobs_.end() || it->second.urgent != (l == 0) || it->second.cursor >= end) {
+                lane.pop_front();
+                continue;
+            }
+            Job& j = it->second;
+            j.started = true;
+            ++j.left;
+            if (!direct) {   // through the file cache: the blob in one read
+                p = Piece{t, j.b.off, (uint32_t) 0, 0, (uint32_t) j.b.bytes, j.b.dst, false};
+                j.cursor = end;
+                lane.pop_front();
+                return true;
+            }
+            const uint64_t at = j.cursor;
+            const uint64_t lo = std::max(at, j.b.off), hi = std::min(at + kPiece, end);
             const uint64_t stop = (hi + kAlign - 1) / kAlign * kAlign;
-            uint8_t* dst = b.dst + (lo - b.off);
+            uint8_t* dst = j.b.dst + (lo - j.b.off);
             // the O_DIRECT contract holds: land the piece in its slot, no staging copy
-            const bool direct = at == lo && stop == hi && (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0;
-            pieces_.push_back({at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), dst, direct});
+            const bool in_place = at == lo && stop == hi && (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0;
+            p = Piece{t, at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), dst, in_place};
+            j.cursor = at + kPiece;
+            if (j.cursor >= end) lane.pop_front();
+            return true;
         }
     }
-    bool ok = true;
-    const auto by_cache = [&](const Piece& p) { ok = platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip) && ok; };
-    size_t next = 0;
-    int in_flight = 0;
-    int piece_of[kMaxDepth] = {};
+    return false;
+}
+
+void FileReads::piece_done(const Piece& p, bool ok) {
+    const auto it = jobs_.find(p.ticket);
+    if (it == jobs_.end()) return;
+    Job& j = it->second;
+    j.ok = j.ok && ok;
+    if (--j.left != 0 || j.cursor < j.b.off + j.b.bytes) return;
+    ++blobs_read_;
+    bytes_read_ += j.b.bytes;
+    if (!j.ok) failed_.insert(p.ticket);
+    jobs_.erase(it);
+    landed_cv_.notify_all();
+}
+
+bool FileReads::by_cache(const Piece& p) { return platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip); }
+
+// Up to depth_ pieces in flight, taken from the head of the lanes; a landed piece's wanted bytes are copied to their
+// place and its buffer takes the next piece. A piece the unbuffered read fails goes through the file cache.
+void FileReads::run() {
+    using clock = std::chrono::steady_clock;
+    Piece slot[kMaxDepth];
     bool active[kMaxDepth] = {};
-    std::string err;
-    const auto submit = [&](int buf) {
-        while (next < pieces_.size()) {
-            const size_t i = next++;
-            const Piece& pc = pieces_[i];
-            uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * kStage;
-            if (direct_.submit(pc.at, into, pc.length, (uint64_t) buf, err)) {
-                piece_of[buf] = (int) i;
+    int in_flight = 0;
+    platform::Completion done[kMaxDepth];
+    clock::time_point busy_from{};
+    const auto busy_end = [&] {
+        busy_us_ += std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - busy_from).count();
+    };
+    std::unique_lock<std::mutex> lk(mu_);
+    for (;;) {
+        const bool direct = direct_.is_open();
+        if (!direct) {   // one blob at a time through the file cache
+            Piece p;
+            if (!quit_ && next_piece(p)) {
+                lk.unlock();
+                busy_from = clock::now();
+                const bool ok = by_cache(p);
+                busy_end();
+                lk.lock();
+                piece_done(p, ok);
+                continue;
+            }
+            if (quit_) return;
+            cv_.wait(lk, [&] { return quit_ || !lane_[0].empty() || !lane_[1].empty(); });
+            continue;
+        }
+        const bool idle = in_flight == 0;
+        for (int buf = 0; buf < depth_ && !quit_;) {
+            if (active[buf]) {
+                ++buf;
+                continue;
+            }
+            Piece p;
+            if (!next_piece(p)) break;
+            uint8_t* into = p.direct ? p.dst : stage_ + (size_t) buf * kStage;
+            std::string err;
+            if (direct_.submit(p.at, into, p.length, (uint64_t) buf, err)) {
+                slot[buf] = p;
                 active[buf] = true;
                 ++in_flight;
-                return;
+                ++buf;
+            } else {   // this piece through the file cache, the buffer takes the next
+                lk.unlock();
+                const bool ok = by_cache(p);
+                lk.lock();
+                piece_done(p, ok);
             }
-            by_cache(pieces_[i]);
         }
-    };
-    for (int buf = 0; buf < depth_; ++buf) submit(buf);
-    platform::Completion done[kMaxDepth];
-    while (in_flight > 0) {
+        if (in_flight == 0) {
+            if (quit_) return;
+            cv_.wait(lk, [&] { return quit_ || !lane_[0].empty() || !lane_[1].empty(); });
+            continue;
+        }
+        if (idle) busy_from = clock::now();
+        lk.unlock();
         const int n = direct_.wait(done, depth_, -1);
-        if (n <= 0) {
+        lk.lock();
+        if (n <= 0) {   // the direct reads broke down: the pieces out and everything after through the file cache
+            lk.unlock();
             direct_.close();
+            lk.lock();
             for (int buf = 0; buf < depth_; ++buf) {
-                if (active[buf]) {
-                    by_cache(pieces_[(size_t) piece_of[buf]]);
-                    active[buf] = false;
-                }
+                if (!active[buf]) continue;
+                active[buf] = false;
+                const Piece p = slot[buf];
+                lk.unlock();
+                const bool ok = by_cache(p);
+                lk.lock();
+                piece_done(p, ok);
             }
-            while (next < pieces_.size()) by_cache(pieces_[next++]);
-            break;
+            in_flight = 0;
+            busy_end();
+            continue;
         }
         for (int c = 0; c < n; ++c) {
             if (done[c].tag == platform::DirectFile::WAKE_TAG) continue;
             if (done[c].tag >= (uint64_t) depth_) continue;
             const int buf = (int) done[c].tag;
             if (!active[buf]) continue;
-            const Piece& p = pieces_[(size_t) piece_of[buf]];
+            const Piece p = slot[buf];
             active[buf] = false;
             --in_flight;
-            if (done[c].ok && p.direct && done[c].bytes == p.length) { /* landed in the slot */ }
-            else if (done[c].ok && done[c].bytes >= p.skip + p.copy)
-                std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
-            else by_cache(p);
-            submit(buf);
+            bool ok = true;
+            if (done[c].ok && p.direct && done[c].bytes == p.length) {   // landed in its slot
+            } else {
+                lk.unlock();
+                if (done[c].ok && done[c].bytes >= p.skip + p.copy) std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
+                else ok = by_cache(p);
+                lk.lock();
+            }
+            piece_done(p, ok);
         }
+        if (in_flight == 0) busy_end();
     }
-    return ok;
 }
 
 }  // namespace basalt::core

@@ -483,6 +483,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
 
     // the CPU side: the file view (unless the visits read the file experts into RAM places), the per-layer formats, the pool
     visit_ = s_.visit_reads && homes_.file > 0 && homes_.ram > 0;
+    if (visit_) {
+        landing_.assign((size_t) n_layers_ * n_expert_, 0);
+        ahead_.assign((size_t) n_layers_ * n_expert_, 0);
+        last_tick_.assign((size_t) n_layers_, 0);
+    }
     if (homes_.file > 0 && !visit_) {
         std::optional<platform::MappedFile> mf = platform::MappedFile::open_ro(s_.path, &err);
         if (!mf) return false;

@@ -109,6 +109,11 @@ void ExpertTier::settle() {
     for (int l = 0; l < (int) late_.size(); ++l) start_late(l);   // no window is in flight: the promised reads go out
     std::string err;
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
+    if (!landing_list_.empty()) {   // the reads ahead land too: no window reads the places now, the tables take them next
+        if (!reads_.drain(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
+        for (const int32_t o : landing_list_) landing_[(size_t) o] = 0;
+        landing_list_.clear();
+    }
     land_all();
     for (const auto& [name, st] : std::array<std::pair<const char*, cudaStream_t>, 3>{
              {{"copy", copy_stream_}, {"out", out_stream_}, {"fetch", fetch_stream_}}}) {
@@ -135,6 +140,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     const uint64_t now = ++tick_;
     lk.k = k;
+    if (!last_tick_.empty()) last_tick_[(size_t) layer] = now;
     if (reads_.is_open() && !visit_ && !read_misses(layer, ids, k, lk.reading, err)) return false;
     if (visit_) std::fill(lk.reading, lk.reading + k, false);
     for (int i = 0; i < k; ++i) {
@@ -888,6 +894,7 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
     if (s_.diag_tier_frozen) return;
     for (int i = 0; i < lk.k; ++i) {
         if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !ram_registered(layer, lk.experts[i])) continue;   // pinned sources only
+        if (reading_out(layer, lk.experts[i])) continue;   // (a read ahead still filling its place)
         // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
         if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) continue;
         if (s_.admit_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its victim
