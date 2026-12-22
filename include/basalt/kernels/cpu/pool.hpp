@@ -183,6 +183,8 @@ public:
         double wake_ms = 0, busy_ms = 0, tail_ms = 0;
     };
     std::vector<WorkerTimes> worker_times() const;
+    /// worker_times summed over the workers (no allocation: a caller may take it around each batch).
+    WorkerTimes worker_totals() const;
     /// Their sum as report lines (empty without native batches).
     std::vector<std::string> worker_report() const;
 

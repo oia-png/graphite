@@ -124,6 +124,20 @@ std::vector<ExpertPool::WorkerTimes> ExpertPool::worker_times() const {
     return out;
 }
 
+ExpertPool::WorkerTimes ExpertPool::worker_totals() const {
+    WorkerTimes t;
+    for (int i = 0; i < n_; ++i) {
+        const WorkerClock& c = wclock_[(size_t) i];
+        t.batches += c.batches.load(std::memory_order_relaxed);
+        t.on_p += c.on_p.load(std::memory_order_relaxed);
+        t.missed += c.missed;
+        t.wake_ms += (double) c.wake_ns.load(std::memory_order_relaxed) / 1e6;
+        t.busy_ms += (double) c.busy_ns.load(std::memory_order_relaxed) / 1e6;
+        t.tail_ms += (double) c.tail_ns / 1e6;
+    }
+    return t;
+}
+
 std::vector<std::string> ExpertPool::worker_report() const {
     std::vector<std::string> lines;
     const std::vector<WorkerTimes> ts = worker_times();

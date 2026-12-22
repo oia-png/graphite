@@ -113,6 +113,12 @@ struct ExpertCall {            // one layer of one window
 - **S3:** lookahead for file experts; **S4:** bus copies; **S5:** admission; **S6:** the executor class, Mistral then
   ERNIE moved onto it (bit-identical greedy traces at a frozen tier).
 
+The core's own fix for the same race (ExpertTierSpec::reads_after_window, graphite-0100: a late lookup only promises
+its reads, which start once issue_after has waited on the host for the window's merge of the layer) stays off for
+Mistral 5 here: the doorbell's layer locks already keep the old path's reads off the window's places, and its
+issue_copies holds tier_mu, so a host wait for a merge there would stall a visit that needs tier_mu (the bus pass) and
+with it the merge. With visit reads no lookup reads at all, so neither is needed.
+
 ## Room on the card (Mistral 5 Nano, from the pack's tensor list)
 
 The 4.20 GiB of weights besides the experts: gdp_in 1.74 GiB (32 mixers, 8-bit), the output head 0.77 GiB (8-bit),

@@ -148,8 +148,10 @@ struct TierExperts::Impl {
     struct PoolStat {
         int64_t visits = 0, jobs = 0, pairs = 0, file_jobs = 0;
         double bytes = 0, ms = 0;
+        double wake = 0, busy = 0, tail = 0;   // the pool's workers, summed over them (worker_totals)
     };
     PoolStat by_rows[5], by_reg[2], by_ram[2];
+    PoolStat by_file[3];   // one-row visits by the file experts they computed: none, one, two or more
     int64_t n_pairs = 0, n_card = 0, n_cpu_pairs = 0, n_file_pairs = 0;
     int64_t n_read = 0, n_read_visits = 0, n_rounds = 0;
     double read_wait_ms = 0, read_span_ms = 0;   // waited for the reads; from their start until they landed
@@ -270,17 +272,19 @@ struct TierExperts::Impl {
                               (long long) n_rounds, read_wait_ms / (double) n_read_visits, read_span_ms / (double) n_read_visits,
                               read_span_ms > 0 ? (double) n_read * (double) blob_bytes[0] / 1e6 / read_span_ms : 0.0);
         static const char* kRows[5] = {"1 row", "2 rows", "3 rows", "4 rows", "5+ rows"};
-        static const char* kKind[4] = {"pageable RAM layers", "registered RAM layers", "no file expert, pageable RAM layers",
-                                       "no file expert, registered RAM layers"};
-        for (int i = 0; i < 9; ++i) {
-            const PoolStat& s = i < 5 ? by_rows[i] : i < 7 ? by_reg[i - 5] : by_ram[i - 7];
+        static const char* kKind[7] = {"pageable RAM layers", "registered RAM layers", "no file expert, pageable RAM layers",
+                                       "no file expert, registered RAM layers", "1 row, no file expert", "1 row, 1 file expert",
+                                       "1 row, 2+ file experts"};
+        for (int i = 0; i < 12; ++i) {
+            const PoolStat& s = i < 5 ? by_rows[i] : i < 7 ? by_reg[i - 5] : i < 9 ? by_ram[i - 7] : by_file[i - 9];
             if (s.visits == 0) continue;
             const double v = (double) s.visits;
             basalt::log::info("basalt mistral5", "pool, %s: %lld layer batches, %.2f jobs and %.2f pairs a batch (file %.2f), "
-                              "%.3f ms a batch, %.1f GB/s",
+                              "%.3f ms a batch (%.0f ms in all), %.1f GB/s; the workers a batch, summed: wake-up %.3f ms, busy "
+                              "%.3f ms, idle tail %.3f ms",
                               i < 5 ? kRows[i] : kKind[i - 5], (long long) s.visits,
-                              (double) s.jobs / v, (double) s.pairs / v, (double) s.file_jobs / v, s.ms / v,
-                              s.ms > 0 ? s.bytes / 1e6 / s.ms : 0.0);
+                              (double) s.jobs / v, (double) s.pairs / v, (double) s.file_jobs / v, s.ms / v, s.ms,
+                              s.ms > 0 ? s.bytes / 1e6 / s.ms : 0.0, s.wake / v, s.busy / v, s.tail / v);
         }
     }
 
@@ -395,6 +399,7 @@ struct TierExperts::Impl {
         for (int r = 0; r < rows; ++r)
             if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
         const auto t0 = std::chrono::steady_clock::now();
+        const cpu::ExpertPool::WorkerTimes w0 = tier->pool()->worker_totals();
         int nv = 0;   // the visit's distinct experts: their places and slots stay while it runs
         if (nw > 0 || ng > 0)
             for (int p = 0; p < n; ++p) {
@@ -444,8 +449,11 @@ struct TierExperts::Impl {
             n_file_pairs += file_pairs;
             const int reg = tier->ram_registered(layer) ? 1 : 0;
             PoolStat* ram_only = file_jobs + read_jobs == 0 ? &by_ram[reg] : nullptr;
+            // (a mapped file expert is a job of its own at one row; a read one is one of the visit's nw)
+            PoolStat* by_files = rows == 1 ? &by_file[std::min(file_jobs + nw, 2)] : nullptr;
+            const cpu::ExpertPool::WorkerTimes w1 = tier->pool()->worker_totals();
             if (nj + read_jobs > 0)
-                for (PoolStat* s : {&by_rows[std::min(rows, 5) - 1], &by_reg[reg], ram_only}) {
+                for (PoolStat* s : {&by_rows[std::min(rows, 5) - 1], &by_reg[reg], ram_only, by_files}) {
                     if (!s) continue;
                     ++s->visits;
                     s->jobs += nj + read_jobs;
@@ -453,6 +461,9 @@ struct TierExperts::Impl {
                     s->file_jobs += file_jobs + read_jobs;
                     s->bytes += (double) (nj + read_jobs) * (double) blob_bytes[(size_t) layer];
                     s->ms += ms;
+                    s->wake += w1.wake_ms - w0.wake_ms;
+                    s->busy += w1.busy_ms - w0.busy_ms;
+                    s->tail += w1.tail_ms - w0.tail_ms;
                 }
         }
         std::string err;
