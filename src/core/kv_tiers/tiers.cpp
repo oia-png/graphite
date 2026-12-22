@@ -714,15 +714,23 @@ int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
             if (cudaMalloc((void**) &a.d_pool, (size_t) bytes + basalt::kernels::kKvtcPoolTail) != cudaSuccess) {
                 (void) cudaGetLastError();
                 a.d_pool = nullptr;
+                size_t fr = 0, total = 0;
+                (void) cudaMemGetInfo(&fr, &total);
+                const size_t spare = (size_t) 64 << 20;   // the start's later buffers
+                const int64_t fits = fr > spare ? (int64_t) ((fr - spare) / (size_t) a.codec.record_bytes()) * a.page : 0;
                 err = "K/V memory: no room on the card for " + std::to_string(bytes >> 20) + " MiB of records (" +
-                      std::to_string(slots * a.page) + " cells): a smaller --memory";
+                      std::to_string(slots * a.page) + " cells): at most --memory " + std::to_string(fits);
                 return -1;
             }
             a.packed.init(spec.blocks, slots);
             if (!a.codec.prepare_reading(err)) return -1;
-            basalt::log::info("basalt", "K/V memory: %lld cells past the window coded on the card, %lld records of %lld "
-                              "bytes (%.0f MiB)", (long long) (slots * a.page), (long long) slots,
-                              (long long) a.codec.record_bytes(), (double) bytes / 1048576.0);
+            // the rate: the calibration's bits a K or V value (one record holds both tables of every layer)
+            const basalt::kernels::KvtcTables& t = a.codec.tables();
+            const double rate = (double) t.payload_bits / (2.0 * (double) t.dims);
+            basalt::log::info("basalt", "K/V memory: %lld cells past the window coded on the card at %.2f bits a value, "
+                              "%lld records of %lld bytes (%.0f MiB; %.0f MiB per 1M cells)", (long long) (slots * a.page),
+                              rate, (long long) slots, (long long) a.codec.record_bytes(), (double) bytes / 1048576.0,
+                              (double) a.codec.record_bytes() * (1048576.0 / (double) a.page) / 1048576.0);
         }
         a.zrecs.assign((size_t) (kvtc::Codec::kBatch * a.codec.record_bytes()), 0);
         // the parts' scoring scratch (allocated while the layers are built)

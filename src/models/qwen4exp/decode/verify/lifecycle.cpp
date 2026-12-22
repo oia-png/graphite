@@ -319,7 +319,11 @@ uint64_t Verifier::arena_bytes(const ModelGeometry& g, const NativeHead::Form* h
     v.head_on_ = head != nullptr;
     if (head != nullptr) v.head_form_ = *head;
     v.size_window(n_vocab, g, max_cells, k, max_t);
-    return v.carve(nullptr, g, k, max_t);
+    uint64_t bytes = v.carve(nullptr, g, k, max_t);
+    // --memory: the scratch of the attention over packed cells, allocated beside the arena (init)
+    if (const auto pk = qsa_tiers::tiers().packed(); pk.pool != nullptr)
+        bytes += basalt::kernels::kvtc_attn_scratch_bytes(max_t, (int) v.cap_, pk.blocks, pk.tables);
+    return bytes;
 }
 
 void Verifier::prepare_device() {
