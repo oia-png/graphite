@@ -1,10 +1,10 @@
 # One expert executor in core
 
-Status: the file path of the visits is written (core `ExpertTier::read_visit`, one pool of RAM places; Mistral 5 behind
-`--exp file-path=N`), not built or measured yet. The executor class is not built yet. Goal: every MoE model in Basalt runs its routed
-experts through one core executor that chooses, per expert and per window, between the card's copy, a bus copy to the
-card, the CPU pool and the file, with one policy. A model declares its routing and its expert formats; it no longer
-wires the tier itself. Driven by the user's target: a 95-125B MoE at 40 tok/s with 1M context on a 32 GB laptop with an
+Status: the file path of the visits (core `ExpertTier::read_visit`, one pool of RAM places; Mistral 5 behind
+`--exp file-path=N`), the read stream and the bus copies are written and wait for their A/B runs on the card. The
+executor class is not built yet. Goal: every MoE model in Basalt runs its routed experts through one core executor that
+chooses, per expert and per window, between the card's copy, a bus copy to the card, the CPU pool and the file, with
+one policy. A model declares its routing and its expert formats; it no longer wires the tier itself. Driven by the user's target: a 95-125B MoE at 40 tok/s with 1M context on a 32 GB laptop with an
 8 GB card and one RAM module.
 
 ## Today
@@ -64,7 +64,50 @@ the A/B, `--exp split-stage=1` the slow unbuffered refills that widened it). Tes
 around the file cache with no budget given); `profile_layers` alone only slices the expert profile. Mistral's spec 0
 set profile_layers and was taken for a split stage.
 
-Not measured yet: no state of this path has been built.
+Not measured yet: no state of this path has an A/B.
+
+## The read stream (built, off by default)
+
+The reads of a visit are one stream of pieces (`core::FileReads`): blobs queue in an urgent lane (a visit waits for
+them) and a later lane (reads ahead of need), and the reader keeps up to `depth` pieces in flight from the head of the
+lanes, the first blob whole before the second. With visit reads:
+
+- `--exp read-landed=1`: the pool computes a visit's file experts as they land (`ExpertTier::await_visit`) while the
+  drive reads the others, not once all of them have. Same bytes, same kernels: exact.
+- `--exp read-depth=N`, `--exp read-piece=KIB`: the pieces in flight (32) and their size (1024).
+- `--exp read-ahead=N,ahead-layers=D`: at each visit, up to N predicted file experts of each of the next D layers
+  queue in the later lane. The visit they were read for takes the ones that landed as RAM experts, waits for the ones
+  under way and takes the queued ones it does not need back (`take_ahead`).
+
+What bounds the pieces and the queue, from `basalt-io-bench` on the pack (1 MiB pieces, blobs of 3.34 MB):
+
+- From below, the bytes in flight must cover the drive's rate times the time a read takes, or the drive idles between
+  reads. One blob alone (four pieces) takes 1.53 ms, 2.2 GB/s; two in flight run at 3.7 GB/s. So a visit with a single
+  file expert does not fill the drive with 1 MiB pieces; the piece must be small enough that one blob does.
+- From above, a piece in flight cannot be called back. Past two blobs the rate does not grow (3.7 GB/s at two and
+  four, 3.4 at eight) but a blob's own time does: 1.8, 3.6, 7.9 ms. All blobs in flight land together at the end,
+  so starting on the landed ones needs a depth of about one or two blobs (4-8 pieces of 1 MiB).
+- The later lane has its own bound, 2 MiB in flight: what an urgent read finds ahead of it, about half a millisecond.
+- The piece's own floor is the 4 KiB alignment and the cost of a request (`--piece-kib` of the bench shows it).
+
+What it can buy on Mistral 5 Nano, computed from the healthy trace (one LRU pool of places), not measured:
+
+| places a layer | file experts a token | beyond a visit's first | visits with exactly one |
+|---|---|---|---|
+| 118 | 52.4 (175 MB) | 31.6 | 26% |
+| 168 | 32.0 (107 MB) | 15.5 | 29% |
+
+- Starting on landed experts saves at most the pool's time for the experts beyond the first, about 0.12 ms each: 3.8
+  ms a token at 118 places, 1.9 at 168.
+- If smaller pieces bring a single blob to the drive's full rate, each one-expert visit saves about 0.6 ms: 4-5 ms a
+  token.
+- Reading ahead does not pay with a predictor that costs nothing. The last token's experts and the most looked up
+  ones (`predict_reads`): 0-5% of the misses gone at 118 places, at most 2% at 168, while the file reads grow by half
+  to three times. A table of which experts follow which from one layer to the next: one guess a layer
+  finds 10% of the misses, 74 MB read in vain for 17 useful; four guesses 26%, 318 for 43. The later lane is there for
+  the learned lookahead (S3), whose guesses go to the same `read_ahead`; until then `read-ahead` stays 0.
+- The stream does not cross the end of a window: the tables take the places there, so settle waits for the blobs under
+  way (one or two, since the visits take the rest back).
 
 ## The executor
 

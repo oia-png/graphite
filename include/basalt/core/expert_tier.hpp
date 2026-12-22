@@ -136,8 +136,9 @@ struct ExpertTierSpec {
     /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
     /// without evicting hot resident experts. Callers must call release_fetch(main) after consuming fetched experts.
     int fetch_scratch = 0;
-    /// Unbuffered file reads in flight (core::FileReads), 0: its default.
+    /// Unbuffered file reads in flight and the bytes of one (core::FileReads), 0: its defaults.
     int read_depth = 0;
+    uint32_t read_piece = 0;
     /// A model whose lookups run a window late and whose visits compute the experts off the card on the host (a doorbell):
     /// the visits read their file experts into RAM places themselves (read_visit), the lookups read nothing, and the
     /// experts section is not mapped, so the reads go around the file cache, which then keeps no floor beside the tier.
@@ -314,6 +315,11 @@ public:
                     const uint64_t* before);
     /// The reads the last lookup or read_visit started have landed.
     bool await_reads(std::string& err);
+    /// Of the last read_visit's `want` (landed[i] for want[i], 0 at first): waits until one that has a place and is not
+    /// marked yet is there whole, or all of them with `all`, and marks those that are, so a visit computes the experts
+    /// that landed while the drive reads the others. The count marked now, 0 when none was left to wait for; -1 (with
+    /// `err`) when one could not be read. Called by the thread that visits, without holding up other tier calls.
+    int await_visit(uint8_t* landed, bool all, std::string& err) const;
     /// A visit's host bytes, with ExpertTierSpec::visit_reads: of `n` experts of `layer` the visit computes on the host,
     /// want[i] in a RAM place gets that place in host[i]; one only the file holds takes a free place, else the place of an
     /// expert a card holds, else the least recently used RAM expert's, of any layer (the places are one pool), never one
@@ -326,6 +332,10 @@ public:
     /// and their reads queue behind the visits' (core::FileReads' later lane). A visit that needs one of them waits for
     /// that read alone (read_visit hurries it); visit_evicted() lists the experts whose places they took. The count queued.
     int read_ahead(int layer, const int32_t* ids, int n, int use_layer, const int32_t* in_use, int n_use);
+    /// A visit of `layer` that computes `want` on the host begins, before its read_visit: host[i] gets want[i]'s place
+    /// when its bytes are there (a read ahead filled it since the model last wrote its view of the places), else null; the
+    /// layer's other reads ahead that have not started are taken back and their places are free again.
+    void take_ahead(int layer, const int32_t* want, int n, const uint8_t** host);
     /// What a read ahead of `layer` should take, at most `max` into `out`: its experts with no RAM place and no card
     /// slot, the last token's first, then the most looked up. The count.
     int predict_reads(int layer, int max, int32_t* out) const;
@@ -800,12 +810,18 @@ private:
     /// read_visit or read_ahead: the visit's reads join the batch (urgent), the reads ahead queue behind them.
     int read_into(int layer, const int32_t* want, int n, int use_layer, const int32_t* in_use, int n_use, const uint8_t** host,
                   bool urgent);
+    /// Whether the read filling expert `o`'s place is over (with `wait`, once it is): without its bytes the place is free
+    /// again and the expert in the file.
+    bool end_read(int32_t o, bool wait);
+    /// `o` (layer * n_expert + e) gives its RAM place back: free, the expert in the file.
+    void free_place(int32_t o);
+    std::vector<uint64_t> visit_tickets_;   ///< [i] the read of the last read_visit's want[i]: 0 in place already, kNone no place
     std::vector<uint64_t> landing_;         ///< [layer * n_expert + e] the stream ticket filling its place, 0 once landed
     std::vector<int32_t> landing_list_;     ///< the experts with a landing_ ticket
     std::vector<uint8_t> ahead_;            ///< [layer * n_expert + e] read ahead, no visit has used it yet
     std::vector<uint64_t> last_tick_;       ///< [layer] the tick of its last lookup
-    int64_t ahead_n_ = 0, ahead_used_ = 0, ahead_lost_ = 0;
-    mutable std::vector<std::pair<uint32_t, int32_t>> rank_;   ///< predict_reads' scratch
+    int64_t ahead_n_ = 0, ahead_used_ = 0, ahead_lost_ = 0, ahead_back_ = 0;
+    mutable std::vector<std::pair<uint32_t, int32_t>> ahead_rank_;   ///< predict_reads' scratch
 };
 
 // (inline: the models that do not link the tier's other code call it too)

@@ -737,7 +737,39 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     return true;
 }
 
-bool ExpertTier::await_reads(std::string& err) { return reads_.wait(err); }
+bool ExpertTier::await_reads(std::string& err) {
+    bool ok = reads_.wait(err);
+    if (!visit_tickets_.empty()) {
+        std::vector<uint8_t> landed(visit_tickets_.size(), 0);
+        ok = await_visit(landed.data(), /*all=*/true, err) >= 0 && ok;
+    }
+    return ok;
+}
+
+int ExpertTier::await_visit(uint8_t* landed, bool all, std::string& err) const {
+    return reads_.wait_some(visit_tickets_.data(), (int) visit_tickets_.size(), landed, all, err);
+}
+
+void ExpertTier::free_place(int32_t o) {
+    const int32_t p = ram_idx_[(size_t) o];
+    if (p < 0) return;
+    ram_idx_[(size_t) o] = -1;
+    place_owner_[(size_t) p] = -1;
+}
+
+bool ExpertTier::end_read(int32_t o, bool wait) {
+    uint64_t& t = landing_[(size_t) o];
+    if (t == 0) return true;
+    if (!wait && reads_.state(t) == core::FileReads::State::reading) return false;
+    std::string err;
+    const bool ok = reads_.wait_for(t, err);
+    t = 0;
+    if (ok) return true;
+    basalt::log::warn(s_.area.c_str(), "%s: expert %d of layer %d stays in the file", err.c_str(), o % n_expert_, o / n_expert_);
+    ahead_[(size_t) o] = 0;
+    free_place(o);
+    return true;
+}
 
 int ExpertTier::read_visit(int layer, const int32_t* want, int n, const int32_t* in_use, int n_use, const uint8_t** host) {
     return read_into(layer, want, n, layer, in_use, n_use, host, true);
@@ -751,14 +783,38 @@ int ExpertTier::read_ahead(int layer, const int32_t* ids, int n, int use_layer, 
 bool ExpertTier::reading_out(int layer, int e) const {
     if (landing_.empty()) return false;
     const uint64_t t = landing_[(size_t) layer * n_expert_ + (size_t) e];
-    return t != 0 && !reads_.landed(t);
+    return t != 0 && !reads_.landed(t);   // (a failed read never fills it)
+}
+
+void ExpertTier::take_ahead(int layer, const int32_t* want, int n, const uint8_t** host) {
+    std::fill(host, host + n, nullptr);
+    if (!visit_) return;
+    const size_t base = (size_t) layer * n_expert_;
+    for (const int32_t o : landing_list_) {
+        if (o / n_expert_ != layer || landing_[(size_t) o] == 0 || std::find(want, want + n, o % n_expert_) != want + n) continue;
+        if (!reads_.drop(landing_[(size_t) o])) continue;   // (it is reading: it lands and may serve a later token)
+        landing_[(size_t) o] = 0;
+        ahead_[(size_t) o] = 0;
+        ++ahead_back_;
+        --read_;
+        free_place(o);
+    }
+    for (int i = 0; i < n; ++i) {
+        const int e = want[i];
+        if (e < 0 || e >= n_expert_ || !end_read((int32_t) (base + (size_t) e), /*wait=*/false) || !pinned(layer, e)) continue;
+        host[i] = ram_ptr(layer, e);
+        if (ahead_[base + (size_t) e]) {
+            ahead_[base + (size_t) e] = 0;
+            ++ahead_used_;
+        }
+    }
 }
 
 int ExpertTier::predict_reads(int layer, int max, int32_t* out) const {
     if (!visit_ || max <= 0) return 0;
     const size_t base = (size_t) layer * n_expert_;
     const bool on_peer = !peers_.empty();
-    std::vector<std::pair<uint32_t, int32_t>>& rank = rank_;
+    std::vector<std::pair<uint32_t, int32_t>>& rank = ahead_rank_;
     rank.clear();
     for (int e = 0; e < n_expert_; ++e) {
         const size_t o = base + (size_t) e;
@@ -779,16 +835,13 @@ int ExpertTier::predict_reads(int layer, int max, int32_t* out) const {
 int ExpertTier::read_into(int layer, const int32_t* want, int n, int use_layer, const int32_t* in_use, int n_use,
                           const uint8_t** host, bool urgent) {
     if (host) std::fill(host, host + n, nullptr);
-    // a visit's reads before went out as one batch, which it waited for (none left out)
-    if (std::string err; urgent && !await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
+    if (urgent) visit_tickets_.assign((size_t) n, core::FileReads::kNone);
     const size_t base = (size_t) layer * n_expert_;
     evicted_.clear();
     // the reads still filling places: those places stay (the visit that needs one waits for it)
     size_t kept = 0;
-    for (const int32_t o : landing_list_) {
-        if (reads_.landed(landing_[(size_t) o])) landing_[(size_t) o] = 0;
-        else landing_list_[kept++] = o;
-    }
+    for (const int32_t o : landing_list_)
+        if (!end_read(o, /*wait=*/false)) landing_list_[kept++] = o;
     landing_list_.resize(kept);
     // the places that stay: the visit's experts' (the pool reads them), every copy's source (a promotion queued behind
     // the window, a copy under way, a second card's move) and a place a read fills; of the others, a free place goes first,
@@ -853,10 +906,9 @@ int ExpertTier::read_into(int layer, const int32_t* want, int n, int use_layer, 
         const size_t o_e = base + (size_t) e;
         if (pinned(layer, e)) {
             if (!urgent) continue;
-            if (landing_.size() > o_e && landing_[o_e] != 0 && !reads_.landed(landing_[o_e])) {   // read ahead, not landed yet
-                reads_.hurry(landing_[o_e]);
-                reads_.join(landing_[o_e]);
-            }
+            const uint64_t t = landing_.empty() ? 0 : landing_[o_e];
+            if (t != 0) reads_.hurry(t);   // read ahead, not landed yet
+            visit_tickets_[(size_t) i] = t;
             if (!ahead_.empty() && ahead_[o_e]) {
                 ahead_[o_e] = 0;
                 ++ahead_used_;
@@ -884,7 +936,7 @@ int ExpertTier::read_into(int layer, const int32_t* want, int n, int use_layer, 
             landing_list_.push_back((int32_t) o_e);
         }
         if (urgent) {
-            reads_.join(t);
+            visit_tickets_[(size_t) i] = t;
         } else if (!ahead_.empty()) {
             ahead_[o_e] = 1;
             ++ahead_n_;
@@ -953,15 +1005,15 @@ void ExpertTier::report(const char* tag) const {
             basalt::log::info(s_.area.c_str(), "TIER %s: the CPU pool's %s", tag, line.c_str());
     }
     if (ahead_n_ > 0)
-        basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read ahead: %lld used by a visit (%.0f%%), %lld gave their places "
-                          "back unused", tag, (long long) ahead_n_, (long long) ahead_used_, 100.0 * (double) ahead_used_ / (double) ahead_n_,
-                          (long long) ahead_lost_);
+        basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read ahead: %lld used by a visit (%.0f%%), %lld taken back before "
+                          "their reads started, %lld gave their places back unused", tag, (long long) ahead_n_, (long long) ahead_used_,
+                          100.0 * (double) ahead_used_ / (double) ahead_n_, (long long) ahead_back_, (long long) ahead_lost_);
     if (claimed_now_ > 0)
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld copies windows claimed for themselves", tag, (long long) claimed_now_);
     if (reads_.is_open())
-        basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s, depth %d): %.0f MB, reading %.0f ms, "
-                          "%.2f GB/s while reading", tag, (long long) read_, reads_.unbuffered() ? "unbuffered" : "through the file cache",
-                          reads_.depth(), (double) reads_.bytes_read() / 1e6, reads_.busy_ms(),
+        basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s, depth %d, pieces of %u KiB): %.0f MB, "
+                          "reading %.0f ms, %.2f GB/s while reading", tag, (long long) read_,
+                          reads_.unbuffered() ? "unbuffered" : "through the file cache", reads_.depth(), reads_.piece() / 1024, (double) reads_.bytes_read() / 1e6, reads_.busy_ms(),
                           reads_.busy_ms() > 0 ? (double) reads_.bytes_read() / 1e6 / reads_.busy_ms() : 0.0);
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)

@@ -8,7 +8,10 @@
 //
 // The reads are one stream: blobs queue in two lanes, the urgent one (a compute waits for them) ahead of the later one
 // (reads ahead of need), and the reader keeps up to `depth` pieces in flight from the head of the lanes, so the disk
-// never waits between batches. Each blob has a ticket: a caller waits for its own blobs, not for the stream.
+// never waits between batches. A piece in flight cannot be called back, so the later lane holds only a few of them: an
+// urgent blob that comes in waits behind those at most. The pieces go out in the order of the blobs, the first blob
+// whole before the second, so the blobs of a batch land one after another where the depth is about one blob's pieces.
+// Each blob has a ticket: a caller waits for its own blobs, or for the next of them to land, not for the stream.
 #pragma once
 
 #include "basalt/platform/direct_file.hpp"
@@ -43,10 +46,16 @@ public:
     /// the process also maps the pack, so Windows reads it through the file cache, concurrently
     /// (platform::DirectFile::open); false reads it around the cache there too, which NTFS runs one read at a time, for a
     /// tier whose RAM is sized to what the machine has left.
-    /// `depth`: unbuffered pieces in flight, 1 to kMaxDepth (0: the default).
-    bool open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere = true, int depth = 0);
+    /// `depth`: unbuffered pieces in flight, 1 to kMaxDepth (0: the default). `piece`: the bytes of one, rounded down to
+    /// the alignment, up to kMaxPiece (0: the default, kMaxPiece).
+    bool open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere = true, int depth = 0,
+              uint32_t piece = 0);
     static constexpr int kMaxDepth = 32;
+    static constexpr uint32_t kMaxPiece = 1u << 20;
+    /// The later lane's bytes in flight (at least one piece): what an urgent blob may find ahead of it.
+    static constexpr uint32_t kLaterBytes = 2u << 20;
     int depth() const { return depth_; }
+    uint32_t piece() const { return piece_; }
     /// What the reads did so far: blobs, bytes and the milliseconds the stream had a read out.
     int64_t blobs_read() const { return blobs_read_.load(std::memory_order_relaxed); }
     uint64_t bytes_read() const { return bytes_read_.load(std::memory_order_relaxed); }
@@ -63,17 +72,21 @@ public:
     void hurry(uint64_t ticket);
     /// Takes back a blob that has not started reading: true when it will not be read (its destination is the caller's again).
     bool drop(uint64_t ticket);
-    /// Whether the blob has landed (a failed one counts as landed; wait_for says it failed).
-    bool landed(uint64_t ticket) const;
+    /// Whether the blob is still queued or reading; its bytes are all in place; or its read is over without them (until
+    /// wait_for has told the caller).
+    enum class State { reading, landed, failed };
+    State state(uint64_t ticket) const;
+    bool landed(uint64_t ticket) const { return state(ticket) == State::landed; }
     /// Until the blob has landed; false (with `err`) when it could not be read.
     bool wait_for(uint64_t ticket, std::string& err);
+    /// Of the `n` blobs with these tickets (kNone: passed over) that `landed` does not mark yet: waits until one of them
+    /// has landed, or every one with `all`, and marks all that have. The count marked now, 0 when none was left to wait
+    /// for; -1 (with `err`) when one of them could not be read, which state() keeps saying.
+    int wait_some(const uint64_t* tickets, int n, uint8_t* landed, bool all, std::string& err) const;
+    static constexpr uint64_t kNone = ~0ull;
 
     /// The batch form: starts reading `blobs` in the urgent lane (the previous batch was waited for).
     void start(const std::vector<Blob>& blobs);
-    /// A blob already submitted joins the batch: wait waits for it too.
-    void join(uint64_t ticket) { batch_.push_back(ticket); }
-    /// Until every blob submitted has landed; false (with `err`) when one could not be read.
-    bool drain(std::string& err);
     bool busy() const { return !batch_.empty(); }
     /// The batch has landed; false (with `err`) when a blob could not be read.
     bool wait(std::string& err);
@@ -93,6 +106,7 @@ private:
         uint32_t copy = 0;        ///< wanted bytes
         uint8_t* dst = nullptr;
         bool direct = false;      ///< lands in dst without a staging copy (offset, length and dst are 4096-aligned)
+        bool later = false;       ///< went out from the later lane
     };
     void run();
     /// The next piece from the head of the lanes, under mu_; false when nothing is queued.
@@ -105,17 +119,21 @@ private:
     platform::DirectFile direct_;
     int fd_ = -1;
     uint8_t* stage_ = nullptr;    ///< depth_ aligned buffers of one piece each
+    size_t stage_bytes_ = 0;      ///< one buffer: a piece and the alignment its ends round out to
     int depth_ = kMaxDepth;
+    uint32_t piece_ = kMaxPiece;
+    int later_cap_ = 1;           ///< pieces of the later lane in flight at most
+    int later_out_ = 0;           ///< ... and now, under mu_
     std::atomic<int64_t> blobs_read_{0};
     std::atomic<uint64_t> bytes_read_{0};
     std::atomic<int64_t> busy_us_{0};
     std::thread thread_;
     mutable std::mutex mu_;
     std::condition_variable cv_;        ///< the reader: work queued or quit
-    std::condition_variable landed_cv_; ///< the callers: a blob landed
+    mutable std::condition_variable landed_cv_; ///< the callers: a blob landed
     std::unordered_map<uint64_t, Job> jobs_;   ///< queued or reading
     std::deque<uint64_t> lane_[2];             ///< [0 urgent, 1 later] tickets with pieces still to go out
-    std::unordered_set<uint64_t> failed_;      ///< landed without their bytes, until waited for
+    std::unordered_set<uint64_t> failed_;      ///< read without their bytes, until waited for
     uint64_t next_ticket_ = 1;
     bool quit_ = false;
     std::vector<uint64_t> batch_;              ///< caller side: the tickets of the batch out (start / wait)

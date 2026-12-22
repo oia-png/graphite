@@ -12,10 +12,8 @@
 namespace basalt::core {
 namespace {
 
-constexpr uint32_t kPiece = 1u << 20;    // one unbuffered read
 constexpr int kReaders = 8;              // threads issuing the reads
 constexpr uint64_t kAlign = platform::DirectFile::alignment();
-constexpr size_t kStage = kPiece + kAlign;   // a piece and the alignment its ends round out to
 
 }  // namespace
 
@@ -33,13 +31,16 @@ FileReads::~FileReads() {
     platform::free_aligned(stage_);
 }
 
-bool FileReads::open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere, int depth) {
+bool FileReads::open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere, int depth, uint32_t piece) {
     fd_ = fd;
     // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
     depth_ = depth > 0 ? std::min(depth, kMaxDepth) : kMaxDepth;
+    piece_ = piece > 0 ? std::max<uint32_t>(std::min(piece, kMaxPiece) / (uint32_t) kAlign, 1) * (uint32_t) kAlign : kMaxPiece;
+    later_cap_ = std::max((int) (kLaterBytes / piece_), 1);
+    stage_bytes_ = (size_t) piece_ + kAlign;
     std::string why;
     if (direct_.open(path, why, kReaders, mapped_elsewhere)) {
-        stage_ = (uint8_t*) platform::alloc_aligned(kStage * (size_t) depth_, kAlign);
+        stage_ = (uint8_t*) platform::alloc_aligned(stage_bytes_ * (size_t) depth_, kAlign);
         if (stage_ == nullptr) {
             err = "cannot allocate the file read buffers";
             return false;
@@ -94,9 +95,10 @@ bool FileReads::drop(uint64_t ticket) {
     return true;
 }
 
-bool FileReads::landed(uint64_t ticket) const {
+FileReads::State FileReads::state(uint64_t ticket) const {
     std::lock_guard<std::mutex> g(mu_);
-    return ticket < next_ticket_ && jobs_.find(ticket) == jobs_.end();
+    if (ticket >= next_ticket_ || jobs_.count(ticket) != 0) return State::reading;
+    return failed_.count(ticket) != 0 ? State::failed : State::landed;
 }
 
 bool FileReads::wait_for(uint64_t ticket, std::string& err) {
@@ -105,6 +107,27 @@ bool FileReads::wait_for(uint64_t ticket, std::string& err) {
     if (failed_.erase(ticket) == 0) return true;
     err = "cannot read an expert from the pack";
     return false;
+}
+
+int FileReads::wait_some(const uint64_t* tickets, int n, uint8_t* landed, bool all, std::string& err) const {
+    std::unique_lock<std::mutex> lk(mu_);
+    landed_cv_.wait(lk, [&] {
+        int in = 0, out = 0;
+        for (int i = 0; i < n; ++i)
+            if (!landed[i] && tickets[i] != kNone) ++(jobs_.count(tickets[i]) != 0 ? out : in);
+        return out == 0 || (!all && in > 0);
+    });
+    int got = 0;
+    bool ok = true;
+    for (int i = 0; i < n; ++i) {
+        if (landed[i] || tickets[i] == kNone || jobs_.count(tickets[i]) != 0) continue;
+        landed[i] = 1;
+        ++got;
+        ok = ok && failed_.count(tickets[i]) == 0;
+    }
+    if (ok) return got;
+    err = "cannot read an expert from the pack";
+    return -1;
 }
 
 void FileReads::start(const std::vector<Blob>& blobs) {
@@ -123,45 +146,39 @@ bool FileReads::wait(std::string& err) {
     return ok;
 }
 
-bool FileReads::drain(std::string& err) {
-    std::unique_lock<std::mutex> lk(mu_);
-    landed_cv_.wait(lk, [&] { return jobs_.empty(); });
-    if (failed_.empty()) return true;
-    failed_.clear();
-    err = "cannot read an expert from the pack";
-    return false;
-}
-
 bool FileReads::next_piece(Piece& p) {
     const bool direct = direct_.is_open();
     for (int l = 0; l < 2; ++l) {
         std::deque<uint64_t>& lane = lane_[l];
+        const bool later = l == 1;
+        if (later && later_out_ >= later_cap_) return false;   // its pieces out land first (each looks here again)
         while (!lane.empty()) {
             const uint64_t t = lane.front();
             const auto it = jobs_.find(t);
             const uint64_t end = it == jobs_.end() ? 0 : it->second.b.off + it->second.b.bytes;
             // dropped, moved to the urgent lane, or every piece out already
-            if (it == jobs_.end() || it->second.urgent != (l == 0) || it->second.cursor >= end) {
+            if (it == jobs_.end() || it->second.urgent == later || it->second.cursor >= end) {
                 lane.pop_front();
                 continue;
             }
             Job& j = it->second;
             j.started = true;
             ++j.left;
+            later_out_ += later;
             if (!direct) {   // through the file cache: the blob in one read
-                p = Piece{t, j.b.off, (uint32_t) 0, 0, (uint32_t) j.b.bytes, j.b.dst, false};
+                p = Piece{t, j.b.off, (uint32_t) 0, 0, (uint32_t) j.b.bytes, j.b.dst, false, later};
                 j.cursor = end;
                 lane.pop_front();
                 return true;
             }
             const uint64_t at = j.cursor;
-            const uint64_t lo = std::max(at, j.b.off), hi = std::min(at + kPiece, end);
+            const uint64_t lo = std::max(at, j.b.off), hi = std::min(at + piece_, end);
             const uint64_t stop = (hi + kAlign - 1) / kAlign * kAlign;
             uint8_t* dst = j.b.dst + (lo - j.b.off);
             // the O_DIRECT contract holds: land the piece in its slot, no staging copy
             const bool in_place = at == lo && stop == hi && (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0;
-            p = Piece{t, at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), dst, in_place};
-            j.cursor = at + kPiece;
+            p = Piece{t, at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), dst, in_place, later};
+            j.cursor = at + piece_;
             if (j.cursor >= end) lane.pop_front();
             return true;
         }
@@ -170,6 +187,7 @@ bool FileReads::next_piece(Piece& p) {
 }
 
 void FileReads::piece_done(const Piece& p, bool ok) {
+    later_out_ -= p.later;
     const auto it = jobs_.find(p.ticket);
     if (it == jobs_.end()) return;
     Job& j = it->second;
@@ -222,7 +240,7 @@ void FileReads::run() {
             }
             Piece p;
             if (!next_piece(p)) break;
-            uint8_t* into = p.direct ? p.dst : stage_ + (size_t) buf * kStage;
+            uint8_t* into = p.direct ? p.dst : stage_ + (size_t) buf * stage_bytes_;
             std::string err;
             if (direct_.submit(p.at, into, p.length, (uint64_t) buf, err)) {
                 slot[buf] = p;
@@ -274,7 +292,7 @@ void FileReads::run() {
             if (done[c].ok && p.direct && done[c].bytes == p.length) {   // landed in its slot
             } else {
                 lk.unlock();
-                if (done[c].ok && done[c].bytes >= p.skip + p.copy) std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
+                if (done[c].ok && done[c].bytes >= p.skip + p.copy) std::memcpy(p.dst, stage_ + (size_t) buf * stage_bytes_ + p.skip, p.copy);
                 else ok = by_cache(p);
                 lk.lock();
             }

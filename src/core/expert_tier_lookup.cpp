@@ -109,11 +109,10 @@ void ExpertTier::settle() {
     for (int l = 0; l < (int) late_.size(); ++l) start_late(l);   // no window is in flight: the promised reads go out
     std::string err;
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
-    if (!landing_list_.empty()) {   // the reads ahead land too: no window reads the places now, the tables take them next
-        if (!reads_.drain(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
-        for (const int32_t o : landing_list_) landing_[(size_t) o] = 0;
-        landing_list_.clear();
-    }
+    // the reads ahead land too: no window reads the places now and the tables take them next (the visits took the unused
+    // ones back, so at most a blob or two is still coming)
+    for (const int32_t o : landing_list_) end_read(o, /*wait=*/true);
+    landing_list_.clear();
     land_all();
     for (const auto& [name, st] : std::array<std::pair<const char*, cudaStream_t>, 3>{
              {{"copy", copy_stream_}, {"out", out_stream_}, {"fetch", fetch_stream_}}}) {

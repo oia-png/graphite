@@ -4,6 +4,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -125,7 +126,7 @@ int main() {
     CHECK(areads.wait(err));
 
     // the stream: blobs queued in the later lane, then urgent ones; each lands whole with its ticket, a hurried one too,
-    // a dropped one that had not started is never written, and drain waits for the rest (direct and through the cache)
+    // and a dropped one that had not started is never written (direct and through the cache)
     for (FileReads* r : {&reads, &areads}) {
         const bool al = r == &areads;
         const std::vector<uint8_t>& src = al ? adata : data;
@@ -153,8 +154,8 @@ int main() {
             CHECK(r->landed(tk[(size_t) i]));
             CHECK(std::memcmp(dst[(size_t) i], src.data() + off[(size_t) i], 2 * piece) == 0);
         }
-        CHECK(r->drain(err));
         for (size_t i = 0; i < dst.size(); ++i) {
+            CHECK(r->wait_for(tk[i], err));   // (a dropped one at once)
             CHECK(r->landed(tk[i]));
             if (i == 3 && dropped) {
                 bool zero = true;
@@ -168,6 +169,83 @@ int main() {
         std::printf("file_reads_test: stream %s, the later blob %s\n", al ? "direct" : "cached", dropped ? "dropped" : "already reading");
     }
     CHECK(reads.blobs_read() > 0 && reads.bytes_read() > 0);
+
+    // a caller that works on its blobs as they land: each wait returns with at least one more, whose bytes are all there
+    // at that moment, until none is left; a blob already in place (ticket 0) counts at once, one with no place (kNone)
+    // never; at several depths and piece sizes, the odd one rounded down to the alignment
+    struct Case {
+        int depth;
+        uint32_t piece, want;
+    };
+    const Case cases[] = {{0, 0, FileReads::kMaxPiece}, {4, 65536, 65536}, {2, 100000, 98304}, {1, 1, 4096}, {32, 1u << 30, FileReads::kMaxPiece}};
+    for (const auto& [depth, piece, want_piece] : cases) {
+        FileReads r;
+        CHECK(r.open(apath, afd, err, /*mapped_elsewhere=*/false, depth, piece));
+        CHECK(r.piece() == want_piece);
+        CHECK(r.depth() == (depth > 0 ? depth : FileReads::kMaxDepth));
+        constexpr int kN = 6;
+        constexpr uint64_t kBlob = 816 * 1024;   // no whole number of the larger pieces
+        std::vector<uint8_t*> dst;
+        std::vector<uint64_t> tk;
+        for (int i = 0; i < kN; ++i) {
+            dst.push_back((uint8_t*) basalt::platform::alloc_aligned(kBlob, 4096));
+            std::memset(dst.back(), 0, kBlob);
+            tk.push_back(r.submit({(uint64_t) i * kBlob, kBlob, dst.back()}, i % 3 != 2));   // two of three urgent
+        }
+        tk.push_back(0);
+        tk.push_back(FileReads::kNone);
+        std::vector<uint8_t> in(tk.size(), 0), seen(tk.size(), 0);
+        int total = 0;
+        for (int got; (got = r.wait_some(tk.data(), (int) tk.size(), in.data(), false, err)) != 0;) {
+            CHECK(got > 0);
+            if (got < 0) break;
+            total += got;
+            for (int i = 0; i < kN; ++i) {
+                if (!in[(size_t) i] || seen[(size_t) i]) continue;
+                seen[(size_t) i] = 1;
+                CHECK(r.landed(tk[(size_t) i]));
+                CHECK(std::memcmp(dst[(size_t) i], adata.data() + (size_t) i * kBlob, kBlob) == 0);
+            }
+        }
+        CHECK(total == kN + 1);
+        CHECK(in[kN] == 1 && in[kN + 1] == 0);
+        // all of them at once
+        for (int i = 0; i < kN; ++i) tk[(size_t) i] = r.submit({(uint64_t) i * kBlob, kBlob, dst[(size_t) i]}, true);
+        std::fill(in.begin(), in.end(), (uint8_t) 0);
+        CHECK(r.wait_some(tk.data(), kN, in.data(), true, err) == kN);
+        // one that cannot be read: the wait says so and keeps saying so until the caller settles that ticket
+        const uint64_t bad = r.submit({kABytes - 4096, 8192, dst[0]}, false);
+        const uint64_t pair[2] = {tk[1], bad};
+        uint8_t mark[2] = {1, 0};
+        CHECK(r.wait_some(pair, 2, mark, false, err) == -1);
+        CHECK(r.state(bad) == FileReads::State::failed && !r.landed(bad));
+        CHECK(!r.wait_for(bad, err));
+        CHECK(r.wait_for(bad, err));
+        for (uint8_t* d : dst) basalt::platform::free_aligned(d);
+    }
+
+    // the later lane holds back: with more of its bytes queued than it may have in flight, urgent blobs that come after
+    // land before the queued ones are through, and a later blob whose turn has not come can still be taken back
+    {
+        FileReads r;
+        CHECK(r.open(apath, afd, err, /*mapped_elsewhere=*/false));
+        std::vector<uint8_t*> dst;
+        std::vector<uint64_t> later;
+        for (int i = 0; i < 16; ++i) {
+            dst.push_back((uint8_t*) basalt::platform::alloc_aligned(2u << 20, 4096));
+            later.push_back(r.submit({(uint64_t) (i % 3) << 21, 2u << 20, dst.back()}, false));
+        }
+        uint8_t* now = (uint8_t*) basalt::platform::alloc_aligned(1u << 20, 4096);
+        const uint64_t t = r.submit({1u << 20, 1u << 20, now}, true);
+        CHECK(r.wait_for(t, err));
+        CHECK(std::memcmp(now, adata.data() + (1u << 20), 1u << 20) == 0);
+        int back = 0;
+        for (const uint64_t l : later) back += r.drop(l);
+        for (const uint64_t l : later) CHECK(r.wait_for(l, err));
+        std::printf("file_reads_test: %d of 16 later blobs taken back behind an urgent one\n", back);
+        for (uint8_t* d : dst) basalt::platform::free_aligned(d);
+        basalt::platform::free_aligned(now);
+    }
 
     basalt::platform::close_fd(afd);
     std::remove(apath.c_str());

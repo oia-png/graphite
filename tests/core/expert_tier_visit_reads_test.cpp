@@ -132,6 +132,34 @@ int main() {
         }
         for (int l = 0; l < kLayers; ++l) CHECK(places_hold(l));
 
+        // reads ahead of layer 0 while the visit of `layer` runs, then layer 0's visit, which wants one of them and one that
+        // was not read ahead: each expert's bytes are in its place the moment await_visit marks it, and the visit in
+        // between lost none of its own
+        std::vector<int32_t> ahead;
+        for (int e = 0; e < kExperts && ahead.size() < 3; ++e)
+            if (tier.ram_table()[(size_t) e] < 0 && !tier.locate(0, e).dev) ahead.push_back(e);
+        CHECK(ahead.size() == 3);
+        const int queued = tier.read_ahead(0, ahead.data(), 2, layer, in_use.data(), (int) in_use.size());
+        CHECK(queued >= 0 && queued <= 2);
+        for (const auto& [p, e] : used) CHECK(std::memcmp(p, expected(layer, e), blob) == 0);
+        const int32_t want[2] = {ahead[0], ahead[2]};
+        const uint8_t* got_host[2] = {};
+        tier.take_ahead(0, want, 2, got_host);
+        for (int i = 0; i < 2; ++i) CHECK(!got_host[i] || std::memcmp(got_host[i], expected(0, want[i]), blob) == 0);
+        tier.read_visit(0, want, 2, want, 2, got_host);
+        uint8_t landed[2] = {}, checked[2] = {};
+        int total = 0;
+        for (int n = 0; (n = tier.await_visit(landed, /*all=*/false, err)) > 0; total += n)
+            for (int i = 0; i < 2; ++i)
+                if (landed[i] && !checked[i]) {
+                    checked[i] = 1;
+                    CHECK(got_host[i] && std::memcmp(got_host[i], expected(0, want[i]), blob) == 0);
+                }
+        CHECK(total == 2);
+        tier.settle();
+        for (int l = 0; l < kLayers; ++l) CHECK(places_hold(l));
+        std::printf("expert_tier_visit_reads_test: %d experts read ahead (pool %d)\n", queued, (int) pool);
+
         // a promotion and a visit's reads want the same place: a RAM expert of layer 2 earns a card slot, its copy queued
         // behind the window (the place is its source); a visit's reads that need every place then must leave that one,
         // and once the copy goes out the card holds the expert's own bytes

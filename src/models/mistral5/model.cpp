@@ -493,6 +493,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.visit_reads = core::exp_flag("file-path") >= 1;
     s.diag_keep_cache_floor = core::exp_flag("file-path") < 2;
     s.read_depth = (int) core::exp_flag("read-depth", 0);
+    s.read_piece = (uint32_t) std::max(core::exp_flag("read-piece", 0), 0.0) * 1024u;   // --exp read-piece=KIB
     s.diag_layer_places = core::exp_flag("file-path") < 3;
     s.diag_card_places = core::exp_flag("file-path") < 4;
     // (ExpertTierSpec::reads_after_window stays off: the doorbell's layer locks keep the old path's late reads off the
