@@ -210,11 +210,12 @@ struct Hits { int64_t hit = 0, all = 0; };
 class Fit {
 public:
     Fit(const Tap& tap, const RouteFitOptions& o, const Floats& routers, const Floats& bias)
-        : tap_(tap), o_(o), bias_(bias), V((int) tap.h.visits), N((int) tap.h.n_in), E((int) tap.h.n_expert),
-          K((int) tap.h.top_k), RR((int) tap.h.router_rows), gate_((RouteGate) tap.h.gate), w_(routers) {
+        : tap_(tap), o_(o), bias_(bias), V((int) tap.h.visits), NI((int) tap.h.n_in),
+          N(o.proj_rows > 0 ? o.proj_rows : (int) tap.h.n_in), E((int) tap.h.n_expert), K((int) tap.h.top_k),
+          RR((int) tap.h.router_rows), gate_((RouteGate) tap.h.gate), w_(routers) {
         if (gate_ != RouteGate::Softmax) return;
         for (int v = 0; v < V; ++v)   // softmax ignores a shift common to a row's logits: the routers without it
-            for (int i = 0; i < N; ++i) {
+            for (int i = 0; i < NI; ++i) {
                 double m = 0;
                 for (int e = 0; e < E; ++e) m += w_[at(v, e, i)];
                 for (int e = 0; e < E; ++e) w_[at(v, e, i)] -= (float) (m / E);
@@ -223,18 +224,19 @@ public:
     bool run(const std::vector<int>& prompt, int train_prompts, core::RoutePredictors& out, std::string& err);
 
 private:
-    size_t at(int v, int r, int i) const { return ((size_t) v * RR + r) * N + i; }
+    size_t at(int v, int r, int i) const { return ((size_t) v * RR + r) * NI + i; }
+    bool projected() const { return N != NI || !o_.project.empty(); }
     Moments moments(int lo, int hi, const std::vector<const Floats*>& target) const;
     bool learn(const Moments& m, int u, double lambda, std::vector<Linear>& out, std::string& err) const;
-    void scores(const Linear& q, int v, int lo, int hi, Hits& h, float* cal) const;
+    void scores(const Linear& q, int v, int lo, int hi, Hits& h, float* cal, int16_t* best = nullptr) const;
     void chance(const Floats& margin, int v, PredictorVisit& p) const;
 
     const Tap& tap_;
     const RouteFitOptions& o_;
     const Floats& bias_;
-    const int V, N, E, K, RR;
+    const int V, NI, N, E, K, RR;   // NI the router's input width, N the predictors'
     const RouteGate gate_;
-    Floats w_;                      // [V][RR][N]
+    Floats w_;                      // [V][RR][NI]
     std::vector<uint32_t> row_;     // the training rows, a fold after another
     int cal_step_ = 1;
     Floats x_;                      // the input visit's rows, less their mean
@@ -290,8 +292,9 @@ bool Fit::learn(const Moments& m, int u, double lambda, std::vector<Linear>& out
     out.resize(m.t.size());
     Floats hg((size_t) RR * N);
     for (size_t d = 0; d < m.t.size(); ++d) {
-        const float* w = w_.data() + at(u + 1 + (int) d, 0, 0);
-        gemm_f32w(w, g.data(), hg.data(), RR, N, N, o_.threads);
+        // a prior only where the predictors read what the routers read: the target visit's router, each expert scaled
+        const float* w = projected() ? nullptr : w_.data() + at(u + 1 + (int) d, 0, 0);
+        if (w != nullptr) gemm_f32w(w, g.data(), hg.data(), RR, N, N, o_.threads);
         Floats rhs((size_t) RR * N), scale((size_t) RR);
         for (int e = 0; e < RR; ++e) {
             const double te = m.t[d][(size_t) e] / m.n;
@@ -299,9 +302,11 @@ bool Fit::learn(const Moments& m, int u, double lambda, std::vector<Linear>& out
             for (int i = 0; i < N; ++i) {
                 const size_t k = (size_t) e * N + i;
                 rhs[k] = (float) (m.c[d][k] - te * m.x[(size_t) i]);
+                if (w == nullptr) continue;
                 var += (double) hg[k] * w[k];
                 cov += (double) rhs[k] * w[k];
             }
+            if (w == nullptr) continue;
             scale[(size_t) e] = var > 0 ? (float) (cov / var) : 0.0f;
             for (int i = 0; i < N; ++i) rhs[(size_t) e * N + i] -= scale[(size_t) e] * hg[(size_t) e * N + i];
         }
@@ -312,7 +317,7 @@ bool Fit::learn(const Moments& m, int u, double lambda, std::vector<Linear>& out
             double b = m.t[d][(size_t) e] / m.n;
             for (int i = 0; i < N; ++i) {
                 float& p = rhs[(size_t) e * N + i];
-                p += scale[(size_t) e] * w[(size_t) e * N + i];
+                if (w != nullptr) p += scale[(size_t) e] * w[(size_t) e * N + i];
                 b -= p * m.x[(size_t) i] / m.n;
             }
             q.b[(size_t) e] = (float) b;
@@ -322,8 +327,9 @@ bool Fit::learn(const Moments& m, int u, double lambda, std::vector<Linear>& out
     return true;
 }
 
-// `q` on the training rows [lo, hi) against visit v's choices; `cal`: the margins of every cal_step_-th row, or null.
-void Fit::scores(const Linear& q, int v, int lo, int hi, Hits& h, float* cal) const {
+// `q` on the training rows [lo, hi) against visit v's choices; `cal`: the margins of every cal_step_-th row, or null;
+// `best`: the rows' first score_top experts, {expert, margin x 256} by position in row_, or null.
+void Fit::scores(const Linear& q, int v, int lo, int hi, Hits& h, float* cal, int16_t* best) const {
     const int n = hi - lo;
     Floats z((size_t) n * RR);
     gemm_f32w(x_.data() + (size_t) lo * N, q.p.data(), z.data(), n, RR, N, o_.threads);
@@ -347,6 +353,16 @@ void Fit::scores(const Linear& q, int v, int lo, int hi, Hits& h, float* cal) co
             }
             if (cal != nullptr && (lo + r) % cal_step_ == 0)
                 for (int e = 0; e < E; ++e) cal[(size_t) ((lo + r) / cal_step_) * E + e] = s[(size_t) e] - kth;
+            if (best != nullptr) {
+                std::vector<int> by((size_t) E);
+                for (int e = 0; e < E; ++e) by[(size_t) e] = e;
+                std::partial_sort(by.begin(), by.begin() + o_.score_top, by.end(), [&](int x, int y) { return s[(size_t) x] > s[(size_t) y]; });
+                int16_t* to = best + (size_t) (lo + r) * o_.score_top * 2;
+                for (int j = 0; j < o_.score_top; ++j) {
+                    to[2 * j] = (int16_t) by[(size_t) j];
+                    to[2 * j + 1] = (int16_t) std::lround(std::clamp((s[(size_t) by[(size_t) j]] - kth) * 256.0f, -32767.0f, 32767.0f));
+                }
+            }
         }
         hit += nh;
         all += na;
@@ -413,15 +429,23 @@ bool Fit::run(const std::vector<int>& prompt, int train_prompts, core::RoutePred
     const size_t cal_rows = (size_t) ((R + cal_step_ - 1) / cal_step_);
     out.h.fit_rows = (uint64_t) R;
     std::vector<Floats> target((size_t) V);
+    const size_t top2 = (size_t) o_.score_top * 2;
+    std::vector<int16_t> best_rows, out_rows;   // one visit's by position in row_, and all of them [rows][distances][visits]
+    if (!o_.scores.empty()) out_rows.assign((size_t) tap_.rows * o_.distances * V * top2, -1);
     for (int u = V - 1; u >= 0; --u) {
         if (!tap_.inputs(u, row_, x_, o_.threads)) { err = "the tap's rows could not be read"; return false; }
         if (u > 0) {   // this visit's logits, for the visits before it
             target[(size_t) u].resize((size_t) R * RR);
-            gemm_f32w(x_.data(), w_.data() + at(u, 0, 0), target[(size_t) u].data(), R, RR, N, o_.threads);
+            gemm_f32w(x_.data(), w_.data() + at(u, 0, 0), target[(size_t) u].data(), R, RR, NI, o_.threads);
         }
         const int D = std::min(o_.distances, V - 1 - u);
         if (u + o_.distances + 1 < V) Floats().swap(target[(size_t) (u + o_.distances + 1)]);
         if (D <= 0) continue;
+        if (projected()) {
+            Floats y((size_t) R * N);
+            gemm_f32w(x_.data(), o_.project.data() + (size_t) u * N * NI, y.data(), R, N, NI, o_.threads);
+            x_.swap(y);
+        }
         std::vector<double> mean((size_t) N, 0.0);
         for (int r = 0; r < R; ++r)
             for (int i = 0; i < N; ++i) mean[(size_t) i] += x_[(size_t) r * N + i];
@@ -439,7 +463,7 @@ bool Fit::run(const std::vector<int>& prompt, int train_prompts, core::RoutePred
         std::vector<Hits> hits((size_t) L * D), plain((size_t) D);
         std::vector<Floats> margin((size_t) L * D, Floats(cal_rows * E));
         std::vector<Linear> q;
-        for (int d = 0; d < D; ++d) {   // the unchanged router on the same rows (x_ lost its mean: the offsets give it back)
+        for (int d = 0; d < D && !projected(); ++d) {   // the unchanged router on the same rows (x_ lost its mean: the offsets give it back)
             const float* w = w_.data() + at(u + 1 + d, 0, 0);
             Linear same{Floats(w, w + (size_t) RR * N), Floats((size_t) RR)};
             for (int e = 0; e < RR; ++e) {
@@ -463,6 +487,19 @@ bool Fit::run(const std::vector<int>& prompt, int train_prompts, core::RoutePred
         for (int d = 0; d < D; ++d)
             for (int i = 1; i < L; ++i)
                 if (hits[(size_t) (i * D + d)].hit > hits[(size_t) (best[(size_t) d] * D + d)].hit) best[(size_t) d] = i;
+        for (int d = 0; d < D && !o_.scores.empty(); ++d) {   // every row by the predictors that did not see its prompt
+            best_rows.assign((size_t) R * top2, -1);
+            for (int f = 0; f < F; ++f) {
+                Moments rest = all;
+                rest.add(fold[(size_t) f], -1.0f);
+                if (!learn(rest, u, o_.lambdas[(size_t) best[(size_t) d]], q, err)) return false;
+                Hits unused;
+                scores(q[(size_t) d], u + 1 + d, begin[(size_t) f], begin[(size_t) f + 1], unused, nullptr, best_rows.data());
+            }
+            for (int r = 0; r < R; ++r)
+                std::memcpy(out_rows.data() + (((size_t) row_[(size_t) r] * o_.distances + (size_t) d) * V + (size_t) (u + 1 + d)) * top2,
+                            best_rows.data() + (size_t) r * top2, top2 * sizeof(int16_t));
+        }
         for (int i = 0; i < L; ++i) {   // the chosen ridges on every training row
             if (std::find(best.begin(), best.end(), i) == best.end()) continue;
             if (!learn(all, u, o_.lambdas[(size_t) i], q, err)) return false;
@@ -490,6 +527,17 @@ bool Fit::run(const std::vector<int>& prompt, int train_prompts, core::RoutePred
             }
         }
     }
+    if (o_.scores.empty()) return true;
+    std::FILE* f = std::fopen(o_.scores.c_str(), "wb");
+    if (f == nullptr) { err = "cannot write " + o_.scores; return false; }
+    ScoreHeader sh{};
+    std::memcpy(sh.magic, "RSCORE01", 8);
+    sh.rows = (uint32_t) tap_.rows;
+    sh.distances = (uint32_t) o_.distances;
+    sh.visits = (uint32_t) V;
+    sh.top = (uint32_t) o_.score_top;
+    const bool ok = std::fwrite(&sh, sizeof sh, 1, f) == 1 && std::fwrite(out_rows.data(), 2, out_rows.size(), f) == out_rows.size();
+    if (std::fclose(f) != 0 || !ok) { err = "could not write " + o_.scores; return false; }
     return true;
 }
 
@@ -513,7 +561,14 @@ bool fit_route_predictors(const std::string& tap_dir, const RouteFitOptions& o, 
               std::to_string(o.folds) + " folds";
         return false;
     }
-    out.shape(h, o.distances);
+    if (o.proj_rows < 0 || o.project.size() != (size_t) o.proj_rows * h.visits * h.n_in ||
+        (!o.scores.empty() && (o.score_top < 1 || o.score_top > (int) h.n_expert))) {
+        err = "the projection is not [visits][rows][router input], or the scores' width is not within the experts";
+        return false;
+    }
+    core::TapHeader shape = h;
+    if (o.proj_rows > 0) shape.n_in = (uint32_t) o.proj_rows;
+    out.shape(shape, o.distances);
     out.h.holdout_row = (uint64_t) (std::lower_bound(prompt.begin(), prompt.end(), train) - prompt.begin());
     std::vector<uint16_t> bf(rd.routers().size());
     for (size_t i = 0; i < bf.size(); ++i) bf[i] = kernels::bf16_from_f32(rd.routers()[i]);   // exact: they were BF16

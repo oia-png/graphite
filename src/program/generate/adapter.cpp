@@ -517,10 +517,14 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         if (g_diag_logits == nullptr) return fatal_start_error("cannot open --diag-logits " + o.diag_logits);
     }
     try {
-        const basalt::GgufFile model_gguf(o.native_shards.front());
-        std::string err = adapter->validate(model_gguf);
-        if (!err.empty()) return fatal_start_error(err);
-        const basalt::model::ModelDesc desc = adapter->describe(model_gguf);
+        basalt::model::ModelDesc desc;
+        {   // the reader maps the whole file: closed before the load, since Windows reads a mapped file around the cache one
+            // read at a time (core::FileReads)
+            const basalt::GgufFile model_gguf(o.native_shards.front());
+            const std::string err = adapter->validate(model_gguf);
+            if (!err.empty()) return fatal_start_error(err);
+            desc = adapter->describe(model_gguf);
+        }
         g_n_vocab = desc.n_vocab;
         basalt::model::Started started;
         const basalt::core::GpuLeftRunningExit left_running;

@@ -375,6 +375,46 @@ int reclaim_due_cases() {
     check("rose above the lead, fell back a chunk: yes", reclaim_due(floor + lead - 1, floor, lead, gib(9.0), 250), true);
     return fail;
 }
+// How the tier's RAM places follow the free RAM, on injected readings; and pages given back stay usable
+int elastic_ram_cases() {
+    using namespace basalt::platform;
+    int fail = 0;
+    const uint64_t floor = gib(2.0);
+    const int64_t mib = 1 << 20;
+    auto check = [&](const char* what, int64_t got, int64_t want) {
+        std::printf("elastic RAM %-62s %lld MiB%s\n", what, (long long) (got / mib), got == want ? "" : "   <-- WRONG");
+        fail |= got != want;
+    };
+    ElasticRam e;
+    check("reading unknown: nothing", e.step(0, floor, 0, 0), 0);
+    check("no guard: nothing", e.step(floor, 0, 0, 0), 0);
+    check("room, but not enough to take: nothing", e.step(floor + ElasticRam::kGive, floor, 0, 0), 0);
+    check("a step from the floor: gives what is short", e.step(floor + ElasticRam::kGive - mib, floor, 0, 0),
+          -(int64_t) (ElasticRam::kKeep - ElasticRam::kGive + mib));
+    check("the readings do not show it yet: nothing", e.step(floor - mib, floor, 0, ElasticRam::kSettleMs - 1), 0);
+    check("still low after that: more", e.step(floor - mib, floor, 0, ElasticRam::kSettleMs), -(int64_t) (ElasticRam::kKeep + mib));
+    int64_t t = 10000;
+    check("room now: not yet", e.step(floor + ElasticRam::kTake, floor, 0, t), 0);
+    check("a dip starts the wait again", e.step(floor + ElasticRam::kTake - mib, floor, 0, t += 4000), 0);
+    check("room again: not yet", e.step(floor + ElasticRam::kTake, floor, 0, t += 1000), 0);
+    check("not for long enough", e.step(floor + ElasticRam::kTake, floor, 0, t += ElasticRam::kSteadyMs - 1), 0);
+    check("room for long enough: takes all but what stays free", e.step(floor + ElasticRam::kTake, floor, 0, t += 1),
+          (int64_t) (ElasticRam::kTake - ElasticRam::kKeep));
+    const uint64_t promised = gib(1.0);
+    check("places not filled yet count as taken", e.step(floor + ElasticRam::kTake, floor, promised, t += ElasticRam::kSteadyMs), 0);
+    const uint64_t bytes = 8ull << 20;
+    uint8_t* p = (uint8_t*) alloc_aligned((size_t) bytes, 4096);
+    std::memset(p, 7, (size_t) bytes);
+    check("whole pages given back", (int64_t) discard_pages(p + 4096, bytes - 8192), (int64_t) bytes - 8192);
+    check("only the pages inside a range", (int64_t) discard_pages(p + 4096 + 1, 3 * 4096), 2 * 4096);
+    check("less than a page: none", (int64_t) discard_pages(p + 1, 4096), 0);
+    std::memset(p + 4096, 9, (size_t) bytes - 8192);
+    bool kept = true;
+    for (uint64_t i = 0; i < bytes; ++i) kept = kept && p[i] == (i < 4096 || i >= bytes - 4096 ? 7 : 9);
+    check("the range stays usable, the pages beside it whole", kept, 1);
+    free_aligned(p);
+    return fail;
+}
 // The watchdog's line: the budget flag is named only when the resident copy is big enough for it to shrink.
 int exhausted_message_cases() {
     using basalt::platform::ram_exhausted_message;
@@ -698,7 +738,7 @@ using namespace memory_test;
 
 int main() {
     int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | read_ahead_cases() | drop_view_cases() |
-                    working_set_ledger_cases() | guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() | ram_level_cases() |
+                    working_set_ledger_cases() | guard_reclaim_cases() | reclaim_due_cases() | elastic_ram_cases() | exhausted_message_cases() | ram_level_cases() |
                     admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |
 #if !defined(_WIN32)
                     memlock_limit_cases() |

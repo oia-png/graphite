@@ -310,6 +310,10 @@ public:
     virtual Result prepare() { return {}; }
     /// Called once on the first session when a request finishes with no slot still decoding.
     virtual void between_requests() {}
+    /// At rest (no window in flight), on the first session: the RAM the model can fill again later (experts read from the
+    /// file) follows what other programs leave, by the RAM guard's reading. The parts given back now; -1: the model has
+    /// none, and is not asked again.
+    virtual int64_t follow_ram() { return -1; }
     /// The prompt is read: workspaces a part kept with `more` go back.
     virtual void end_prompt() {}
     /// Another admission's prompt read follows at once (until the next end_prompt): buffers the read holds may stay for it.

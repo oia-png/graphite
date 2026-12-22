@@ -13,6 +13,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/mxfp4_units.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
@@ -242,6 +243,80 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("pool_native_test: %d runs over %zu formats, %d mismatches\n", checked, formats.size(), bad);
+
+    // Gateless MXFP4 experts whose down matrices are kept in rows, by hidden unit or a tile in each layout, side by side in
+    // a batch: the bits of the rows alone.
+    {
+        Format fm;
+        fm.gu = fm.d = GGML_TYPE_MXFP4;
+        std::string err;
+        if (!cpu::native_fmt(fm.gu, fm.d, H, FF, fm.f, err)) {
+            std::printf("native_fmt gateless: %s\n", err.c_str());
+            return 1;
+        }
+        cpu::native_fmt_gateless(fm.f, 16.f);
+        const int before = bad;
+        int runs = 0;
+        if (cpu::native_units_fit(fm.f)) {
+            const int tiles = cpu::mxfp4_unit_tiles(H);
+            const uint32_t all = tiles >= 32 ? ~0u : (1u << tiles) - 1u;
+            std::mt19937 r2(77);
+            std::normal_distribution<float> nd(0.f, 1.f);
+            std::vector<uint8_t> tmp(cpu::mxfp4_tile_bytes(FF));
+            std::vector<uint32_t> masks((size_t) kBlobs);
+            fm.blobs.assign((size_t) kBlobs, std::vector<uint8_t>(fm.f.bytes));
+            for (auto& b : fm.blobs)
+                for (size_t i = 0; i < b.size(); ++i) b[i] = i % 17 == 0 ? (uint8_t) (115 + r2() % 12) : (uint8_t) r2();
+            std::vector<std::vector<uint8_t>> turned = fm.blobs;
+            for (int b = 0; b < kBlobs; ++b) {
+                masks[(size_t) b] = b % 3 == 0 ? 0u : b % 3 == 1 ? all : (uint32_t) r2() & all;
+                for (int t = 0; t < tiles; ++t)
+                    if (masks[(size_t) b] >> t & 1u)
+                        cpu::mxfp4_turn_tile(turned[(size_t) b].data() + fm.f.down_off, FF, H, t, /*to_units=*/true, tmp.data());
+            }
+            fm.nact.assign(MAXT, std::vector<uint8_t>(cpu::kNativeActBytes));
+            std::vector<float> x(H);
+            for (auto& a : fm.nact) {
+                for (float& v : x) v = nd(r2);
+                cpu::native_quant_act(fm.f, x.data(), a.data());
+            }
+            for (const int n : {1, 2, 5, 6, 15, 33, 97}) {
+                std::vector<cpu::ExpertJobMulti> jobs((size_t) n);
+                std::vector<std::vector<float>> want((size_t) n * MAXT, std::vector<float>(H)), got((size_t) n * MAXT, std::vector<float>(H));
+                for (int e = 0; e < n; ++e) {
+                    const size_t b = r2() % kBlobs;
+                    cpu::ExpertJobMulti& j = jobs[(size_t) e];
+                    j.blob = turned[b].data();
+                    j.units = masks[b];
+                    j.nt = n % 2 ? 1 : 1 + (int) (r2() % MAXT);
+                    float* o[MAXT];
+                    for (int t = 0; t < j.nt; ++t) {
+                        j.nact[t] = fm.nact[(size_t) (e + t) % MAXT].data();
+                        j.out[t] = got[(size_t) e * MAXT + (size_t) t].data();
+                        o[t] = want[(size_t) e * MAXT + (size_t) t].data();
+                    }
+                    Format one = {fm.gu, fm.d, fm.f, {}, {}, {}};   // (its tokens' activations in this job's order)
+                    for (int t = 0; t < MAXT; ++t) one.nact.push_back(fm.nact[(size_t) (e + t) % MAXT]);
+                    serial_expert(one, fm.blobs[b].data(), j.nt, o);
+                }
+                for (const int k : {W, 1, std::max(1, W / 2), W}) {
+                    pool.set_active_workers(k);
+                    for (auto& v : got) std::fill(v.begin(), v.end(), kSentinel);
+                    pool.run_split_multi_native(fm.f, jobs.data(), n);
+                    ++runs;
+                    for (int e = 0; e < n; ++e)
+                        for (int t = 0; t < jobs[(size_t) e].nt; ++t)
+                            if (std::memcmp(want[(size_t) e * MAXT + (size_t) t].data(), got[(size_t) e * MAXT + (size_t) t].data(), H * sizeof(float)) != 0) {
+                                std::printf("MISMATCH by unit: %d experts, active workers %d, expert %d token %d, tiles %x\n", n, k, e, t, jobs[(size_t) e].units);
+                                ++bad;
+                                t = MAXT;
+                            }
+                }
+                pool.set_active_workers(W);
+            }
+        }
+        std::printf("pool_native_test: %d runs with down matrices by hidden unit, %d mismatches\n", runs, bad - before);
+    }
 
     // Bounds checks in native_fmt and expert_layout_load_text, Q2_0 null-act fallback, and Q2_0 swiglu_limit parity.
     {

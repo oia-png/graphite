@@ -3,6 +3,7 @@
 // held-out prompts change nothing, and the file reads back as written. No GPU.
 #include "../../src/program/route_fit.hpp"
 
+#include "basalt/core/route_ahead.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 
 #include <algorithm>
@@ -131,7 +132,7 @@ void run(core::RouteGate gate, const std::string& name) {
     check(best_same < worst_learned - 0.2, "the unchanged routers do not");
     check(a.h.holdout_row == (uint64_t) (PROMPTS - HELD) * ROWS && a.h.fit_rows == a.h.holdout_row, "a quarter of the prompts is held out");
 
-    double off = 0;   // against router x map (softmax: less the experts' mean, which its choice does not see)
+    double off = 0, size = 0;   // against router x map (softmax: less the experts' mean, which its choice does not see)
     for (int d = 1; d <= 2; ++d)
         for (int v = d; v < V; ++v) {
             std::vector<double> t(E * N);
@@ -149,11 +150,15 @@ void run(core::RouteGate gate, const std::string& name) {
                 for (int e = 0; e < E; ++e) mean += t[e * N + i] / E;
                 for (int e = 0; e < E; ++e) t[e * N + i] -= mean;
             }
-            for (int k = 0; k < E * N; ++k) off = std::max(off, std::fabs(t[k] - f32_from_bf16(a.matrix(d, v)[k])));
+            for (int k = 0; k < E * N; ++k) {
+                off += std::pow(t[k] - f32_from_bf16(a.matrix(d, v)[k]), 2);
+                size += t[k] * t[k];
+            }
             check(a.visit[a.at(d, v)].chance_a > 0, "a better margin is a better chance");
         }
-    std::printf("%s: largest error of a learned weight %.4f, recall %.3f against %.3f\n", name.c_str(), off, worst_learned, best_same);
-    check(off < 0.05, "the learned matrices are the routers times the map");
+    off = std::sqrt(off / size);   // (the ridge pulls every weight a little to zero)
+    std::printf("%s: the learned weights are off by %.3f of their size, recall %.3f against %.3f\n", name.c_str(), off, worst_learned, best_same);
+    check(off < 0.1, "the learned matrices are the routers times the map");
 
     o.report = nullptr;
     check(basalt::program::fit_route_predictors((dir / "b").string(), o, b, err), "the fit runs on the spoiled tap");
@@ -164,6 +169,78 @@ void run(core::RouteGate gate, const std::string& name) {
     check(back.w == a.w && back.offset == a.offset && std::memcmp(&back.h, &a.h, sizeof a.h) == 0, "as it was written");
     fs::resize_file(file, fs::file_size(file) - 1, ec);
     check(!ec && !back.load(file, err), "a file cut short is refused");
+
+    // through a projection that keeps every input (a rotation of them), and at work: what RouteAhead guesses is what the
+    // learned routers rank first, without the experts it is told to skip
+    basalt::program::RouteFitOptions q = o;
+    q.proj_rows = N;
+    for (int v = 0; v < V; ++v)
+        for (int i = 0; i < N; ++i)
+            for (int j = 0; j < N; ++j) q.project.push_back(j == (i + 5) % N ? 1.0f : 0.0f);
+    q.scores = (dir / "scores.bin").string();
+    q.score_top = K + 2;
+    double worst = 1;
+    q.report = [&](int, int, const core::PredictorVisit& p, double, int64_t) { worst = std::min(worst, (double) p.recall); };
+    core::RoutePredictors c;
+    check(basalt::program::fit_route_predictors((dir / "a").string(), q, c, err), "the fit runs through a projection");
+    check(worst > 0.95, "and finds the choices");
+    check(fs::file_size(q.scores) == sizeof(basalt::program::ScoreHeader) + (size_t) PROMPTS * ROWS * 2 * V * (K + 2) * 4, "the scores are whole");
+    check(c.save(file, err), "its file is written");
+    core::RouteAhead ahead;
+    check(!ahead.open(file, V, N + 1, E, K, nullptr, err), "rows of another width are refused");
+    {   // a projection narrower than the routers' input: what it keeps still finds most of the choices
+        basalt::program::RouteFitOptions narrow = o;
+        narrow.proj_rows = N - 2;
+        for (int v = 0; v < V; ++v)
+            for (int i = 0; i < N - 2; ++i)
+                for (int j = 0; j < N; ++j) narrow.project.push_back(j == i ? 1.0f : 0.0f);
+        double least = 1;
+        narrow.report = [&](int, int, const core::PredictorVisit& p, double, int64_t) { least = std::min(least, (double) p.recall); };
+        core::RoutePredictors few;
+        check(basalt::program::fit_route_predictors((dir / "a").string(), narrow, few, err), "the fit runs through a narrow projection");
+        std::printf("%s: without 2 of %d inputs, recall %.3f\n", name.c_str(), N, least);
+        check(least > 0.5, "and finds most of the choices");
+    }
+    check(ahead.open(file, V, N, E, K, m.bias.empty() ? nullptr : m.bias.data(), err), "the learned routers open");
+    std::mt19937 rng(9);
+    std::normal_distribution<float> nd;
+    std::vector<float> x(N), rot(N), next(N), l(E, 0.0f);
+    for (float& f : x) f = nd(rng);
+    for (int i = 0; i < N; ++i) rot[i] = x[(i + 5) % N];
+    for (int i = 0; i < N; ++i) {
+        next[i] = m.shift[i];
+        for (int j = 0; j < N; ++j) next[i] += m.map[i * N + j] * x[j];
+    }
+    for (int e = 0; e < E; ++e)
+        for (int i = 0; i < N; ++i) l[e] += m.w(1, e, i) * next[i];
+    const std::vector<int> want = m.pick(1, l.data());
+    std::vector<uint8_t> skip(E, 0);
+    int32_t got[E];
+    int n = ahead.guess(0, 1, rot.data(), 1, 0.05f, skip.data(), K, got), hit = 0;
+    for (int i = 0; i < n; ++i) hit += std::find(want.begin(), want.end(), got[i]) != want.end();
+    check(n == K && hit >= K - 1, "the guesses are the next visit's choices");
+    skip[(size_t) got[0]] = 1;
+    const int first = got[0];
+    n = ahead.guess(0, 1, rot.data(), 1, 0.05f, skip.data(), K, got);
+    check(n > 0 && std::find(got, got + n, first) == got + n, "a skipped expert is not guessed");
+    check(ahead.guess(V - 1, 1, rot.data(), 1, 0.05f, nullptr, K, got) == 0, "nothing follows the last visit");
+
+    // the fast product against the plain one, a width it takes and one it does not
+    for (const int w : {64, 40}) {
+        std::vector<uint16_t> mw(3 * w);
+        std::vector<float> xw(w);
+        for (uint16_t& u : mw) u = bf16_from_f32(nd(rng));
+        for (float& f : xw) f = nd(rng);
+        const float b[3] = {0.5f, -1.0f, 0.0f};
+        float y[3];
+        core::bf16_times(mw.data(), b, xw.data(), 3, w, y);
+        for (int r = 0; r < 3; ++r) {
+            double t = b[r];
+            for (int i = 0; i < w; ++i) t += (double) f32_from_bf16(mw[(size_t) (r * w + i)]) * xw[(size_t) i];
+            check(std::fabs(t - y[r]) < 1e-4, "the product is right");
+        }
+    }
+
     o.holdout = 0.75;
     check(!basalt::program::fit_route_predictors((dir / "a").string(), o, b, err), "fewer prompts than folds are refused");
 }

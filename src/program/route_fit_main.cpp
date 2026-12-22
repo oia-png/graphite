@@ -2,6 +2,7 @@
 // (--diag-route-tap) and writes them beside the pack (core/route_predictor.hpp; docs/design/expert-lookahead.md). CPU only.
 #include "route_fit.hpp"
 
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -24,6 +25,8 @@ void usage() {
         "  --holdout F      the last share of the prompts to keep out, for basalt-route-eval (default 0.25; 0: none)\n"
         "  --folds N        parts the other prompts are split into to choose each ridge (default 4)\n"
         "  --lambda A,B,..  the ridges to choose from, in mean row energies (default 0.03,0.1,0.3,1,3)\n"
+        "  --project FILE   what the predictors read, as a product of the router's input: raw BF16 [visits][rows][router input]\n"
+        "  --scores FILE    every row's best experts at each distance, by predictors that did not learn from its prompt\n"
         "  --threads N      (default: every core)\n");
 }
 
@@ -33,7 +36,7 @@ int main(int argc, char** argv) {
     constexpr const char* tag = "basalt-route-fit";
     basalt::program::RouteFitOptions o;
     o.threads = std::max(1, (int) std::thread::hardware_concurrency());
-    std::string tap, pack, path, err;
+    std::string tap, pack, path, project, err;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const auto val = [&]() -> const char* {
@@ -47,6 +50,8 @@ int main(int argc, char** argv) {
         else if (a == "--holdout") o.holdout = std::atof(val());
         else if (a == "--folds") o.folds = std::atoi(val());
         else if (a == "--threads") o.threads = std::max(1, std::atoi(val()));
+        else if (a == "--project") project = val();
+        else if (a == "--scores") o.scores = val();
         else if (a == "--lambda") {
             o.lambdas.clear();
             for (const char* p = val(); *p != 0;) {
@@ -67,6 +72,20 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (path.empty()) path = std::filesystem::path(pack).replace_extension(".route-ahead").string();
+    if (!project.empty()) {
+        basalt::core::RouteTapReader rd;
+        if (!rd.open(tap, err)) { basalt::log::error(tag, "%s", err.c_str()); return 1; }
+        const size_t row = (size_t) rd.header().visits * rd.header().n_in;
+        uint64_t bytes = 0;
+        std::FILE* f = basalt::platform::file_size(project, bytes) ? std::fopen(project.c_str(), "rb") : nullptr;
+        std::vector<uint16_t> raw(bytes / 2);
+        const bool ok = f != nullptr && bytes > 0 && bytes % (row * 2) == 0 && std::fread(raw.data(), 2, raw.size(), f) == raw.size();
+        if (f != nullptr) std::fclose(f);
+        if (!ok) { basalt::log::error(tag, "%s is not BF16 [visits][rows][router input]", project.c_str()); return 1; }
+        o.proj_rows = (int) (raw.size() / row);
+        o.project.resize(raw.size());
+        for (size_t i = 0; i < raw.size(); ++i) o.project[i] = basalt::kernels::f32_from_bf16(raw[i]);
+    }
 
     std::printf("chosen experts off the card found in the predicted top k, on prompts left out of each fit\n"
                 "  distance  visit  ridge    unchanged  learned   experts\n");

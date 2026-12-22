@@ -80,6 +80,9 @@ public:
     void issue_copies();
     /// With the route tap (--diag-route-tap): layer l's router input `x` [rows][n_embd], kept for the tap at end_window.
     void tap(int l, int rows, const float* x, cudaStream_t stream);
+    /// Where layer l's router logits [rows][n_expert] of a decode window go when the tier learns the router's near misses
+    /// (--exp keep-near=TOKENS), null when it does not.
+    float* near_logits(int l, int rows);
     /// At the window's end (before its sync): the choices' log to the host, for the next window's issue_copies.
     void end_window(int rows, cudaStream_t stream);
     /// A session settled at a position: of the last window's rows, the `kept` from `row0` are tokens it kept. Only kept rows are learned (the tier's recency is a function of the accepted tokens, not of the window shapes);
@@ -88,6 +91,9 @@ public:
     /// Before a prompt: every queued copy lands, the tables follow (the prompt reads the places as they are) and the last
     /// window's choices go through the lookups.
     bool prompt_begin(cudaStream_t stream, std::string& err);
+    /// At rest: the experts' RAM places follow what other programs leave (core::ExpertTier::follow_ram). The experts whose
+    /// places went; -1 where the experts stay whatever happens.
+    int64_t follow_ram();
     /// Whether the doorbell's thread hit an error: the bell is aborted for good.
     bool failed(std::string& err) const;
 

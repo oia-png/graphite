@@ -104,6 +104,18 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
 
+## With less RAM than the experts need
+
+The experts take 46.6 GiB. When RAM cannot hold them all, it keeps as many as fit, the card holds copies of the ones a
+conversation uses most, and the rest are read from the pack on the SSD as they are needed, with the same bits
+([how](../design/expert-executor.md)). A laptop with an 8 GB card and one 32 GB memory module answers at 26 to 32 tok/s
+and reads a prompt of 8,000 tokens in 15 seconds.
+
+- The free RAM at the start sets the speed, so close other programs first. On a machine that runs nothing else,
+  `--ram-reserve-mib 1024 --vram-reserve-mib 256` give the experts more room than the defaults (2048 and 512).
+- Keep the pack on an NVMe SSD, and let no other program have it open: on Windows an open copy halves the read rate.
+- Several conversations at once work in this mode, but each long prompt makes the others wait.
+
 ## Chat format
 
 The v15 Mistral format: `[SYSTEM_PROMPT]`, the tools as JSON in `[AVAILABLE_TOOLS]` and the reasoning effort in

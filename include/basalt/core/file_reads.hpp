@@ -12,11 +12,15 @@
 // urgent blob that comes in waits behind those at most. The pieces go out in the order of the blobs, the first blob
 // whole before the second, so the blobs of a batch land one after another where the depth is about one blob's pieces.
 // Each blob has a ticket: a caller waits for its own blobs, or for the next of them to land, not for the stream.
+//
+// Who reads: a thread of the stream's own, or (open's `driven`) the callers themselves. A caller that waits for its blobs
+// anyway then sends the pieces out and takes them in on its own thread, and no blob waits for a thread to wake up.
 #pragma once
 
 #include "basalt/platform/direct_file.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -47,12 +51,19 @@ public:
     /// (platform::DirectFile::open); false reads it around the cache there too, which NTFS runs one read at a time, for a
     /// tier whose RAM is sized to what the machine has left.
     /// `depth`: unbuffered pieces in flight, 1 to kMaxDepth (0: the default). `piece`: the bytes of one, rounded down to
-    /// the alignment, up to kMaxPiece (0: the default, kMaxPiece).
+    /// the alignment, up to kMaxPiece (0: the default, kMaxPiece). `later`: the later lane's bytes in flight (0: kLaterBytes).
+    /// `driven`: the callers read, in drive() and in their waits (a file that refuses the asynchronous reads gets the
+    /// thread all the same).
     bool open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere = true, int depth = 0,
-              uint32_t piece = 0);
+              uint32_t piece = 0, uint32_t later = 0, bool driven = false);
+    /// Opens the file again, with no read queued or out: the caller closed its cached descriptors of the file (and `fd`,
+    /// which is not used any more) since open(). NTFS completes the unbuffered reads of a file one at a time while its
+    /// pages are cached, and drops them when it is opened unbuffered with no cached descriptor left; after that the
+    /// reads run side by side. A piece that fails is still read through the file cache, by a descriptor opened then.
+    void reopen();
     static constexpr int kMaxDepth = 32;
     static constexpr uint32_t kMaxPiece = 1u << 20;
-    /// The later lane's bytes in flight (at least one piece): what an urgent blob may find ahead of it.
+    /// The later lane's bytes in flight (at least one piece): what an urgent blob may find ahead of it. The default.
     static constexpr uint32_t kLaterBytes = 2u << 20;
     int depth() const { return depth_; }
     uint32_t piece() const { return piece_; }
@@ -60,13 +71,17 @@ public:
     int64_t blobs_read() const { return blobs_read_.load(std::memory_order_relaxed); }
     uint64_t bytes_read() const { return bytes_read_.load(std::memory_order_relaxed); }
     double busy_ms() const { return (double) busy_us_.load(std::memory_order_relaxed) / 1000.0; }
-    bool is_open() const { return thread_.joinable(); }
+    bool is_open() const { return driven_ || thread_.joinable(); }
+    bool driven() const { return driven_; }
+    /// A driven stream's turn, by any thread: takes what landed and sends out what is queued, up to the depth. Never waits.
+    void drive();
     /// Whether the reads go around the file cache: on Windows only when opened with `mapped_elsewhere` false (the reads
     /// are asynchronous either way); a file that refused the direct open reads through `fd`.
     bool unbuffered() const { return direct_.bypasses_cache(); }
+    const char* how() const { return direct_.is_open() ? direct_.how() : "file cache"; }
 
     /// Queues `blob` in the urgent lane or the later one; its ticket (never 0). The destination stays untouched by the
-    /// caller until the blob has landed (or was dropped).
+    /// caller until the blob has landed (or was dropped). A driven stream reads it from the next drive() or wait on.
     uint64_t submit(const Blob& blob, bool urgent);
     /// A queued blob of the later lane moves to the urgent one (no effect once it is reading or landed).
     void hurry(uint64_t ticket);
@@ -82,7 +97,7 @@ public:
     /// Of the `n` blobs with these tickets (kNone: passed over) that `landed` does not mark yet: waits until one of them
     /// has landed, or every one with `all`, and marks all that have. The count marked now, 0 when none was left to wait
     /// for; -1 (with `err`) when one of them could not be read, which state() keeps saying.
-    int wait_some(const uint64_t* tickets, int n, uint8_t* landed, bool all, std::string& err) const;
+    int wait_some(const uint64_t* tickets, int n, uint8_t* landed, bool all, std::string& err);
     static constexpr uint64_t kNone = ~0ull;
 
     /// The batch form: starts reading `blobs` in the urgent lane (the previous batch was waited for).
@@ -108,22 +123,40 @@ private:
         bool direct = false;      ///< lands in dst without a staging copy (offset, length and dst are 4096-aligned)
         bool later = false;       ///< went out from the later lane
     };
+    using clock = std::chrono::steady_clock;
+    using Lock = std::unique_lock<std::mutex>;
     void run();
     /// The next piece from the head of the lanes, under mu_; false when nothing is queued.
     bool next_piece(Piece& p);
     /// A piece is in place (ok or not), under mu_: its blob lands with its last one.
     void piece_done(const Piece& p, bool ok);
-    /// Reads a piece's wanted bytes through the file cache (mu_ not held).
-    bool by_cache(const Piece& p);
+    /// Reads a piece's wanted bytes through the file cache: the stream's thread without the lock, a driven stream under it.
+    bool by_cache(const Piece& p, Lock& lk);
+    /// Under mu_: the free buffers take the next pieces; the pieces of `done` land; the asynchronous reads broke down, the
+    /// pieces out go through the file cache; a driven stream's turn; until `in()` holds.
+    void send_pieces(Lock& lk);
+    void take_pieces(const platform::Completion* done, int n, Lock& lk);
+    void break_down(Lock& lk);
+    void turn(Lock& lk);
+    template <class In>
+    void await(Lock& lk, const In& in);
 
     platform::DirectFile direct_;
-    int fd_ = -1;
+    std::string path_;
+    int fd_ = -1;                 ///< reads through the file cache; the caller's until reopen(), then opened on need
+    bool own_fd_ = false;
+    bool cached_ = true;          ///< open()'s `mapped_elsewhere`
     uint8_t* stage_ = nullptr;    ///< depth_ aligned buffers of one piece each
     size_t stage_bytes_ = 0;      ///< one buffer: a piece and the alignment its ends round out to
     int depth_ = kMaxDepth;
     uint32_t piece_ = kMaxPiece;
     int later_cap_ = 1;           ///< pieces of the later lane in flight at most
     int later_out_ = 0;           ///< ... and now, under mu_
+    bool driven_ = false;
+    Piece slot_[kMaxDepth];       ///< [buffer] the piece out, under mu_
+    bool active_[kMaxDepth] = {};
+    int in_flight_ = 0;
+    clock::time_point busy_from_{}, moved_{};   ///< the stream's first read out; the last one that landed
     std::atomic<int64_t> blobs_read_{0};
     std::atomic<uint64_t> bytes_read_{0};
     std::atomic<int64_t> busy_us_{0};

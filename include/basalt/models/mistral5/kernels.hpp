@@ -29,8 +29,9 @@ constexpr int kGdpMaxN = 4;          ///< its Householder steps a token at most
 
 /// streams[r][s] = bf16 table[tokens[r]] widened, for every stream s (the table may be mapped host memory).
 void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int width, float* streams, void* stream);
-/// out[r] = bf16 table[tokens[r]] widened.
-void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream);
+/// out[r] = bf16 table[tokens[r]] widened; with `map` table[map[tokens[r]]], zeros where that is below 0.
+void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream,
+                const int32_t* map = nullptr);
 /// streams[r][s] = x[r] for every stream s.
 void replicate_streams(const float* x, int rows, int width, float* streams, void* stream);
 /// A read of the streams through a norm: out[r] = rms(sum_s sigmoid(logit[s]) streams[r][s]) * norm, and with `out_q`

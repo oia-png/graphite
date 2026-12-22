@@ -44,6 +44,14 @@ constexpr uint64_t kModuleRoom = 256ull << 20;
 constexpr int kAdmitUses = 2;
 constexpr int kClaimsPerRow = 128;
 constexpr int kVictimHalfLife = 256;
+// where the doorbell's visits read the file experts (ExpertTierSpec::visit_reads):
+constexpr int kFilePath = 4;          // --exp file-path
+constexpr int kVisitHalfLife = 32;    // the card's use counts forget sooner: its copies leave to RAM, not to the file
+constexpr int kVisitMargin = 4;       // ... and a copy moves for a clearer gain, as it reads a RAM place and writes another
+constexpr int kCardStages = 16;       // copies to the card from places the driver does not know, at a time
+constexpr int kKeepTokens = 32;       // what a near miss's gap of 1 costs, what a doubling of an expert's uses is worth
+constexpr int kReadPieceKib = 512;    // one expert alone fills the drive's queue with these
+constexpr int kWordRows = 16384;      // rows of the token table in memory while experts stay on the SSD
 constexpr int kAdmitMargin = 2;
 // The main card's copies by layer (core::ExpertTierSpec::layer_weights): the 28 routed layers, then the MTP block. The early
 // layers route more widely and miss far more often (at equal copies layers 0-5 give 43% of the CPU's expert work). Derived
@@ -77,6 +85,7 @@ Mistral5Model::~Mistral5Model() {
     if (tier_rows_) cudaFreeHost(tier_rows_);
     if (dctx_host_) cudaFreeHost(dctx_host_);
     for (void* p : dev_) cudaFree(p);
+    embd_.close();
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
@@ -300,22 +309,9 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const int file = reads.file_fd(fd_);
     const int64_t E = g.n_embd, V = g.n_vocab;
 
-    // the token embedding: BF16 rows in mapped host memory, gathered by the card (in VRAM when host pinning fails)
-    {
-        const TensorRef* t = pack_.find("token_embd");
-        if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2) return fail("token_embd is not BF16 [n_vocab][n_embd]");
-        core::LoadItem it;
-        it.file = file;
-        it.off = t->offset;
-        it.bytes = t->bytes;
-        core::MappedTable embd;
-        if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt mistral5", "the token embedding",
-                                        [&](uint64_t b) { return device_buf(b); }, embd, err))
-            return fail(err);
-        embd_host_ = static_cast<uint16_t*>(embd.host);
-        embd_dev_ = static_cast<uint16_t*>(embd.dev);
-        reads.add(it);
-    }
+    const TensorRef* const words = pack_.find("token_embd");
+    if (!words || words->type != kTypeBF16 || words->bytes != (uint64_t) V * E * 2)
+        return fail("token_embd is not BF16 [n_vocab][n_embd]");
     if (!mx8("output", V, E, reads, file, head_, err) || !(output_norm_ = small("output_norm", (uint64_t) E, reads, file, err)) ||
         !(readout_ = small("readout", kStreams, reads, file, err)))
         return fail(err);
@@ -391,8 +387,6 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     program::log_vram_reserve("basalt mistral5", reserve);
@@ -412,11 +406,32 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_.pool.budget() / 1048576.0, (double) cells / 1048576.0,
                       (double) slot_bytes(g, mtp_) / 1048576.0, (double) batch_bytes(g, batch_rows_, want) / 1048576.0);
+    ctx_ = want;
+    // The token embedding: BF16 rows in mapped host memory, gathered by the card (in VRAM when host pinning fails). Where
+    // experts will stay on the SSD for the visits to read, some of its rows, read from the pack as the windows name them:
+    // the RAM of the rest holds experts (--exp word-rows=N: N rows, 0 the whole table).
+    if (const int some = (int) core::exp_flag("word-rows", reads_experts(req, words->bytes) ? kWordRows : 0); some > 0) {
+        const int rows = std::max(some, (int) std::min<int64_t>(want, PromptPath::kMaxChunk));   // (a chunk's words at once)
+        if (!embd_.on_demand(path, words->offset, V, E, rows, err)) return fail(err);
+    } else {
+        core::LoadItem it;
+        it.file = file;
+        it.off = words->offset;
+        it.bytes = words->bytes;
+        core::MappedTable embd;
+        if (!core::alloc_mapped_or_vram(words->bytes, it, "basalt mistral5", "the token embedding",
+                                        [&](uint64_t b) { return device_buf(b); }, embd, err))
+            return fail(err);
+        embd_host_ = static_cast<uint16_t*>(embd.host);
+        embd_.whole(static_cast<const uint16_t*>(embd.dev), embd_host_, V, E);
+        reads.add(it);
+    }
+    size_t free_b = 0, total_b = 0;
+    basalt::core::gpu_mem_info(&free_b, &total_b);
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +
                                                             " MiB available; lower --max-context or use --kv int8")};
-    ctx_ = want;
     if (!open_tier(req, need, free_b, reads, err)) return fail(err);
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
@@ -425,9 +440,21 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                       "%.2f GiB in RAM, embedding %.2f GiB in %s; context %lld, %s KV%s",
                       (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
-                      (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
+                      (double) (embd_.partial() ? embd_.places() : V) * E * 2 / (double) kGiB,
+                      embd_.partial() ? "RAM (its other rows on the SSD)" : embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
                       kv_ == KvFmt::Fp8 ? "fp8" : "int8", mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
     return {};
+}
+
+// Whether RAM will hold less than every expert beside the whole token table (`table` bytes), as far as the start can tell
+// before the tier sizes itself: the table's RAM then goes to experts that would stay in the file.
+bool Mistral5Model::reads_experts(const model::LoadRequest& req, uint64_t table) const {
+    if (core::exp_flag("file-path", kFilePath) < 1 || req.resident_budget > 0 || req.gpus.cards.size() > 1) return false;
+    bool known = false;
+    const uint64_t ram = platform::ram_budget(&known);   // (above the reserve)
+    uint64_t one = 0;   // an expert of every layer
+    for (const ExpertLayer& el : pack_.experts) one += el.blob_bytes;
+    return known && core::ram_tier_room(ram > table ? ram - table : 0, 0, true) < one * (uint64_t) (pack_.geo.n_expert + 1);
 }
 
 // The tier: copies of the experts on the card beside what the context needs (every expert in RAM where it holds them),
@@ -459,6 +486,12 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     }
     s.path = req.paths.front();
     s.fd = fd_;
+    // (--exp cached-fd=1: the descriptor stays open, for the A/B)
+    if (core::exp_flag("cached-fd") == 0)
+        s.release_fd = [this] {
+            platform::close_fd(fd_);
+            fd_ = -1;
+        };
     s.range = pack_.experts_range;
     s.gpus = req.gpus;
     s.diag_tier_ram = req.diag_tier_ram;
@@ -483,19 +516,33 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.pool_affinity = req.pool_affinity;
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
-    s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
-    s.victim_half_life = kVictimHalfLife;
-    s.admit_margin = kAdmitMargin;
-    // --exp file-path=1: the doorbell's visits read their file experts into RAM places (A/B against the mapped file), with
-    // the file cache's floor still kept and each layer's own places; =2 without the floor; =3 the places as one pool; =4
-    // the places of the experts the card holds go first
-    s.visit_reads = core::exp_flag("file-path") >= 1;
-    s.diag_keep_cache_floor = core::exp_flag("file-path") < 2;
+    // --exp card-half=TOKENS,card-margin=N,card-uses=N: how fast the card's copies forget. Several slots' windows count an
+    // expert once whatever their rows: a half-life of many such windows.
+    s.admit_uses = (int) core::exp_flag("card-uses", kAdmitUses);
+    s.victim_half_life = (int) core::exp_flag("card-half", kVictimHalfLife);
+    s.visit_half_life = (int) core::exp_flag("card-half", std::max(kVisitHalfLife, 8 * batch_rows_));
+    s.admit_margin = (int) core::exp_flag("card-margin", kAdmitMargin);
+    s.visit_margin = (int) core::exp_flag("card-margin", kVisitMargin);
+    // The doorbell's visits read their file experts into RAM places. --exp file-path=0: the pool faults them in from the
+    // mapped file; =1 the visits read, with the file cache's floor still kept and each layer's own places; =2 without the
+    // floor; =3 the places as one pool; =4 (the default) the places of the experts the card holds go first
+    const double path = core::exp_flag("file-path", kFilePath);
+    s.visit_reads = path >= 1;
+    s.diag_keep_cache_floor = path < 2;
+    s.diag_layer_places = path < 3;
+    s.diag_card_places = path < 4;
+    // ... with these (the tier leaves them alone where the lookups read). --exp card-back=0: an expert leaving the card
+    // goes to the file, not back to RAM; card-stages=N: copies to the card through a buffer, at a time
+    s.card_back = core::exp_flag("card-back", 1) != 0;
+    s.card_stages = (int) core::exp_flag("card-stages", kCardStages);
     s.read_depth = (int) core::exp_flag("read-depth", 0);
-    s.read_piece = (uint32_t) std::max(core::exp_flag("read-piece", 0), 0.0) * 1024u;   // --exp read-piece=KIB
-    s.diag_layer_places = core::exp_flag("file-path") < 3;
-    s.diag_card_places = core::exp_flag("file-path") < 4;
+    s.read_piece = (uint32_t) std::max(core::exp_flag("read-piece", kReadPieceKib), 0.0) * 1024u;   // --exp read-piece=KIB
+    s.read_later = (uint32_t) std::max(core::exp_flag("read-later", 0), 0.0) * 1024u;   // --exp read-later=KIB
+    s.read_own = core::exp_flag("read-own", 1) > 0;
+    // --exp down-units=0: the down matrices of the RAM places by rows (as beside the bus's own copies from them)
+    s.down_by_unit = core::exp_flag("down-units", 1) > 0 && core::exp_flag("expert-bus") == 0;
+    s.keep_use = (int) core::exp_flag("keep-use", kKeepTokens);   // --exp keep-use=TOKENS (with keep-near)
     // (ExpertTierSpec::reads_after_window stays off: the doorbell's layer locks keep the old path's late reads off the
     // window's places, and its issue_copies holds tier_mu, which a host wait for a merge there must not)
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last

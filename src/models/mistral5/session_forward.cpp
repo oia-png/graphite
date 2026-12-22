@@ -20,17 +20,19 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
-// A call's tokens and positions (pos0..) to the card.
-void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
+// A call's tokens (their rows in the token table; null: the rows are not its) and positions (pos0..) to the card.
+bool Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0, std::string& err) {
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
     int32_t* io = io_h_ + (size_t) slot * 2 * kRows;
+    if (tokens && !m_.embedding().place(tokens, rows, io, stream_, err)) return false;
     for (int i = 0; i < rows; ++i) {
-        io[i] = tokens ? tokens[i] : 0;
+        if (!tokens) io[i] = 0;
         io[w.R + i] = (int32_t) (pos0 + i);
     }
     cudaMemcpyAsync(w.io, io, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, stream_);
     cudaEventRecord(stage_ev_[slot], stream_);
+    return true;
 }
 
 bool Session::check(std::string& err) {
@@ -47,7 +49,7 @@ bool Session::check(std::string& err) {
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err) {
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
-    stage(w_, tokens, rows, pos0);
+    if (!stage(w_, embeds ? nullptr : tokens, rows, pos0, err)) return false;
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
     bool ok = true;
@@ -62,13 +64,13 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
-                embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                embed_streams(m_.embedding().dev(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                 body(w_, rows, head, keys, true);
             } else {
                 core::CapturedGraph gr;
                 ok = gr.begin(stream_, err);
                 if (ok) {
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                    embed_streams(m_.embedding().dev(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                     body(w_, rows, head, keys, true);
                     ok = gr.end(stream_, err) && gr.launch(stream_, err);
                 }
@@ -79,7 +81,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     err.clear();
                     graphs_.clear();
                     nocapture_.insert(key);
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                    embed_streams(m_.embedding().dev(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                     body(w_, rows, head, keys, true);
                     ok = true;
                 }
@@ -275,7 +277,8 @@ void Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows,
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
-    bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
+    float* const keep = ring ? m_.experts()->near_logits(mw.layer, rows) : nullptr;
+    bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, keep ? keep : w.rlog, w.ids, w.rw, stream_);
     m_.experts()->tap(mw.layer, rows, x, stream_);
     bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
     decode_send(w, mw, rows, ring);
@@ -379,6 +382,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 cudaEventRecord(join_ev_, side_);
             } else {
                 moe_start(w, b.moe, w.xr, rows, true);
+                moe_finish(w, b.moe, rows, true, w.routed);   // before the mixer, whose rows lie over the experts' (lay_work)
             }
         } else {
             step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
@@ -389,10 +393,12 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (b.moe.layer < 0) continue;
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
         shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
-        if (fork) cudaStreamWaitEvent(stream_, join_ev_, 0);
-        const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
-        const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
-        moe_finish(w, b.moe, rows, true, w.routed, warm);
+        if (fork) {
+            cudaStreamWaitEvent(stream_, join_ev_, 0);
+            const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
+            const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
+            moe_finish(w, b.moe, rows, true, w.routed, warm);
+        }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }
     if (only_block >= 0) {

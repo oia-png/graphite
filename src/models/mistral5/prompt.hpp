@@ -6,7 +6,8 @@
 // card's from the tier, the others copied from the RAM tier into a staging two layers ahead. The squared ReLU of the MLPs
 // and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
 // buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
-// when the conversation decodes again (end).
+// when the conversation decodes again (end). Where the card has no room to stage two layers whole, or the pack is not mapped
+// (ExpertTier::visit_reads), a layer's experts pass a small staging a group at a time instead (core::ExpertSweep).
 #pragma once
 
 #include "models/mistral5/model.hpp"
@@ -18,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "basalt/core/expert_sweep.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
 namespace basalt::kernels {
@@ -63,6 +65,9 @@ public:
     /// The free device bytes held for at least kHomeChunk rows' buffers and margin (wider chunks use extra room).
     static uint64_t reserve_bytes(const Geometry& g, int64_t context);
 
+    /// The experts a group of a swept layer holds (two groups are staged at a time).
+    static constexpr int kSweepGroup = 16;
+
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
@@ -87,7 +92,7 @@ public:
     Work& work() { return *w_; }
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
-    void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
+    bool stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st, std::string& err);
     /// The first two MoE layers' staging copies, at a chunk's start.
     void start(cudaStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
@@ -115,6 +120,11 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l);
+    /// begin() where a layer's experts pass the staging in groups: the chunk takes all the room the tier can lend beside it.
+    bool begin_swept(cudaStream_t st, int rows, bool& windows, std::string& err);
+    void sweep(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    /// No room for a chunk: the tier takes its slots back and the read goes on in decode windows.
+    bool fall_back(cudaStream_t st, bool& windows, std::string& err);
     cudaError_t alloc_all();
     bool restore_tier(cudaStream_t st, std::string& err);
     void free_all();
@@ -133,7 +143,7 @@ private:
     int32_t *bounds1_ = nullptr, *blk1_ = nullptr;   // {0, rows} and its GEMM blocks, for plan_rows_ rows
     int plan_rows_ = 0;
     void* xq_ = nullptr;                             // MXFP8 planes of a product's input
-    uint16_t* xb_ = nullptr;                         // a BF16 product's input rows
+    uint16_t* xb_ = nullptr;                         // a BF16 product's input rows (the same bytes)
     void* blas_ = nullptr;                           // cublasHandle_t
     void* blas_ws_ = nullptr;
     ExpertBufs eb_;
@@ -163,6 +173,12 @@ private:
     bool open_bounce(std::string& err);
     uint8_t* bounce_slot(int b, int j) const { return bounce_.host + ((size_t) b * bounce_.n + j) * m_.stage_slot(); }
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
+    // a swept read: the layer's bounds on the host once its rows are routed, its experts' addresses
+    core::ExpertSweep sweep_;
+    int32_t* bounds_h_ = nullptr;                    // pinned [n_expert + 1]
+    cudaEvent_t routed_ = nullptr;
+    std::vector<const uint8_t*> addr_;               // [n_expert]
+    std::vector<const void*> ptrs_h_;                // [2][n_expert] up, down
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;
     static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand

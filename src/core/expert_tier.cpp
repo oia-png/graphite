@@ -17,6 +17,7 @@
 #include <optional>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -44,6 +45,7 @@ ExpertTier::~ExpertTier() {
     await_reads(read_err);   // the reads write into the RAM tier freed below
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     report("final");
+    if (copy_stream_ && !tier_failed_ && core::exp_flag("tier-verify") != 0) verify();
     if (copy_stream_) issue(-1, kAllPieces);
     if (!peer_moves_.empty()) {   // every card: an idle card's sync is cheap, a skipped one leaves a copy in flight
         std::string e;
@@ -72,6 +74,7 @@ ExpertTier::~ExpertTier() {
     }
     cudaFree(held_dev_);
     cudaFreeHost(held_pin_);
+    cudaFreeHost(stage_pin_);
     cudaFree(route_counts_);
     cudaFree(zero_row_);
 }
@@ -298,6 +301,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         return slots;
     };
     int ram_slots = ram_in();
+    // whether the visits read the experts homes_ leaves in the file (ExpertTierSpec::visit_reads). Not beside a second
+    // card's homes: a prompt could not sweep them (ExpertSweep::fits). Not where a given budget leaves the file cache room
+    // for half of those experts: the ones used most would be there.
+    auto visits_read = [&] {
+        if (!s_.visit_reads || !peers_.empty() || homes_.main > 0 || homes_.ram <= 0 || homes_.file <= 0) return false;
+        return s_.resident_budget == 0 || !platform::file_cache_keeps(avail, (uint64_t) (homes_.ram + 1) * one_each_ram,
+                                                                      (uint64_t) homes_.file * one_each_ram / 2);
+    };
     // what the machine can give the tier whatever else runs: its RAM (or the container's) less the engine's own buffers.
     // The home-versus-copies choice reads this alone, so the cache state at start never moves it.
     const uint64_t machine = std::min(platform::total_physical_memory(), hm.cgroup_limit);
@@ -331,7 +342,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         // keeps nothing of them
         core::FileCache cache;
         for (const auto& e : s_.layers) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) n_expert_ * e.blob_bytes);
-        if (!ram_given && (!s_.visit_reads || s_.diag_keep_cache_floor)) {
+        if (!ram_given && visits_read() && !s_.diag_keep_cache_floor) {
+            // The places the driver does not know go back to the system when it runs short (shift_ram). Where it will know
+            // them all none can, and what the load takes after this reading stays free from the start.
+            uint64_t known = 0;
+            std::string note;
+            if (!core::host_pin_budget(known, note) || known >= (uint64_t) (homes_.ram + 1) * one_each_ram)
+                tier_reserve = core::plan_reserve(ram_reserve);
+        } else if (!ram_given) {
             const uint64_t ram_avail = ram_avail_for(avail, main_homes);
             const uint64_t keep = core::pinned_cache_keep(
                 core::file_cache_keep(ram_avail, ram_reserve, true,
@@ -482,11 +500,33 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     }
 
     // the CPU side: the file view (unless the visits read the file experts into RAM places), the per-layer formats, the pool
-    visit_ = s_.visit_reads && homes_.file > 0 && homes_.ram > 0;
+    visit_ = visits_read();
+    if (visit_ && s_.victim_half_life > 0 && s_.visit_half_life > 0) s_.victim_half_life = s_.visit_half_life;
+    if (visit_ && s_.visit_margin > 0) s_.admit_margin = s_.visit_margin;
+    if (!visit_) {
+        s_.read_piece = s_.read_later = 0;
+        s_.read_own = false;
+    }
+    s_.keep_use = std::min(s_.keep_use, core::policy::kKeepHalfLife);   // (worth more, a use could lower a place's age)
+    if (visit_ && s_.keep_use > 0) {
+        near_.assign(stamp_.size(), 0);
+        often_.assign(stamp_.size(), -1e6f);
+        often_at_.assign(stamp_.size(), 0);
+    }
     if (visit_) {
         landing_.assign((size_t) n_layers_ * n_expert_, 0);
         ahead_.assign((size_t) n_layers_ * n_expert_, 0);
         last_tick_.assign((size_t) n_layers_, 0);
+        if (const int stages = std::max(s_.card_stages, s_.down_by_unit ? kUnitStages : 0); stages > 0) {
+            stage_bytes_ = max_blob;
+            if (cudaHostAlloc((void**) &stage_pin_, (size_t) stages * stage_bytes_, cudaHostAllocDefault) == cudaSuccess) {
+                for (int i = 0; i < stages; ++i) free_stages_.push_back(i);
+            } else {
+                (void) cudaGetLastError();
+                stage_pin_ = nullptr;
+                basalt::log::warn(s_.area.c_str(), "no pinned buffers for promotions from pageable RAM: only registered places are promoted from");
+            }
+        }
     }
     if (homes_.file > 0 && !visit_) {
         std::optional<platform::MappedFile> mf = platform::MappedFile::open_ro(s_.path, &err);
@@ -589,7 +629,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         // user's to choose, and the reads stay cached and concurrent.
         const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
         if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/file_.data() != nullptr && !refill_around_cache, s_.read_depth,
-                         s_.read_piece))
+                         s_.read_piece, s_.read_later, s_.read_own))
             return false;
         uses_.assign((size_t) n_layers_ * n_expert_, 0);
         if (s_.reads_after_window) late_.assign((size_t) n_layers_, {});

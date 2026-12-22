@@ -1,5 +1,6 @@
 // src/kernels/cpu/pool.cpp - the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/cpu/mxfp4_units.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
@@ -607,8 +608,10 @@ void ExpertPool::drain(int id, uint32_t epoch) {
                 // the wait would leave the memory bus idle, so it first pulls this part's down rows into the cache
                 const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
                 if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
-                    prefetch_until_ready(e, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row,
-                                         (size_t) (r1 - r0) * jf.d_row);
+                    // (of a matrix by hidden unit it reads a small part, which the intermediate decides)
+                    if (mjobs_[e].units == 0)
+                        prefetch_until_ready(e, mjobs_[e].blob + jf.down_off + (size_t) r0 * jf.d_row,
+                                             (size_t) (r1 - r0) * jf.d_row);
                     if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) wait_ready(e);
                 }
                 native_down_range(e, r0, r1);
@@ -758,7 +761,8 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     }
     const void* hq[MAXT];
     for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
-    native_down_rows(jf, j.blob, hq, j.nt, j.out, r0, r1);
+    if (j.units != 0) native_down_units(jf, j.blob, j.units, hq, j.nt, j.out, r0, r1);
+    else native_down_rows(jf, j.blob, hq, j.nt, j.out, r0, r1);
 }
 
 void ExpertPool::native_quantize(int e) {
@@ -885,6 +889,9 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
 }
 
+// Of a down matrix kept by hidden unit, about the share a product reads: it only sizes the batch's parts.
+static constexpr double kUnitsRead = 0.25;
+
 int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int nb, double& gu_share) {
     mjobs_ = jobs;
     nfmt_ = &f;
@@ -919,6 +926,15 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         fused_gu_parts_ = (std::min)(fused_gu_parts_, gu_blks);
         // Keep down-proj at 128-row Hadamard block granularity (<=40 blocks) so E-core stragglers never hold 256-512 rows.
         fused_d_parts_ = d_blks;
+    }
+    bool any_units = false;
+    for (int e = 0; e < nb && !any_units; ++e) any_units = jobs[e].units != 0;
+    if (any_units) {
+        // more of the tasks for the up rows: most units of a down matrix kept by hidden unit are never read
+        const double up = gu_share / (gu_share + kUnitsRead * (1.0 - gu_share));
+        fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * up / nb)));
+        fused_d_parts_ = ((int) f.n_embd + kMxfp4UnitPart - 1) / kMxfp4UnitPart;
+        fused_d_gran_ = kMxfp4UnitPart;
     }
     if (nb > 0 && nb * (fused_gu_parts_ + fused_d_parts_) > 0xffff) {
         const int cap = (std::max)(2, 0xffff / nb);

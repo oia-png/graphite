@@ -269,6 +269,37 @@ inline bool reclaim_due(uint64_t avail, uint64_t floor, uint64_t lead, uint64_t 
     return since_ms >= cooldown_ms && avail + refill <= after;
 }
 
+/// How a pool whose parts can be read again follows the RAM other programs leave: parts go back to the system as the
+/// guard's reading nears its floor, before a request would have to stop, and are taken again once there has been room for
+/// a while.
+struct ElasticRam {
+    static constexpr uint64_t kGive = 128ull << 20;    ///< nearer than this to the floor: give back
+    static constexpr uint64_t kKeep = 512ull << 20;    ///< what is free over the floor after either step
+    static constexpr uint64_t kTake = 1536ull << 20;   ///< this much free over the floor for kSteadyMs: take again
+    static constexpr int64_t kSteadyMs = 5000;
+    static constexpr int64_t kSettleMs = 300;          ///< after a step, until the guard's readings show it
+    int64_t next_ms = 0;
+    int64_t room_ms = -1;   ///< since when there has been room, -1 when there is none
+    /// The bytes to give back (negative) or that may be taken again (positive) at a reading of `avail` (0 = unknown)
+    /// against `floor`, `promised` of them already open and not filled yet; `now_ms` on any steady clock.
+    int64_t step(uint64_t avail, uint64_t floor, uint64_t promised, int64_t now_ms) {
+        if (avail == 0 || floor == 0 || now_ms < next_ms) return 0;
+        if (avail < floor + kGive) {
+            room_ms = -1;
+            next_ms = now_ms + kSettleMs;
+            return -(int64_t) (floor + kKeep - avail);
+        }
+        if (avail < floor + kTake + promised) {
+            room_ms = -1;
+            return 0;
+        }
+        if (room_ms < 0) room_ms = now_ms;
+        if (now_ms - room_ms < kSteadyMs) return 0;
+        room_ms = now_ms;
+        return (int64_t) (avail - floor - kKeep - promised);
+    }
+};
+
 /// The guard's judgement of the RAM while serving. `Low`: below its floor, where the engine sheds what it can spare and
 /// a request waits a while before it starts. `Critical`: where a running request stops.
 enum class RamLevel { Ok, Low, Critical };
@@ -380,6 +411,9 @@ uint64_t ram_guard_drops();
 void ram_guard_pause(bool paused);
 /// Hands the heap's free pages back to the OS (best effort).
 void release_free_heap();
+/// The whole pages inside [p, p + bytes), private memory, go back to the OS: what they held is lost, the range stays
+/// usable and the next writes get fresh pages. The bytes given back; 0 when the OS refuses (locked or large pages).
+uint64_t discard_pages(void* p, uint64_t bytes);
 /// A mapped file view the guard gives back (drop_mapped_view) when a reading comes within 1 GiB of its floor, then
 /// reads again; see reclaim_due for when it gives back again.
 /// Windows keeps a view's pages in the process once read and does not count them as available, where Linux counts

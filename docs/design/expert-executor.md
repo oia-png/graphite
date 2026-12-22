@@ -1,138 +1,168 @@
 # One expert executor in core
 
-Status: the file path of the visits (core `ExpertTier::read_visit`, one pool of RAM places; Mistral 5 behind
-`--exp file-path=N`), the read stream and the bus copies are written and wait for their A/B runs on the card. The
-executor class is not built yet. Goal: every MoE model in Basalt runs its routed experts through one core executor that
-chooses, per expert and per window, between the card's copy, a bus copy to the card, the CPU pool and the file, with
-one policy. A model declares its routing and its expert formats; it no longer wires the tier itself. Driven by the user's target: a 95-125B MoE at 40 tok/s with 1M context on a 32 GB laptop with an
-8 GB card and one RAM module.
+Status: the file path of the visits is Mistral 5's way to run when not all of its experts fit in RAM and the card holds
+copies only. The pieces live in core (`ExpertTier`, `ExpertSweep`, `FileReads`, `TokenTable`, `ElasticRam`, the CPU
+pool), so a model only declares its routing and its expert formats. The executor class that would replace each model's glue is not built yet. Goal: every MoE model runs its
+routed experts through one core executor that chooses, per expert and per window, between the card's copy, a bus copy,
+the CPU pool and the file.
 
-## Today
+## Who computes an expert
 
-- Core has the pieces: `ExpertTier::lookup` (where each expert is), `fetch` (bus copies to card slots, with an adaptive
-  share between bus and CPU), `start_cpu_window` / `finish_cpu` (the CPU pool), `promote` (copies of experts a
-  conversation keeps using), `read_visit` (a visit's file experts into RAM places), the peer card, the file tier.
-- Each model glues them in its own session code, 200-600 lines each, and they differ:
-  - ERNIE 5.5, DeepSeek 4.1, GLM 5 Next and Hy4 Flash use lookup, fetch, CPU and promote from the host, layer by layer;
-    a lookup reads its file experts into RAM places and the CPU computes them there.
-  - Mistral 5 uses a doorbell: the card's graph rings a host thread per layer, and the pool computes everything that is
-    not on the card. The tier's lookups run a window late, on the serving thread while the next window runs.
-  - Qwen4 has its own path.
+- The card holds copies of the experts a conversation keeps using. RAM holds as many of the others as fit, one pool of
+  places for all layers. The rest stay in the pack on the SSD.
+- Mistral 5 uses a doorbell: the card's graph rings a host thread at each MoE layer (a **visit**), the CPU pool computes
+  every routed expert that is not on the card, and the card computes its own and merges. The tier's lookups, which
+  count the uses and promote experts to the card, run a window late on the serving thread (`learn`).
+- ERNIE 5.5, DeepSeek 4.1, GLM 5 Next and Hy4 Flash look up, fetch, compute and promote from the host, layer by layer;
+  a lookup reads its file experts itself. Qwen4 has its own path.
 
-## Measured on Mistral 5 Nano
+## The file path of the visits
 
-- Per token: 280 expert lookups (28 layers, top-10 of 512). One MXFP4 blob is 3,342,336 bytes.
-- Bus (`basalt-bench --hardware`): RAM read 32.2 GB/s, PCIe 5.0 x8, pinned host-to-device 15.6 GB/s. The pool's reads
-  and the copy engine's reads share the one RAM module. SSD (`basalt-io-bench`, unbuffered, 2-4 blobs in flight):
-  3.7 GB/s on the freshly written pack.
-- Routing on healthy greedy text (2,458-row traces of looping answers gave 80% reuse and must not be used): 28-31% of a
-  token's experts were used by the token before; one more window row adds 6.4-7.2 distinct experts a layer. Hit
-  ceilings of a per-layer card cache of S slots, LRU / by use / oracle: 15 slots 34/38/54%, 30: 50/53/69%, 60: 67/69/81%.
-  The engine's promotions reach 12-30%, so admitting every miss is worth about ten points, not a jump.
-- Healthy decode (greedy, the drafter on, budget 10): 7.4-9.3 tok/s, 12-14% of lookups on the card.
-- RAM places (out of sample on the same trace): 118 places a layer with the card's copies duplicated in RAM send 19.9%
-  of lookups to the file (186 MB a token); 165 places and 15 exclusive card slots a layer, 12.1% (114 MB); the same
-  places as one LRU pool over all layers, 8.6% (81 MB).
-- Pinning on Windows: the RAM tier is pinned through host VMM up to min(host budget, (card free by NVML - 512 MiB) x
-  24). A start alone on the card pins about 9 GiB; a start beside another process holding the card pins nothing.
+With `ExpertTierSpec::visit_reads` the visits own the RAM places:
 
-## The file path of the visits (built)
+- A visit starts the reads of its file experts first (`read_visit`). Each takes a free place, else the place of an
+  expert a card holds, else the one that gives way first (below), of any layer; never one the visit uses, a copy reads
+  or a read still fills. The pool computes the visit's RAM experts meanwhile, then the file experts from their places.
+  Same bytes, same kernels: exact.
+- The lookups read nothing and move no place, so one thread writes the places and no layer locks are needed. A visit
+  drops the experts whose places it took from its tables (`visit_evicted`); a later visit reads them again.
+- The experts section is neither mapped nor read through the file cache, and the cache keeps no floor beside the tier:
+  that RAM goes to places.
 
-Today a doorbell visit computes a file expert from the mapped pack, by page faults inside the pool's threads (about
-1 GB/s), and the window-late lookup then reads the same expert again into a RAM place. With `visit_reads`:
+The tier takes this path on one card when some experts stay in the file, some have RAM places and the card holds no homes
+(an expert that lives on the card alone would have no place to come back to). With `--resident-budget-gib` it does so only
+where the system's file cache cannot hold half of the rest: a cache that holds the most used of them is faster than any
+read. Otherwise the lookups read, as before, and the settings below that belong to the visits are off.
 
-- The visit starts the reads of its file experts first (`read_visit`): each takes a free place, else the place of an
-  expert a card holds, else the least recently used place of any layer (the places are one pool), never one the visit
-  uses or a copy reads (a queued promotion, a copy under way). The reads go out at once, unbuffered.
-- The pool computes the visit's RAM experts meanwhile, then the file experts from their places once the reads land
-  (another round if the visit's experts held every place). Same bytes, same kernels: exact.
-- The lookups read nothing, so one owner writes the places; the visit drops the experts whose places it took from its
-  view (`visit_evicted`), and a later visit reads them again.
-- The experts section is not mapped (NTFS runs the unbuffered reads of a mapped file one at a time), and the file
-  cache keeps no floor beside the tier (at least 4 GiB before): that RAM goes to places.
-- Steps, each behind the A/B gate: 1 visit reads, each layer's own places, the floor kept; 2 without the floor; 3 one
-  pool of places; 4 the places of experts a card holds give way first.
+### The reads
 
-The decode fault this path removes: on the old path a window-late lookup gives a file expert the place of a least
-recently used expert and starts its read at once, while the window in flight may route to that expert and have the
-pool compute it from the place being overwritten (Mistral 5: NaN mid-answer at spec 0 with the automatic budget). With
-visit reads the visits own the places: the lookups move none, a visit takes a place only on the doorbell's thread and
-never one it uses, so the old path's layer locks are off (`--exp race-lock=0` brings the race back on the old path for
-the A/B, `--exp split-stage=1` the slow unbuffered refills that widened it). Test: expert_tier_visit_reads_test.
+`core::FileReads` is one stream of pieces with two lanes: what a visit waits for, and what is read ahead of need. A
+visit drives its own reads (`read_own`: `drive_reads`, `await_visit`), so no other thread has to wake up between a
+piece's end and the next one's start.
 
-`ExpertTierSpec::split_stage` says that a tier is one card's stage of a `--gpu-mode split` (its RAM share, refills
-around the file cache with no budget given); `profile_layers` alone only slices the expert profile. Mistral's spec 0
-set profile_layers and was taken for a split stage.
+- NTFS completes the unbuffered reads of a file **one at a time** while the file has a mapped view or a cached handle
+  with pages read through it. Any open cached handle to the pack halves the rate, in this process or another. So the
+  pack is not mapped, its cached descriptor is closed when the load ends (`release_fd`), and nothing else may keep it
+  open beside a run.
+- The completion port has no concurrency limit. With a limit of one, a thread that waits for something else while it
+  counts as running leaves completed reads undelivered: a hang.
+- Pieces of 512 KiB: one expert alone then fills the drive's queue. From above the queue is bounded because a piece in
+  flight cannot be called back.
 
-Not measured yet: no state of this path has an A/B.
+### Which places give way
 
-## The read stream (built, off by default)
+`place_age`: a free place first, then one whose expert a card holds, then by age. The age is an expert's last use, made
+younger by two things the routers tell:
 
-The reads of a visit are one stream of pieces (`core::FileReads`): blobs queue in an urgent lane (a visit waits for
-them) and a later lane (reads ahead of need), and the reader keeps up to `depth` pieces in flight from the head of the
-lanes, the first blob whole before the second. With visit reads:
+- **Near misses** (`near_misses`, `--exp keep-near=TOKENS`): an expert whose score lacked `g` to be chosen counts as
+  used `TOKENS * g` tokens ago. The card works the ages out from the routers' scores of the window (kernels/router).
+- **Use counts** (`keep_use`): every doubling of an expert's use count, halved every 512 tokens, is worth that many
+  tokens of recency.
 
-- `--exp read-landed=1`: the pool computes a visit's file experts as they land (`ExpertTier::await_visit`) while the
-  drive reads the others, not once all of them have. Same bytes, same kernels: exact.
-- `--exp read-depth=N`, `--exp read-piece=KIB`: the pieces in flight (32) and their size (1024).
-- `--exp read-ahead=N,ahead-layers=D`: at each visit, up to N predicted file experts of each of the next D layers
-  queue in the later lane. The visit they were read for takes the ones that landed as RAM experts, waits for the ones
-  under way and takes the queued ones it does not need back (`take_ahead`).
+Simulated on a recorded route (Mistral 5 Nano, 250 places and 17 card copies a layer), file experts a token: last use
+alone 10.8, near misses 9.5, near misses and counts 9.0, a rule learned from the same signals 9.0, the best any rule
+could do 4.6. So the rule is at what these signals can give.
 
-What bounds the pieces and the queue, from `basalt-io-bench` on the pack (1 MiB pieces, blobs of 3.34 MB):
+### The card's copies
 
-- From below, the bytes in flight must cover the drive's rate times the time a read takes, or the drive idles between
-  reads. One blob alone (four pieces) takes 1.53 ms, 2.2 GB/s; two in flight run at 3.7 GB/s. So a visit with a single
-  file expert does not fill the drive with 1 MiB pieces; the piece must be small enough that one blob does.
-- From above, a piece in flight cannot be called back. Past two blobs the rate does not grow (3.7 GB/s at two and
-  four, 3.4 at eight) but a blob's own time does: 1.8, 3.6, 7.9 ms. All blobs in flight land together at the end,
-  so starting on the landed ones needs a depth of about one or two blobs (4-8 pieces of 1 MiB).
-- The later lane has its own bound, 2 MiB in flight: what an urgent read finds ahead of it, about half a millisecond.
-- The piece's own floor is the 4 KiB alignment and the cost of a request (`--piece-kib` of the bench shows it).
+- A copy's slot goes to an expert used clearly more (`victim_half_life`, `admit_margin`), and the one that leaves the
+  card takes a RAM place of its layer instead of being read again (`card_back`).
+- Only part of the places can be known to the driver (page-locked). Promotions from the others go through a few
+  page-locked buffers (`card_stages`), filled off the window's path.
 
-What it can buy on Mistral 5 Nano, computed from the healthy trace (one LRU pool of places), not measured:
+### Down matrices by hidden unit
 
-| places a layer | file experts a token | beyond a visit's first | visits with exactly one |
-|---|---|---|---|
-| 118 | 52.4 (175 MB) | 31.6 | 26% |
-| 168 | 32.0 (107 MB) | 15.5 | 29% |
+An expert's hidden values are zero for most units of many rows, and its down matrix is stored by output row, so the pool
+reads all of it. With `down_by_unit` a RAM place keeps that matrix by hidden unit (32 outputs to a tile), and the
+product reads only the live units' tiles. The sums run over the same terms in the same order, so the bits are the same
+(`pool_native_test`). A file read fills a place with rows; the pool turns it while a later visit waits for its reads
+(`turn_start`, `turn_stop`), tile by tile with the count of turned tiles beside the place, so a half-turned place
+computes too. A promotion turns the bytes back on their way to the card.
 
-- Starting on landed experts saves at most the pool's time for the experts beyond the first, about 0.12 ms each: 3.8
-  ms a token at 118 places, 1.9 at 168.
-- If smaller pieces bring a single blob to the drive's full rate, each one-expert visit saves about 0.6 ms: 4-5 ms a
-  token.
-- Reading ahead does not pay with a predictor that costs nothing. The last token's experts and the most looked up
-  ones (`predict_reads`): 0-5% of the misses gone at 118 places, at most 2% at 168, while the file reads grow by half
-  to three times. A table of which experts follow which from one layer to the next: one guess a layer
-  finds 10% of the misses, 74 MB read in vain for 17 useful; four guesses 26%, 318 for 43. The later lane is there for
-  the learned lookahead (S3), whose guesses go to the same `read_ahead`; until then `read-ahead` stays 0.
-- The stream does not cross the end of a window: the tables take the places there, so settle waits for the blobs under
-  way (one or two, since the visits take the rest back).
+### The places follow the free RAM
 
-## Bus copies in decode (built, off by default)
+`platform::ElasticRam`: the tier plans its places from the memory free at the start, and other programs take theirs
+later. Near the RAM guard's floor the oldest unregistered places go back to the system and their experts to the file;
+with room for a while they are taken again. The visits call it (`follow_ram`), so nothing computes from a place that
+goes.
 
-`--exp expert-bus=1`: of a visit's experts in RAM places, the doorbell's host sends a share over the bus while the pool
-computes the rest. Each goes into a card slot the tier gives way (`ExpertTier::claim_now`, the copy stays for the next
-windows) or into one of 16 slots of the bus's own; the card computes them on a side stream once they landed and the
-merge leaves their pairs. The share is measured: it grows when the bus was idle as the pool joined and shrinks when it
-was still copying (`core::policy::update_bus_share`). File experts always stay the pool's.
+### The token table on demand
 
-The two sides do not give the same bits. The card's kernel rounds an expert's inputs to Q8_1 and the pool's to Q8_0, and
-they add their sums in different orders; each stays within its rounding of the float reference (rel 2e-2 in
-native_expert_parity --gateless, which now holds them to that against each other too). So an answer depends on where
-each expert is computed, as it already does with the card's copies, and with a measured split it depends on timing:
-two greedy runs may part. The gate is therefore not equal text against the bus off, but:
+`core::TokenTable`: a token reads one row of its embedding table and dozens of experts, so where some experts stay on
+the SSD the table does too, with as many rows in page-locked memory as a window can name (`--exp word-rows=N`). A
+window's rows are in place before it is launched. The tokens a drafter picks on the card go through a map the card
+reads: a row that is not kept reads as zeros there, which can only make a draft worse.
 
-1. native_expert_parity_gateless passes on the card.
-2. With `bus-share=PERCENT` (the split stands, nothing measured) and a frozen placement, two runs give the same text: no
-   copy is read before it landed and no slot changes under a window.
-3. Fed the picks of a run without the bus, the top-1 agreement and the KLD per step are no worse than between two
-   placements without it (more card copies against fewer).
+## Prompts: the experts pass the card once a chunk
 
-What it can buy: the pool alone reads RAM at 27-32 GB/s, and one RAM module gives 32 to the pool and the copy engine
-together. Once the visits no longer fault the file in, about 190-210 RAM experts a token are 24-26 ms of the pool at
-27 GB/s and 20-22 at the module's limit, so the split itself saves about 4 ms a token at best, and nothing if the
-pool already runs at the limit. The copies that stay on the card (admission, S5) are the larger part of its worth.
+A prompt's rows choose most of a layer's experts, so in decode windows the same experts are read again and again.
+`core::ExpertSweep` turns it around: a chunk of as many rows as the card holds is routed at once, its (row, expert) pairs
+are sorted by expert, and the chosen experts that no card slot holds pass a small staging of two halves, a group in each:
+one group computes while the next comes in. The card's copies are lent to the chunk's buffers meanwhile.
+
+- The drive is the slow part and never waits: its buffers take the experts of the groups to come and then the next
+  layer's, before that layer's rows are routed. An expert no row chose is dropped (about one in a hundred).
+- Experts in RAM places go to the card directly where the driver knows the place, else through page-locked buffers that
+  the pool's workers fill, turning a down matrix by hidden unit back to rows on the way.
+- The sweep only reads the tier: places, copies and ages stay as they were.
+- A pass takes about as long for 500 rows as for 3,000, so the chunk is as wide as the card allows. For width a chunk's
+  steps share one buffer: the experts' part of a block is finished before its mixer starts, so what the one needs is free
+  for the other. A short prompt (`Session::chunk_from`) still goes through decode windows, which leave its experts in the
+  tier for the answer.
+- The bits do not depend on the group's size (`--exp sweep-group=N`). `--exp prompt-windows=1` reads every prompt in
+  windows.
+
+The same way serves a card that cannot stage two whole layers while the pack is mapped.
+
+## Faults this path had, and what holds them now
+
+- **A window-late read into a place in use.** On the old path a lookup gave a file expert the place of an old one while
+  the window in flight could still compute from it: NaN in the middle of an answer. The visits own the places now;
+  other models promise the place and read once the window has passed the layer (`reads_after_window`).
+- **A deadlock** between a visit that needs the tier's lock and a lookup that holds it across a wait for the card.
+  Nothing waits for the card under that lock.
+- **Host code in a captured window.** From the third window of a shape on, a window is a launched graph: what the host
+  did while it was recorded does not happen again. The near misses' rows were set there, and a measurement compared
+  a feature with itself. A feature's log line must say how often it ran.
+- **A failed read** is reported by the visit that waits for it, also when another call heard of it first.
+
+`--exp nan-check=1` checks every visit's rows; `--exp tier-verify=1` compares every place and slot with the pack at the
+end. Tests: `expert_tier_visit_reads_test`, `expert_tier_late_reads_test`, `expert_sweep_test`, `file_reads_test`,
+`token_table_test`, `router_near_test`, `pool_native_test`.
+
+## Measured
+
+Mistral 5 Nano (46.6 GiB of experts), exact weights, greedy, no drafting, on a laptop with an 8 GB card, one 32 GB memory
+module and a PCIe 4 SSD. "Before" is the path where the lookups read (`--exp file-path=0,prompt-windows=1`).
+
+| | before | now |
+|---|---|---|
+| answer, dialogue / prose, tok/s | 5.6 to 6.7 / 6.6 to 7.2 | 26 / 32 |
+| the same, `--ram-reserve-mib 1024 --vram-reserve-mib 256` | | 29 / 37 |
+| prompt of 2,000 tokens | 42 s | 5 to 8 s |
+| prompt of 7,900 tokens | | 14 to 15 s |
+| prompt of 14,000 tokens | | 27 s |
+
+The answer's speed follows the RAM that is free at the start, since that is the number of places: about 24 GB in the table.
+With 20 GB free it was 22 / 27: 193 places a layer and 20 file experts a token, against 253 and 9 in the best run.
+The first ten tokens or so after a long prompt run at about 20 tok/s.
+
+## What was tried and is off
+
+- **Computing experts as they land** (`read-landed=1`): saves the pool's time of the experts beyond a visit's first,
+  one to three percent at most.
+- **Reading ahead by use** (`read-ahead=N`): the last token's experts and the most used ones bring back at most 2% of
+  the misses and grow the reads by half to three times.
+- **Reading ahead by learned routers** (`core/route_ahead`, `basalt-route-fit`): ridge regressions from a layer's input
+  to the next layers' choices find most of the misses while RAM holds few experts. With the places above the experts
+  left to the file are the rare ones, which they cannot tell: they stay an option.
+- **Bus copies in decode** (`expert-bus=1`): a share of a visit's RAM experts goes over the bus while the pool computes
+  the rest. One RAM module feeds both, so the split saves little, and the card rounds inputs differently from the
+  pool, so the text depends on timing.
+- **Keeping the experts of a prompt's last rows** in RAM as they pass: a simulation saved half of the reads at the start of
+  the answer, the runs showed no gain beyond their noise, so it was taken out again.
+- **Half an expert in RAM, the live units alone from the file, lossless compression of experts:** the parts that could
+  be left out are too few.
 
 ## The executor
 
@@ -145,104 +175,51 @@ struct ExpertCall {            // one layer of one window
     const float* gates;        // [rows * k] their weights
     const void* x;             // the rows' expert input on the card (and its host mirror for the CPU)
     float* out;                // [rows * k * width] each pair's output, merged by the model
-    uint8_t row_limit;         // rows past this one may be dropped (drafts), see truncation
+    uint8_t row_limit;         // rows past this one may be dropped (drafts)
 };
 ```
 
-- `plan(call)`: lookup and placement for every distinct expert of the window: card copy; bus copy (pinned RAM expert,
-  copied to a spare slot on the copy stream); CPU (RAM, or the file read into a place at the visit); peer.
+- `plan(call)`: lookup and placement for every distinct expert of the window: card copy; bus copy; CPU (RAM, or the
+  file read into a place at the visit); peer.
 - `launch(call)`: starts the reads and copies, rings the CPU pool, and launches the card's own experts.
 - `finish(call)`: the merge point. Every pair's output is in `out`.
-- `learn(call, kept_rows)`: stamps, admissions, the uses that drive the bus/CPU split and the copy cache.
+- `learn(call, kept_rows)`: stamps, admissions, near misses.
 - Two sync styles behind the same calls: **host-driven** (the host runs each layer, as ERNIE does today) and
-  **graph-driven** (the doorbell style, where the card's graph rings a host thread, as Mistral does today).
+  **graph-driven** (the doorbell, as Mistral does).
 
-## Policy, in order of what it buys (healthy text)
-
-1. **The file path (exact):** file experts read once, around the cache, into places of one pool; the card's experts'
-   places reused. At about 81 MB a token and 3.5 GB/s the drive takes about 23 ms a token instead of about 170.
-2. **Bus copies in decode (exact weights, not the same bits):** then the token is bound by the pool's RAM experts;
-   part of them goes over the bus to card slots and the card computes them in the same window (above: about 4 ms at best).
-3. **Lookahead for file experts (exact):** the next layer's router on this layer's input predicts its experts; the
-   predicted file experts are read a layer early (`docs/design/expert-lookahead.md`).
-4. **Admission:** every expert the pool computes is copied to the card for the next window (about ten points of
-   hits at 15 slots).
-5. **Drafter windows:** a row costs 6-7 new experts a layer, so the window policy must choose width 1 when rows cost
-   this much.
-
-## Steps and gates
-
-- **S0:** done (above).
-- **S1, the file path:** built; gate: greedy text identical at a fixed placement (exactness traces at
-  `--diag-tier-ram 120 --diag-tier-vram 12 --diag-tier-frozen`), and faster decode on healthy greedy text at the
-  default budget and at `--resident-budget-gib 11`. Then it becomes Mistral's default and the old path goes.
-- **S2:** exclusive card slots with a card-to-host copy when an expert leaves the card, if experts the card dropped
-  are read again often.
-- **S3:** lookahead for file experts; **S4:** bus copies; **S5:** admission; **S6:** the executor class, Mistral then
-  ERNIE moved onto it (bit-identical greedy traces at a frozen tier).
-
-The core's own fix for the same race (ExpertTierSpec::reads_after_window, graphite-0100: a late lookup only promises
-its reads, which start once issue_after has waited on the host for the window's merge of the layer) stays off for
-Mistral 5 here: the doorbell's layer locks already keep the old path's reads off the window's places, and its
-issue_copies holds tier_mu, so a host wait for a merge there would stall a visit that needs tier_mu (the bus pass) and
-with it the merge. With visit reads no lookup reads at all, so neither is needed.
+Steps left: the other models' lookups moved onto visit reads (their windows are host-driven, so the visit is the lookup
+itself), then the class, Mistral and ERNIE on it with bit-identical greedy traces at a frozen tier.
 
 ## Room on the card (Mistral 5 Nano, from the pack's tensor list)
 
 The 4.20 GiB of weights besides the experts: gdp_in 1.74 GiB (32 mixers, 8-bit), the output head 0.77 GiB (8-bit),
 the shared experts 0.68, dense MLP 0.29, latent projections 0.25, attention 0.21, gdp_out 0.14, routers 0.08. All are
-the pack's own precision. The MTP block costs about 0.18 GiB with its expert copies and draft head (12 -> 14 copies a
-layer). The plan: about 24 copies a layer with drafts off; the reserve stays at 512 MiB until a run at less shows no
-spill with the desktop open.
+the pack's own precision. Every token reads all of it, which the card's memory rate bounds.
 
-A screened exact head (not started; after the RAM rate is settled) would free about 0.55 GiB: the card keeps a 2-bit
+A screened exact head (not started) would free about 0.55 GiB and most of the head's reads: the card keeps a 2-bit
 copy of every head row and, per row, the norm of its error e_i = w_i - w~_i (by 32-value blocks for a tighter bound);
 the exact 8-bit rows stay in RAM. For a hidden state h the screen gives z~_i and the bound |z_i - z~_i| <= b_i =
 sum over blocks of |e_i,blk| |h_blk|. Greedy is exact: every row whose upper bound z~_i + b_i reaches the best lower
-bound max_j (z~_j - b_j) is scored exactly from its 8-bit row; no other row can be the largest. Sampling needs more
-than the largest: top-k and top-p need the exact logits of every row whose bound reaches the cutoff (the candidate
-set grows until the rest cannot cross it), and plain temperature sampling is exact by rejection: draw i with weight
-exp((z~_i + b_i) / T), score it exactly, keep it with probability exp((z_i - z~_i - b_i) / T), else draw again (no
-normalizer needed). The cost is the exact rows read per token; it is worth it only if the screen's bounds keep the
-candidate set to tens of rows.
+bound max_j (z~_j - b_j) is scored exactly from its 8-bit row; no other row can be the largest. Sampling needs the
+exact logits of every row whose bound reaches the top-k or top-p cutoff; plain temperature sampling is exact by
+rejection: draw i with weight exp((z~_i + b_i) / T), score it exactly, keep it with probability
+exp((z_i - z~_i - b_i) / T), else draw again. It is worth it only if the bounds keep the candidates to tens of rows.
 
-## RAM kinds (host_ram_probe, 2 GiB buffers, 15 threads)
+## RAM kinds
 
-The CPU reads every pinned kind at 30-35 GB/s (host VMM 30.7, cudaHostAlloc 30.6, malloc + cudaHostRegister 35.4,
-pageable 31.5; write-combined 4.2 as the known bad case), so the pool's 3-7 GB/s is not a memory limit. The card
-copies from host VMM at 12.8 GB/s, from cudaHostAlloc at 17.9 and from registered malloc at 18.8 (pageable 8.0):
-the RAM tier's host VMM costs the copies about 30%.
+The CPU reads every pinned kind at the same rate; the card copies from host VMM at about two thirds of the rate it
+copies from `cudaHostAlloc` or registered memory. `--exp ram-kind=N` picks the kind of every RAM tier
+(`core::RamKind`):
 
-`--exp ram-kind=N` picks the kind of every RAM tier (`core::RamKind`, for the tiers and for Qwen4's cache complement):
+- 0, host VMM; 1, `cudaHostAlloc`. Both are pinned as they are allocated and share one account: at most min(the
+  shared-memory budget less a reserve, (card free by NVML - 512 MiB) x 24). The spans past it are pageable.
+- 2, ordinary memory registered with the driver after the read, bounded by the shared-memory budget alone. More of the
+  tier may come out pinned; a driver that no longer allocates after the pinning ends the start.
 
-- 0, host VMM as before; 1, cudaHostAlloc. Both are pinned as they are allocated and share one account: at most
-  min(the shared-memory budget less a reserve, (card free by NVML - 512 MiB) x 24), about 9 GiB on this machine. The
-  spans past it are pageable. So 0 against 1 pins the same bytes and compares only the copy rate.
-- 2, ordinary memory registered with the driver after the read, bounded by the shared-memory budget alone, which is the
-  larger bound. More of the tier may come out pinned, so against 0 it changes two things at once; the start logs what
-  each kind pinned ("CUDA-pinned through"). A driver that no longer allocates after the pinning ends the start.
-
-The kind changes no byte of an expert and no kernel. It pays only through copies to the card (promotions, the bus): at
-the 12-30% of lookups the card answers it is worth little, with the bus copies on more. Test: host_registration_test
-(the three kinds on every card).
-
-## Open questions
-
-- Copies compete with the card's own memory traffic (dense weights 4.2 GiB a token); the copy engine is separate.
-- Only about 9 GiB of the RAM tier is pinned on Windows: places in pageable spans are copied to the card through the
-  driver's staging. Places of experts likely to go to the card should be the pinned ones.
+The kind changes no byte of an expert and no kernel. It pays only through copies to the card. Test:
+host_registration_test.
 
 ## Lent slots taken back in decode (ruled out)
 
-`takes back 0.00 of its 0.18 GiB lent` is not a lost chance: the card has no room for them any more. In 11 runs with
-the 512 MiB reserve, 15 take-backs that returned nothing had 227 MiB lent out on average and found 65 MiB free above
-the reserve (8 to 129). A whole 128 MiB segment fitted once. What took the room is not logged; grown caches and the
-kernel modules loaded meanwhile are the likely takers.
-
-- With segments fine enough to use all of it, 65 MiB are 20 experts, 0.7 slots a layer: about 2 more lookups a token
-  on the card (one point of hits a slot, the slope between 15 and 30 slots), 0.3 ms.
-- Every lent slot back would be 2.5 a layer, 0.9 ms a token, and there is no memory for it.
-- One run, with the drafter on, lent the whole arena, took back 3 of 12 slots a layer and then ran with 357 MiB free
-  above the reserve. Reclaim keeps the kernel modules' room free, and nothing took it afterwards in that run; in
-  another the free memory did fall by about that much. If this shows up again, that room is the place to look.
-- With visit reads the prompt runs in decode windows and lends nothing; only a growing cache does.
+`takes back 0.00 of its 0.18 GiB lent` is not a lost chance: grown caches and the kernel modules loaded meanwhile took
+the room.

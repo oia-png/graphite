@@ -2,6 +2,7 @@
 #include "basalt/core/file_reads.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -13,7 +14,9 @@ namespace basalt::core {
 namespace {
 
 constexpr int kReaders = 8;              // threads issuing the reads
+constexpr int kDrivenReaders = platform::DirectFile::kWorkersOnlyIssue ? 1 : kReaders;   // (a driven stream's callers issue them)
 constexpr uint64_t kAlign = platform::DirectFile::alignment();
+constexpr std::chrono::seconds kStuck{20};   // a driven stream's reads that long without one landing: broken down
 
 }  // namespace
 
@@ -28,26 +31,44 @@ FileReads::~FileReads() {
         thread_.join();
     }
     direct_.close();
+    if (own_fd_) platform::close_fd(fd_);
     platform::free_aligned(stage_);
 }
 
-bool FileReads::open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere, int depth, uint32_t piece) {
+void FileReads::reopen() {
+    std::lock_guard<std::mutex> g(mu_);
+    if (!is_open() || !jobs_.empty()) return;
+    if (own_fd_) platform::close_fd(fd_);
+    fd_ = -1;
+    own_fd_ = true;
+    direct_.close();
+    std::string why;
+    if (!direct_.open(path_, why, driven_ ? kDrivenReaders : kReaders, cached_))
+        basalt::log::warn("basalt", "the pack is read through the file cache: %s", why.c_str());
+}
+
+bool FileReads::open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere, int depth, uint32_t piece,
+                     uint32_t later, bool driven) {
+    path_ = path;
     fd_ = fd;
+    cached_ = mapped_elsewhere;
     // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
     depth_ = depth > 0 ? std::min(depth, kMaxDepth) : kMaxDepth;
     piece_ = piece > 0 ? std::max<uint32_t>(std::min(piece, kMaxPiece) / (uint32_t) kAlign, 1) * (uint32_t) kAlign : kMaxPiece;
-    later_cap_ = std::max((int) (kLaterBytes / piece_), 1);
+    later_cap_ = std::max((int) ((later > 0 ? later : kLaterBytes) / piece_), 1);
     stage_bytes_ = (size_t) piece_ + kAlign;
     std::string why;
-    if (direct_.open(path, why, kReaders, mapped_elsewhere)) {
+    if (direct_.open(path, why, driven ? kDrivenReaders : kReaders, mapped_elsewhere)) {
         stage_ = (uint8_t*) platform::alloc_aligned(stage_bytes_ * (size_t) depth_, kAlign);
         if (stage_ == nullptr) {
             err = "cannot allocate the file read buffers";
             return false;
         }
     } else {
-        basalt::log::warn("basalt", "file experts read through the file cache: %s", why.c_str());
+        basalt::log::warn("basalt", "the pack is read through the file cache: %s", why.c_str());
     }
+    driven_ = driven && direct_.is_open();
+    if (driven_) return true;
     try {
         thread_ = std::thread([this] { run(); });
     } catch (const std::exception& e) {
@@ -70,6 +91,7 @@ uint64_t FileReads::submit(const Blob& blob, bool urgent) {
         jobs_.emplace(t, j);
         lane_[urgent ? 0 : 1].push_back(t);
     }
+    if (driven_) return t;
     cv_.notify_all();
     if (direct_.is_open()) direct_.wake();   // a reader waiting on its reads issues the new pieces now
     return t;
@@ -83,6 +105,7 @@ void FileReads::hurry(uint64_t ticket) {
         it->second.urgent = true;   // its entry in the later lane is passed over from now on
         if (it->second.cursor < it->second.b.off + it->second.b.bytes) lane_[0].push_back(ticket);
     }
+    if (driven_) return;
     cv_.notify_all();
     if (direct_.is_open()) direct_.wake();
 }
@@ -101,17 +124,32 @@ FileReads::State FileReads::state(uint64_t ticket) const {
     return failed_.count(ticket) != 0 ? State::failed : State::landed;
 }
 
+template <class In>
+void FileReads::await(Lock& lk, const In& in) {
+    if (!driven_) {
+        landed_cv_.wait(lk, in);
+        return;
+    }
+    while (!in()) {
+        turn(lk);
+        if (in()) return;
+        lk.unlock();
+        for (int i = 0; i < 16; ++i) platform::cpu_relax();
+        lk.lock();
+    }
+}
+
 bool FileReads::wait_for(uint64_t ticket, std::string& err) {
-    std::unique_lock<std::mutex> lk(mu_);
-    landed_cv_.wait(lk, [&] { return jobs_.find(ticket) == jobs_.end(); });
+    Lock lk(mu_);
+    await(lk, [&] { return jobs_.find(ticket) == jobs_.end(); });
     if (failed_.erase(ticket) == 0) return true;
     err = "cannot read an expert from the pack";
     return false;
 }
 
-int FileReads::wait_some(const uint64_t* tickets, int n, uint8_t* landed, bool all, std::string& err) const {
-    std::unique_lock<std::mutex> lk(mu_);
-    landed_cv_.wait(lk, [&] {
+int FileReads::wait_some(const uint64_t* tickets, int n, uint8_t* landed, bool all, std::string& err) {
+    Lock lk(mu_);
+    await(lk, [&] {
         int in = 0, out = 0;
         for (int i = 0; i < n; ++i)
             if (!landed[i] && tickets[i] != kNone) ++(jobs_.count(tickets[i]) != 0 ? out : in);
@@ -133,6 +171,7 @@ int FileReads::wait_some(const uint64_t* tickets, int n, uint8_t* landed, bool a
 void FileReads::start(const std::vector<Blob>& blobs) {
     batch_.clear();
     for (const Blob& b : blobs) batch_.push_back(submit(b, true));
+    drive();
 }
 
 bool FileReads::wait(std::string& err) {
@@ -200,105 +239,133 @@ void FileReads::piece_done(const Piece& p, bool ok) {
     landed_cv_.notify_all();
 }
 
-bool FileReads::by_cache(const Piece& p) { return platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip); }
+bool FileReads::by_cache(const Piece& p, Lock& lk) {
+    if (!driven_) lk.unlock();   // (the stream's thread alone comes here then)
+    if (fd_ < 0) {
+        fd_ = platform::open_fd_utf8(path_);
+        own_fd_ = true;
+    }
+    const bool ok = fd_ >= 0 && platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip);
+    if (!driven_) lk.lock();
+    return ok;
+}
 
-// Up to depth_ pieces in flight, taken from the head of the lanes; a landed piece's wanted bytes are copied to their
-// place and its buffer takes the next piece. A piece the unbuffered read fails goes through the file cache.
+// A piece the unbuffered read will not take goes through the file cache, and its buffer takes the next one.
+void FileReads::send_pieces(Lock& lk) {
+    const bool idle = in_flight_ == 0;
+    for (int buf = 0; buf < depth_ && !quit_;) {
+        if (active_[buf]) {
+            ++buf;
+            continue;
+        }
+        Piece p;
+        if (!next_piece(p)) break;
+        uint8_t* into = p.direct ? p.dst : stage_ + (size_t) buf * stage_bytes_;
+        slot_[buf] = p;
+        active_[buf] = true;
+        ++in_flight_;
+        std::string err;
+        if (driven_ ? direct_.issue(p.at, into, p.length, (uint64_t) buf, err) : direct_.submit(p.at, into, p.length, (uint64_t) buf, err)) {
+            ++buf;
+            continue;
+        }
+        const bool ok = by_cache(p, lk);
+        active_[buf] = false;
+        --in_flight_;
+        piece_done(p, ok);
+    }
+    if (idle && in_flight_ > 0) busy_from_ = moved_ = clock::now();
+}
+
+// A landed piece's wanted bytes are copied to their place unless it was read there; its buffer is free after that.
+void FileReads::take_pieces(const platform::Completion* done, int n, Lock& lk) {
+    const bool busy = in_flight_ > 0;
+    for (int c = 0; c < n; ++c) {
+        if (done[c].tag >= (uint64_t) depth_ || !active_[done[c].tag]) continue;   // (a wake)
+        const int buf = (int) done[c].tag;
+        const Piece p = slot_[buf];
+        bool ok = done[c].ok && p.direct && done[c].bytes == p.length;
+        if (!ok && done[c].ok && done[c].bytes >= p.skip + p.copy) {
+            lk.unlock();
+            std::memcpy(p.dst, stage_ + (size_t) buf * stage_bytes_ + p.skip, p.copy);
+            lk.lock();
+            ok = true;
+        } else if (!ok) {
+            ok = by_cache(p, lk);
+        }
+        active_[buf] = false;
+        --in_flight_;
+        piece_done(p, ok);
+    }
+    moved_ = clock::now();
+    if (busy && in_flight_ == 0) busy_us_ += std::chrono::duration_cast<std::chrono::microseconds>(moved_ - busy_from_).count();
+}
+
+// The pieces out and everything after them go through the file cache.
+void FileReads::break_down(Lock& lk) {
+    if (!driven_) lk.unlock();
+    direct_.close();
+    if (!driven_) lk.lock();
+    for (int buf = 0; buf < depth_; ++buf) {
+        if (!active_[buf]) continue;
+        const Piece p = slot_[buf];
+        const bool ok = by_cache(p, lk);
+        active_[buf] = false;
+        piece_done(p, ok);
+    }
+    in_flight_ = 0;
+    busy_us_ += std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - busy_from_).count();
+}
+
+void FileReads::drive() {
+    if (!driven_) return;
+    Lock lk(mu_);
+    turn(lk);
+}
+
+void FileReads::turn(Lock& lk) {
+    if (in_flight_ > 0) {
+        platform::Completion done[kMaxDepth];
+        if (const int n = direct_.wait(done, depth_, 0); n > 0) take_pieces(done, n, lk);
+        else if (clock::now() - moved_ > kStuck) break_down(lk);
+    }
+    if (direct_.is_open()) {
+        send_pieces(lk);
+        return;
+    }
+    for (Piece p; next_piece(p);) piece_done(p, by_cache(p, lk));
+}
+
+// The stream's own thread: up to depth_ pieces in flight, taken from the head of the lanes.
 void FileReads::run() {
-    using clock = std::chrono::steady_clock;
-    Piece slot[kMaxDepth];
-    bool active[kMaxDepth] = {};
-    int in_flight = 0;
     platform::Completion done[kMaxDepth];
-    clock::time_point busy_from{};
-    const auto busy_end = [&] {
-        busy_us_ += std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - busy_from).count();
-    };
-    std::unique_lock<std::mutex> lk(mu_);
+    Lock lk(mu_);
     for (;;) {
-        const bool direct = direct_.is_open();
-        if (!direct) {   // one blob at a time through the file cache
+        const auto work = [&] { return quit_ || !lane_[0].empty() || !lane_[1].empty(); };
+        if (!direct_.is_open()) {   // one blob at a time through the file cache
             Piece p;
             if (!quit_ && next_piece(p)) {
-                lk.unlock();
-                busy_from = clock::now();
-                const bool ok = by_cache(p);
-                busy_end();
-                lk.lock();
+                const clock::time_point from = clock::now();
+                const bool ok = by_cache(p, lk);
+                busy_us_ += std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - from).count();
                 piece_done(p, ok);
                 continue;
             }
             if (quit_) return;
-            cv_.wait(lk, [&] { return quit_ || !lane_[0].empty() || !lane_[1].empty(); });
+            cv_.wait(lk, work);
             continue;
         }
-        const bool idle = in_flight == 0;
-        for (int buf = 0; buf < depth_ && !quit_;) {
-            if (active[buf]) {
-                ++buf;
-                continue;
-            }
-            Piece p;
-            if (!next_piece(p)) break;
-            uint8_t* into = p.direct ? p.dst : stage_ + (size_t) buf * stage_bytes_;
-            std::string err;
-            if (direct_.submit(p.at, into, p.length, (uint64_t) buf, err)) {
-                slot[buf] = p;
-                active[buf] = true;
-                ++in_flight;
-                ++buf;
-            } else {   // this piece through the file cache, the buffer takes the next
-                lk.unlock();
-                const bool ok = by_cache(p);
-                lk.lock();
-                piece_done(p, ok);
-            }
-        }
-        if (in_flight == 0) {
+        send_pieces(lk);
+        if (in_flight_ == 0) {
             if (quit_) return;
-            cv_.wait(lk, [&] { return quit_ || !lane_[0].empty() || !lane_[1].empty(); });
+            cv_.wait(lk, work);
             continue;
         }
-        if (idle) busy_from = clock::now();
         lk.unlock();
         const int n = direct_.wait(done, depth_, -1);
         lk.lock();
-        if (n <= 0) {   // the direct reads broke down: the pieces out and everything after through the file cache
-            lk.unlock();
-            direct_.close();
-            lk.lock();
-            for (int buf = 0; buf < depth_; ++buf) {
-                if (!active[buf]) continue;
-                active[buf] = false;
-                const Piece p = slot[buf];
-                lk.unlock();
-                const bool ok = by_cache(p);
-                lk.lock();
-                piece_done(p, ok);
-            }
-            in_flight = 0;
-            busy_end();
-            continue;
-        }
-        for (int c = 0; c < n; ++c) {
-            if (done[c].tag == platform::DirectFile::WAKE_TAG) continue;
-            if (done[c].tag >= (uint64_t) depth_) continue;
-            const int buf = (int) done[c].tag;
-            if (!active[buf]) continue;
-            const Piece p = slot[buf];
-            active[buf] = false;
-            --in_flight;
-            bool ok = true;
-            if (done[c].ok && p.direct && done[c].bytes == p.length) {   // landed in its slot
-            } else {
-                lk.unlock();
-                if (done[c].ok && done[c].bytes >= p.skip + p.copy) std::memcpy(p.dst, stage_ + (size_t) buf * stage_bytes_ + p.skip, p.copy);
-                else ok = by_cache(p);
-                lk.lock();
-            }
-            piece_done(p, ok);
-        }
-        if (in_flight == 0) busy_end();
+        if (n > 0) take_pieces(done, n, lk);
+        else break_down(lk);
     }
 }
 

@@ -2,11 +2,13 @@
 #include "models/mistral5/experts.hpp"
 
 #include "basalt/core/diag.hpp"
+#include "basalt/core/route_ahead.hpp"
 #include "basalt/core/route_tap.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
@@ -59,6 +61,16 @@ struct TierExperts::Impl {
     int32_t* d_log = nullptr;
     int32_t* h_log = nullptr;
     int log_rows = 0;
+    // --exp keep-near=TOKENS: the experts a decode window's routers almost chose keep their RAM places longer, one whose logit
+    // lacked 1 as if used that many tokens ago (ExpertTier::near_misses). The routers' logits of a window
+    // [layer][kNearRows][n_expert], their biases, and the ages the card makes of them at its end [layer][rows][n_expert].
+    static constexpr int kNearRows = 8;
+    float near_per = 0.0f;
+    kernels::RouterArgs near_args;
+    float *near_z = nullptr, *near_bias = nullptr;
+    uint8_t *near_d = nullptr, *near_h = nullptr;
+    int near_log = 0;                       // the logged window's rows with ages, 0: none
+    int64_t n_near = 0;                     // the rows whose ages the tier has noted
     std::vector<uint64_t> before;        // [pairs] the recency of a layer's distinct choices before their lookup
     std::vector<uint8_t> row_kept;       // [rows_cap] the pending window's rows its sessions kept (0 until they settle)
     // --diag-route-tap DIR: DIR/mistral5-ids.bin, the kept rows' choices (header "MIDS", u32 layers, k, n_expert; then per
@@ -102,6 +114,11 @@ struct TierExperts::Impl {
     // that shows the race)
     bool race_lock = true;
     std::vector<uint8_t> in_ram;            // [layer * n_expert + e] off the card in a RAM place of the tier
+    // Where the tier keeps down matrices by hidden unit (ExpertTier::by_units): the RAM place `blob` is in, whose layout a
+    // visit reads as it starts. A visit's wait for its reads is when the pool turns the places computed from rows.
+    bool by_units = false;
+    std::vector<int32_t> home;              // [layer * n_expert + e]
+    int64_t n_unit_jobs = 0, n_turns = 0;
     std::vector<uint8_t> registered;        // [layer * n_expert + e] ... and that place is registered with the card
     std::vector<int32_t> ram_before;        // [n_expert] a layer's RAM places before learn's lookup
     std::vector<int32_t> learn_uniq;        // [pairs] learn's distinct choices of a layer (uniq is the doorbell's)
@@ -144,6 +161,14 @@ struct TierExperts::Impl {
     int ahead_per = 0, ahead_layers = 2;
     std::vector<int32_t> ahead_ids;
     int64_t n_ahead = 0;
+    // ... chosen by the learned routers beside the pack (core::RouteAhead, PACK.route-ahead) where there are any: those whose
+    // chance is at least ahead_chance (--exp ahead-chance=PERCENT), of windows of up to kAheadRows rows; else by their use
+    static constexpr int kAheadRows = 16;
+    core::RouteAhead routes;
+    float ahead_chance = 0.5f;
+    std::vector<uint8_t> ahead_have;        // [n_expert] the experts of the layer looked at that need no read
+    int64_t n_looks = 0;
+    double look_ms = 0;
     // --exp read-landed=1: the pool computes a visit's file experts as they land, not once all of them have
     bool on_landing = false;
     std::vector<int> round_w;               // [pairs] a round's experts as indices of want
@@ -152,6 +177,7 @@ struct TierExperts::Impl {
     std::vector<const uint8_t*> want_host;
     std::vector<uint8_t> want_done;
     std::vector<int> want_job;
+    std::vector<int32_t> want_place;
     // what the doorbell met, for the log at the end: the pairs (on the card, the pool's, of those from the file), the
     // pool's layer batches by window rows (1 to 4, more) and by whether the layer's RAM places are registered with the
     // card (all batches, and the batches with no expert from the file apart), and the visits' file reads (experts,
@@ -166,6 +192,7 @@ struct TierExperts::Impl {
     int64_t n_pairs = 0, n_card = 0, n_cpu_pairs = 0, n_file_pairs = 0;
     int64_t n_read = 0, n_read_visits = 0, n_rounds = 0;
     double read_wait_ms = 0, read_span_ms = 0;   // waited for the reads; from their start until they landed
+    double read_lock_ms = 0, read_issue_ms = 0;  // from a visit's start until it had the tier's lock, until its reads were out
     std::chrono::steady_clock::time_point read_t0{};
     std::vector<uint64_t> blob_bytes;       // [layer]
     // --exp nan-check=1: each visit's input rows and the pool's rows are checked for a value that is not finite; the
@@ -197,6 +224,8 @@ struct TierExperts::Impl {
             nan_out_seen = true;
             const uint8_t* b = blob[base + e];
             std::string cmp = "not compared";
+            std::vector<uint8_t> held((size_t) blob_bytes[(size_t) layer]);
+            if (b && by_units) b = tier->read_host(layer, e, held.data()) ? held.data() : nullptr;
             if (b && !pack_path.empty()) {
                 std::vector<uint8_t> f((size_t) blob_bytes[(size_t) layer]);
                 const int fd = platform::open_fd_utf8(pack_path);
@@ -255,6 +284,9 @@ struct TierExperts::Impl {
         if (d_tab) cudaFree(d_tab);
         if (log_done) cudaEventDestroy(log_done);
         if (d_log) cudaFree(d_log);
+        for (void* d : {(void*) near_z, (void*) near_bias, (void*) near_d})
+            if (d) cudaFree(d);
+        if (near_h) cudaFreeHost(near_h);
         for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) h_tab, (void*) h_log, (void*) tap_x_h})
             if (p) cudaFreeHost(p);
         if (tap_x_dev) cudaFree(tap_x_dev);
@@ -277,12 +309,22 @@ struct TierExperts::Impl {
                               (long long) n_observed);
         if (n_read_visits > 0)
             basalt::log::info("basalt mistral5", "doorbell reads: %lld file experts read at %lld layer visits with any (%.2f a "
-                              "visit, %lld extra rounds, %.2f pool batches a visit); a visit waited %.3f ms for them, %.3f ms "
-                              "from their start until it met them landed, %.2f GB/s",
+                              "visit, %lld extra rounds, %.2f pool batches a visit); out %.3f ms after a visit's start (%.3f ms for "
+                              "the tier's lock), it waited %.3f ms for them, %.3f ms from their start until it met them landed, "
+                              "%.2f GB/s",
                               (long long) n_read, (long long) n_read_visits, (double) n_read / (double) n_read_visits,
                               (long long) n_rounds, (double) n_read_batches / (double) n_read_visits,
+                              read_issue_ms / (double) n_read_visits, read_lock_ms / (double) n_read_visits,
                               read_wait_ms / (double) n_read_visits, read_span_ms / (double) n_read_visits,
                               read_span_ms > 0 ? (double) n_read * (double) blob_bytes[0] / 1e6 / read_span_ms : 0.0);
+        if (by_units)
+            basalt::log::info("basalt mistral5", "down matrices by hidden unit: %lld pool jobs; places turned beside %lld waits for reads",
+                              (long long) n_unit_jobs, (long long) n_turns);
+        if (near_z)
+            basalt::log::info("basalt mistral5", "near misses: the ages of %lld rows noted", (long long) n_near);
+        if (n_looks > 0)
+            basalt::log::info("basalt mistral5", "reads ahead: %lld experts asked for at %lld looks of %.3f ms", (long long) n_ahead,
+                              (long long) n_looks, look_ms / (double) n_looks);
         static const char* kRows[5] = {"1 row", "2 rows", "3 rows", "4 rows", "5+ rows"};
         static const char* kKind[7] = {"pageable RAM layers", "registered RAM layers", "no file expert, pageable RAM layers",
                                        "no file expert, registered RAM layers", "1 row, no file expert", "1 row, 1 file expert",
@@ -292,7 +334,7 @@ struct TierExperts::Impl {
             if (s.visits == 0) continue;
             const double v = (double) s.visits;
             basalt::log::info("basalt mistral5", "pool, %s: %lld layer batches, %.2f jobs and %.2f pairs a batch (file %.2f), "
-                              "%.3f ms a batch (%.0f ms in all), %.1f GB/s; the workers a batch, summed: wake-up %.3f ms, busy "
+                              "%.3f ms a batch (%.0f ms in all), %.1f GB/s of whole blobs; the workers a batch, summed: wake-up %.3f ms, busy "
                               "%.3f ms, idle tail %.3f ms",
                               i < 5 ? kRows[i] : kKind[i - 5], (long long) s.visits,
                               (double) s.jobs / v, (double) s.pairs / v, (double) s.file_jobs / v, s.ms / v, s.ms,
@@ -345,6 +387,7 @@ struct TierExperts::Impl {
                 if (!want_host[(size_t) i]) continue;
                 const size_t o = base + (size_t) want[(size_t) i];
                 blob[o] = want_host[(size_t) i];
+                home[o] = tier->place_of(layer, want[(size_t) i]);
                 in_ram[o] = 1;
                 registered[o] = tier->ram_registered(layer, want[(size_t) i]);
             }
@@ -401,7 +444,10 @@ struct TierExperts::Impl {
                 continue;
             }
             int& j = job_of[(size_t) e];
-            if (!blob[base + e]) {   // only the file holds it: read at this visit, its jobs once the read lands
+            // An expert's pairs all go the way its first one went: a prompt's next window may write the tables meanwhile.
+            const uint8_t* const from = j >= 0 ? jobs[(size_t) j].blob : j <= -2 ? nullptr
+                                      : std::atomic_ref<const uint8_t*>(blob[base + e]).load(std::memory_order_acquire);
+            if (!from) {   // only the file holds it: read at this visit, its jobs once the read lands
                 if (j == -1) {
                     j = -2 - nw;
                     want[(size_t) nw++] = e;
@@ -414,8 +460,13 @@ struct TierExperts::Impl {
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
                 j = nj++;
                 jobs[(size_t) j] = cpu::ExpertJobMulti{};
-                jobs[(size_t) j].blob = blob[base + e];
+                jobs[(size_t) j].blob = from;
                 file_jobs += !in_ram[base + e];
+                if (by_units) {
+                    jobs[(size_t) j].units = tier->place_units(home[base + e]);
+                    n_unit_jobs += jobs[(size_t) j].units != 0;
+                    if (!tier->place_turned(home[base + e])) tier->turn_later((int32_t) (base + (size_t) e));
+                }
             }
             cpu::ExpertJobMulti& job = jobs[(size_t) j];
             job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
@@ -442,18 +493,26 @@ struct TierExperts::Impl {
         if (nw > 0) {   // the reads first: they land while the pool computes the RAM experts
             std::lock_guard<std::mutex> lk(tier_mu);
             read_t0 = std::chrono::steady_clock::now();
+            read_lock_ms += std::chrono::duration<double, std::milli>(read_t0 - t0).count();
             n_read += tier->read_visit(layer, want.data(), nw, in_use.data(), nv, want_host.data());
             drop_evicted();
+            note_places(layer, nw);
         }
-        if (ahead) {   // then the next layers' predicted file experts, behind them
+        if (ahead && !routes.on()) {   // then the next layers' predicted file experts, behind them
             std::lock_guard<std::mutex> lk(tier_mu);
             for (int d = 1; d <= ahead_layers && layer + d < learn_layers; ++d) {
                 const int np = tier->predict_reads(layer + d, ahead_per, ahead_ids.data());
-                if (np > 0) n_ahead += tier->read_ahead(layer + d, ahead_ids.data(), np, layer, in_use.data(), nv);
+                if (np <= 0) continue;
+                n_ahead += tier->read_ahead(layer + d, ahead_ids.data(), np, layer, in_use.data(), nv);
+                drop_evicted();   // (the next call forgets whose places this one took)
             }
-            drop_evicted();
         }
         const bool pooled = nj > 0 && tier->pool()->start_split_multi_native(f, jobs.data(), nj);
+        if (nw > 0) {
+            tier->drive_reads();
+            read_issue_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+        if (ahead && routes.on() && rows <= kAheadRows) look_ahead(layer, rows, nv);
         if (bus_layer) {   // the copies while the pool works, the ticket behind them, then the plan for the card's bus pass
             if (ng > 0) copy_bus(layer, ng, nv, ticket);
             bus_plan->groups = (uint32_t) ng;
@@ -473,7 +532,7 @@ struct TierExperts::Impl {
                 (void) cudaGetLastError();
             }
         }
-        const int read_jobs = nw > 0 ? compute_read(layer, n, nw, f) : 0;
+        const int read_jobs = nw > 0 ? compute_read(layer, n, nw, f, bus_layer && ng > 0) : 0;
         if (nan_check && !peer_only) check_rows(layer, rows, ticket);
         // the copies read the RAM places: they are done before the visit ends (the card waits for them before this layer's
         // merge anyway)
@@ -509,11 +568,36 @@ struct TierExperts::Impl {
         if (peer_on && !peer->finish(out_m, err)) fail("the second card: " + err);
     }
 
+    // The file experts the next visits are likely to choose, by the learned routers on this visit's rows: their reads queue
+    // behind the visit's own while the pool works. `nv`: the visit's distinct experts (in_use), whose places stay.
+    void look_ahead(int layer, int rows, int nv) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int d = 1; d <= std::min(ahead_layers, routes.distances()) && layer + d < learn_layers; ++d) {
+            const size_t base = (size_t) (layer + d) * n_expert;
+            for (int e = 0; e < n_expert; ++e) ahead_have[(size_t) e] = on_card[base + e] || on_peer[base + e] || blob[base + e];
+            const int np = routes.guess(layer, d, x_m, rows, ahead_chance, ahead_have.data(), ahead_per, ahead_ids.data());
+            if (np == 0) continue;
+            std::lock_guard<std::mutex> lk(tier_mu);
+            n_ahead += tier->read_ahead(layer + d, ahead_ids.data(), np, layer, in_use.data(), nv);
+            drop_evicted();
+        }
+        ++n_looks;
+        look_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+
+    // The places of the visit's `nw` file experts (under tier_mu). Not all of them were read just now: a window's tables are
+    // written while the one before still runs, so an expert its visits brought in counts as the file's here, and its place may
+    // have turned since, or turn while this visit waits: how its bytes lie is asked when its job is made.
+    void note_places(int layer, int nw) {
+        for (int w = 0; w < nw && by_units; ++w) want_place[(size_t) w] = tier->place_of(layer, want[(size_t) w]);
+    }
+
     // The experts whose places the last read_visit took, of any layer: a later visit of this window reads them again
     // (under tier_mu).
     void drop_evicted() {
         for (const int32_t o : tier->visit_evicted()) {
             blob[(size_t) o] = nullptr;
+            home[(size_t) o] = -1;
             in_ram[(size_t) o] = 0;
             registered[(size_t) o] = 0;
         }
@@ -639,8 +723,8 @@ struct TierExperts::Impl {
     // The visit's `nw` file experts (want), from the places read_visit gave them once their reads land: all of them in one
     // pool batch, or with on_landing the ones there so far while the drive reads the others. While places run out (the
     // visit's experts hold the others), the ones left get places in another round, after the pool computed the ones
-    // before. The jobs it ran.
-    int compute_read(int layer, int n, int nw, const cpu::NativeFmt& f) {
+    // before and the bus copied its own (`bus`: bus_ev is behind them). The jobs it ran.
+    int compute_read(int layer, int n, int nw, const cpu::NativeFmt& f, bool bus) {
         std::fill(want_done.begin(), want_done.begin() + nw, (uint8_t) 0);
         int ran = 0, left = nw, nr = nw, out = 0;   // left: not computed; nr: the round's experts, out: those of them with a place
         for (int w = 0; w < nw; ++w) {
@@ -657,6 +741,10 @@ struct TierExperts::Impl {
                         round_w[(size_t) nr] = w;
                         in_use[(size_t) nr++] = want[(size_t) w];
                     }
+                if (bus && cudaEventSynchronize(bus_ev) != cudaSuccess) {
+                    fail(std::string("bus copy: ") + cudaGetErrorString(cudaGetLastError()));
+                    return ran;
+                }
                 std::lock_guard<std::mutex> lk(tier_mu);
                 read_t0 = std::chrono::steady_clock::now();
                 n_read += tier->read_visit(layer, in_use.data(), nr, in_use.data(), nr, want_host.data() + nw);
@@ -665,6 +753,7 @@ struct TierExperts::Impl {
                     want_host[(size_t) round_w[(size_t) i]] = want_host[(size_t) (nw + i)];
                     out += want_host[(size_t) (nw + i)] != nullptr;
                 }
+                note_places(layer, nw);
                 std::fill(round_in.begin(), round_in.begin() + nr, (uint8_t) 0);
                 ++n_rounds;
                 if (out == 0) {
@@ -674,7 +763,14 @@ struct TierExperts::Impl {
             }
             const auto t0 = std::chrono::steady_clock::now();
             std::string err;
+            bool turning = false;   // (the learner may hold the lock for its lookups: then a later wait does it)
+            if (by_units && tier_mu.try_lock()) {
+                turning = tier->turn_start();
+                tier_mu.unlock();
+                n_turns += turning;
+            }
             const int got = tier->await_visit(round_in.data(), /*all=*/!on_landing, err);
+            if (turning) tier->turn_stop();
             if (got <= 0) {
                 fail(got < 0 ? err : "a file expert's read is lost at layer " + std::to_string(layer));
                 return ran;
@@ -702,12 +798,18 @@ struct TierExperts::Impl {
                     j = nj++;
                     jobs[(size_t) j] = cpu::ExpertJobMulti{};
                     jobs[(size_t) j].blob = want_host[(size_t) w];
+                    if (by_units) {
+                        jobs[(size_t) j].units = tier->place_units(want_place[(size_t) w]);
+                        n_unit_jobs += jobs[(size_t) j].units != 0;
+                    }
                 }
                 cpu::ExpertJobMulti& job = jobs[(size_t) j];
                 job.nact[job.nt] = acts + (size_t) (p / k) * cpu::kNativeActBytes;
                 job.out[job.nt++] = out_m + (size_t) p * width;
             }
             if (tier->pool()->start_split_multi_native(f, jobs.data(), nj)) tier->pool()->finish_split_multi_native();
+            for (int w = 0; w < nw && by_units; ++w)
+                if (want_job[(size_t) w] >= 0) tier->turn_later((int32_t) ((size_t) layer * n_expert + (size_t) want[(size_t) w]));
             ran += nj;
             ++n_read_batches;
         }
@@ -786,9 +888,11 @@ struct TierExperts::Impl {
                 const unsigned long long r = on_peer[base + e] ? 0 : 1;
                 changed = changed || h_tab[tab_n() + base + e] != r;
                 h_tab[tab_n() + base + e] = r;
-                blob[base + e] = hb;
+                // (the visits of the window before may still read these: the blob last, once the rest is true of it)
+                home[base + e] = tier->place_of(l, e);
                 in_ram[base + e] = hb && hb == s.pinned;
                 registered[base + e] = in_ram[base + e] && tier->ram_registered(l, e);
+                std::atomic_ref<const uint8_t*>(blob[base + e]).store(hb, std::memory_order_release);
             }
         }
         if (pd && !pd->push(stream, stream == nullptr, err)) return false;
@@ -805,12 +909,29 @@ struct TierExperts::Impl {
         return true;
     }
 
-    // The copies the window before carried land and the tables take them.
+    // The copies the window before carried land and the tables take them. That window may still run (a prompt's windows
+    // follow each other unsynced): its copies wait for its merges, the merges for the doorbell's visits, and a visit that
+    // reads file experts takes tier_mu, so the merges are awaited before the lock.
     bool ready(cudaStream_t stream, std::string& err, bool window = false) {
+        if (tier->visit_reads()) {
+            int moving = -1;
+            {
+                std::lock_guard<std::mutex> lk(tier_mu);
+                moving = tier->deepest_moving();
+            }
+            if (moving >= 0 && !await_merge(moving, err)) return false;
+        }
         std::lock_guard<std::mutex> lk(tier_mu);
         tier->settle();
         if (window && tables && unchanged()) return true;   // the tables are what the last rebuild left
         return place(stream, err);
+    }
+
+    // The window in flight is past `layer`'s merge (never with tier_mu held: a visit before it may need the lock).
+    bool await_merge(int layer, std::string& err) {
+        const cudaError_t ce = core::window_sync::host_sync(done_ev[(size_t) layer]);
+        if (ce != cudaSuccess) err = "merge of layer " + std::to_string(layer) + ": " + cudaGetErrorString(ce);
+        return ce == cudaSuccess;
     }
 
     void remember() {
@@ -867,6 +988,7 @@ struct TierExperts::Impl {
             std::lock_guard<std::mutex> lk(tier_mu);
             tier->begin_token(log_rows);
         }
+        std::unique_lock<std::mutex> tier_lk(tier_mu, std::defer_lock);
         for (int l = 0; l < learn_layers; ++l) {   // the MTP block's experts move with the main layers' only
             const int32_t* ids = h_log + (size_t) l * pairs;
             int nu = 0;
@@ -882,7 +1004,7 @@ struct TierExperts::Impl {
             // once that visit is done, and the experts whose places they take are read from the file from then on
             std::unique_lock<std::mutex> layer_lk(layer_mu[(size_t) l], std::defer_lock);
             if (race_lock) layer_lk.lock();
-            std::lock_guard<std::mutex> tier_lk(tier_mu);
+            tier_lk.lock();
             const size_t base = (size_t) l * n_expert;
             const int32_t* ram = tier->ram_table().data() + base;
             std::copy(ram, ram + n_expert, ram_before.begin());
@@ -891,6 +1013,11 @@ struct TierExperts::Impl {
             if (!tier->lookup(l, learn_uniq.data(), nu, lk, err)) return false;
             tier->promote(l, lk);
             tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), learn_uniq.data(), nu, before.data());
+            for (int r = 0; r < near_log; ++r)
+                if (row_kept[(size_t) r]) {
+                    tier->near_misses(l, near_h + ((size_t) l * near_log + (size_t) r) * n_expert);
+                    n_near += l == 0;
+                }
             ram = tier->ram_table().data() + base;
             for (int e = 0; e < n_expert && race_lock; ++e) {
                 if (ram_before[(size_t) e] < 0 || ram[e] >= 0) continue;
@@ -900,8 +1027,10 @@ struct TierExperts::Impl {
                 if (const uint8_t* hb = tier->host_blob(l, e); hb && !on_card[base + (size_t) e] && !on_peer[base + (size_t) e])
                     blob[base + (size_t) e] = hb;
             }
+            tier_lk.unlock();
+            tier->fill_stages();   // the promotions' bytes, without holding up a visit's reads
         }
-        log_rows = 0;
+        log_rows = near_log = 0;
         return true;
     }
 };
@@ -938,6 +1067,8 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     kernels::native_expert_gateless(p.layout, g.clamp);
     p.blob.assign(tab_n, nullptr);
     p.in_ram.assign(tab_n, 0);
+    p.home.assign(tab_n, -1);
+    p.by_units = tier.by_units();
     p.layer_mu = std::make_unique<std::mutex[]>((size_t) n_layers);
     p.race_lock = core::exp_flag("race-lock", 1) > 0 && !tier.visit_reads();
     p.ram_before.assign((size_t) g.n_expert, -1);
@@ -950,7 +1081,44 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.ahead_per = std::max(0, (int) core::exp_flag("read-ahead", 0));
     p.ahead_layers = std::max(1, (int) core::exp_flag("ahead-layers", 2));
     p.ahead_ids.assign((size_t) std::max(p.ahead_per, 1), 0);
+    if (p.ahead_per > 0) {
+        p.ahead_have.assign((size_t) g.n_expert, 0);
+        p.ahead_chance = std::clamp((float) (core::exp_flag("ahead-chance", 50) / 100.0), 0.01f, 0.99f);
+        const std::string path = std::filesystem::path(m.flags().paths.front()).replace_extension(".route-ahead").string();
+        std::vector<float> bias((size_t) g.n_moe * (size_t) g.n_expert, 0.0f);
+        for (const BlockWeights& b : m.blocks())
+            if (b.moe.layer >= 0 && b.moe.layer < g.n_moe)
+                cudaMemcpy(bias.data() + (size_t) b.moe.layer * g.n_expert, b.moe.bias, (size_t) g.n_expert * sizeof(float),
+                           cudaMemcpyDeviceToHost);
+        std::string why;
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec))
+            basalt::log::info("basalt mistral5", "reads ahead: by the experts' use (no learned routers at %s)", path.c_str());
+        else if (cudaGetLastError() != cudaSuccess ||
+                 !p.routes.open(path, (uint32_t) g.n_moe, (uint32_t) p.width, (uint32_t) g.n_expert, (uint32_t) g.n_used, bias.data(), why))
+            basalt::log::warn("basalt mistral5", "reads ahead: by the experts' use: %s", why.empty() ? "cannot read the biases" : why.c_str());
+        else
+            basalt::log::info("basalt mistral5", "reads ahead: up to %d experts a visit for each of the next %d, chance %.0f%% or more, by %s",
+                              p.ahead_per, std::min(p.ahead_layers, p.routes.distances()), 100.0 * (double) p.ahead_chance, path.c_str());
+    }
     p.on_landing = core::exp_flag("read-landed") > 0;
+    if ((p.near_per = tier.visit_reads() ? (float) core::exp_flag("keep-near", Mistral5Model::kKeepNear) : 0.0f) > 0.0f) {
+        p.near_args.n_expert = g.n_expert, p.near_args.n_embd = g.n_embd, p.near_args.k = g.n_used;
+        p.near_args.gate = kernels::RouterGate::Sigmoid;
+        const size_t cells = (size_t) g.n_moe * Impl::kNearRows * (size_t) g.n_expert;
+        bool ok = cudaMalloc(&p.near_z, cells * sizeof(float)) == cudaSuccess && cudaMalloc(&p.near_d, cells) == cudaSuccess &&
+                  cudaMalloc(&p.near_bias, (size_t) g.n_moe * g.n_expert * sizeof(float)) == cudaSuccess &&
+                  cudaHostAlloc((void**) &p.near_h, cells, cudaHostAllocDefault) == cudaSuccess;
+        for (const BlockWeights& b : m.blocks())
+            if (ok && b.moe.layer >= 0 && b.moe.layer < g.n_moe)
+                ok = cudaMemcpy(p.near_bias + (size_t) b.moe.layer * g.n_expert, b.moe.bias, (size_t) g.n_expert * sizeof(float),
+                                cudaMemcpyDeviceToDevice) == cudaSuccess;
+        if (!ok) {
+            cudaGetLastError();
+            err = "mistral5: cannot set up the routers' near misses";
+            return nullptr;
+        }
+    }
     p.round_w.assign((size_t) p.pairs, 0);
     p.round_in.assign((size_t) p.pairs, 0);
     if ((p.nan_check = core::exp_flag("nan-check") > 0)) {
@@ -963,6 +1131,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.want_host.assign((size_t) 2 * p.pairs, nullptr);
     p.want_done.assign((size_t) p.pairs, 0);
     p.want_job.assign((size_t) p.pairs, -1);
+    p.want_place.assign((size_t) p.pairs, -1);
     for (const ExpertLayer& el : m.pack().experts) {
         p.blob_bytes.push_back(el.blob_bytes);
         p.bus_slot = std::max<uint64_t>(p.bus_slot, (el.blob_bytes + 255) / 256 * 256);
@@ -1157,8 +1326,19 @@ void TierExperts::issue_copies() {
     if (!p.off) return;
     // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
     if (std::string err; !p.learn(err)) p.fail(err);
-    std::lock_guard<std::mutex> lk(p.tier_mu);
-    for (int l = 0; l < p.n_layers; ++l) p.tier->issue_after(l, p.done_ev[(size_t) l]);
+    for (int l = 0; l < p.n_layers; ++l) {
+        // (a move to a second card waits on the host for the merge: before the lock, as in ready)
+        if (p.tier->visit_reads() && p.tier->peer() != nullptr) {
+            bool far = false;
+            {
+                std::lock_guard<std::mutex> lk(p.tier_mu);
+                far = p.tier->moving_far(l);
+            }
+            if (std::string err; far && !p.await_merge(l, err)) p.fail(err);
+        }
+        std::lock_guard<std::mutex> lk(p.tier_mu);
+        p.tier->issue_after(l, p.done_ev[(size_t) l]);
+    }
 }
 
 void TierExperts::tap(int l, int rows, const float* x, cudaStream_t stream) {
@@ -1168,10 +1348,22 @@ void TierExperts::tap(int l, int rows, const float* x, cudaStream_t stream) {
                     cudaMemcpyDeviceToDevice, stream);
 }
 
+float* TierExperts::near_logits(int l, int rows) {
+    Impl& p = *impl_;
+    if (!p.near_z || rows > Impl::kNearRows || l < 0 || l >= p.learn_layers) return nullptr;
+    return p.near_z + (size_t) l * Impl::kNearRows * (size_t) p.n_expert;
+}
+
 void TierExperts::end_window(int rows, cudaStream_t stream) {
     Impl& p = *impl_;
     if (!p.off) return;
     p.log_rows = rows;
+    // (a window launched from its graph writes the logits as the one it was captured from: near_logits was asked then)
+    p.near_log = p.near_z && rows <= Impl::kNearRows ? rows : 0;
+    if (p.near_log > 0) {
+        kernels::router_near(p.near_z, p.near_bias, p.learn_layers, Impl::kNearRows, rows, p.near_args, p.near_per, p.near_d, stream);
+        cudaMemcpyAsync(p.near_h, p.near_d, (size_t) p.learn_layers * rows * p.n_expert, cudaMemcpyDeviceToHost, stream);
+    }
     if (p.rtap)
         cudaMemcpyAsync(p.tap_x_h, p.tap_x_dev, (size_t) p.learn_layers * p.rows_cap * p.tap_in * sizeof(float),
                         cudaMemcpyDeviceToHost, stream);
@@ -1200,6 +1392,18 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     if (!p.off) return true;
     if (failed(err)) return false;
     return p.ready(stream, err) && p.learn(err);
+}
+
+int64_t TierExperts::follow_ram() {
+    Impl& p = *impl_;
+    if (!p.off || !p.tier || !p.tier->visit_reads()) return -1;
+    uint64_t avail = 0, floor = 0;
+    (void) platform::ram_guard_level(&avail, &floor);
+    std::lock_guard<std::mutex> lk(p.tier_mu);
+    p.tier->follow_ram(avail, floor, std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch()).count());
+    p.drop_evicted();
+    return (int64_t) p.tier->visit_evicted().size();
 }
 
 bool TierExperts::failed(std::string& err) const {

@@ -33,6 +33,9 @@ constexpr int kStage = 4;   // pinned staging slots for a call's tokens and posi
 /// The canonical prompt grid with other slots running (prefill_window_rows): a read's chunks end at multiples of it, the
 /// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
 constexpr int kGridRows = 16384;
+/// The same where every pass over a prompt reads experts from the file (PromptPath::begin_swept): the other slots wait for
+/// one short pass, not for several.
+constexpr int kSweepGridRows = 2048;
 
 /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
 struct Work {
@@ -130,6 +133,7 @@ public:
     model::Result copy_logits(int row, float* out) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;
+    int64_t follow_ram() override;
     std::string info_words() const override;
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
@@ -168,7 +172,10 @@ public:
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
-    int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
+    int prefill_window_rows() const override {
+        return m_.slots() < 2 ? 0 : m_.tier()->visit_reads() ? kSweepGridRows : kGridRows;
+    }
+    int prefill_alone_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
@@ -219,7 +226,7 @@ private:
     bool take_back(std::string& err);
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
-    void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
+    bool stage(Work& w, const int32_t* tokens, int rows, int64_t pos0, std::string& err);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
     bool check(std::string& err);
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize = true);
