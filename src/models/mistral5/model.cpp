@@ -499,6 +499,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
         s.profile_layers = g.n_moe + 1;
         s.profile_layer_lo = 0;
+        s.split_stage = core::exp_flag("split-stage") > 0;   // (the A/B: the tier taken for a split card's stage, as before)
     }
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
