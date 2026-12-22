@@ -113,6 +113,32 @@ struct ExpertCall {            // one layer of one window
 - **S3:** lookahead for file experts; **S4:** bus copies; **S5:** admission; **S6:** the executor class, Mistral then
   ERNIE moved onto it (bit-identical greedy traces at a frozen tier).
 
+## Room on the card (Mistral 5 Nano, from the pack's tensor list)
+
+The 4.20 GiB of weights besides the experts: gdp_in 1.74 GiB (32 mixers, 8-bit), the output head 0.77 GiB (8-bit),
+the shared experts 0.68, dense MLP 0.29, latent projections 0.25, attention 0.21, gdp_out 0.14, routers 0.08. All are
+the pack's own precision. The MTP block costs about 0.18 GiB with its expert copies and draft head (12 -> 14 copies a
+layer). The plan: about 24 copies a layer with drafts off; the reserve stays at 512 MiB until a run at less shows no
+spill with the desktop open.
+
+A screened exact head (not started; after the RAM rate is settled) would free about 0.55 GiB: the card keeps a 2-bit
+copy of every head row and, per row, the norm of its error e_i = w_i - w~_i (by 32-value blocks for a tighter bound);
+the exact 8-bit rows stay in RAM. For a hidden state h the screen gives z~_i and the bound |z_i - z~_i| <= b_i =
+sum over blocks of |e_i,blk| |h_blk|. Greedy is exact: every row whose upper bound z~_i + b_i reaches the best lower
+bound max_j (z~_j - b_j) is scored exactly from its 8-bit row; no other row can be the largest. Sampling needs more
+than the largest: top-k and top-p need the exact logits of every row whose bound reaches the cutoff (the candidate
+set grows until the rest cannot cross it), and plain temperature sampling is exact by rejection: draw i with weight
+exp((z~_i + b_i) / T), score it exactly, keep it with probability exp((z_i - z~_i - b_i) / T), else draw again (no
+normalizer needed). The cost is the exact rows read per token; it is worth it only if the screen's bounds keep the
+candidate set to tens of rows.
+
+## RAM kinds (host_ram_probe, 2 GiB buffers, 15 threads)
+
+The CPU reads every pinned kind at 30-35 GB/s (host VMM 30.7, cudaHostAlloc 30.6, malloc + cudaHostRegister 35.4,
+pageable 31.5; write-combined 4.2 as the known bad case), so the pool's 3-7 GB/s is not a memory limit. The card
+copies from host VMM at 12.8 GB/s, from cudaHostAlloc at 17.9 and from registered malloc at 18.8 (pageable 8.0):
+the RAM tier's host VMM costs the copies about 30%.
+
 ## Open questions
 
 - Copies compete with the card's own memory traffic (dense weights 4.2 GiB a token); the copy engine is separate.
