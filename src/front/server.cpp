@@ -4,6 +4,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/front/machine.hpp"
+#include "basalt/front/mistral5.hpp"
 #include "basalt/front/qwen4.hpp"
 #include "basalt/log.hpp"
 
@@ -417,6 +418,34 @@ bool check_format(const Json* rf, bool& json, std::string& err) {
     return true;
 }
 
+// an Anthropic request's output_config.format, or the older output_format, as a response_format (serve/api/structured.py
+// anthropic_format); null for plain text
+bool anthropic_format(const Json& body, Json& rf, std::string& err) {
+    rf = Json();
+    const Json* oc = body.get("output_config");
+    const Json* fmt = oc && oc->is_object() ? oc->get("format") : nullptr;
+    std::string where = "output_config.format";
+    if ((!fmt || fmt->is_null()) && body.get("output_format") && !body.get("output_format")->is_null()) {
+        fmt = body.get("output_format");
+        where = "output_format";
+    }
+    if (!fmt || fmt->is_null()) return true;
+    if (!fmt->is_object() || fmt->get_string("type") != "json_schema") {
+        err = where + ".type must be json_schema";
+        return false;
+    }
+    rf = Json::object();
+    rf["type"] = "json_schema";
+    rf["json_schema"] = Json::object();
+    rf["json_schema"]["name"] = "output";
+    rf["json_schema"]["schema"] = fmt->get("schema") ? *fmt->get("schema") : Json();
+    bool json_format = false;
+    if (check_format(&rf, json_format, err)) return true;
+    for (const std::string from : {"response_format.json_schema", "response_format"})
+        for (size_t at; (at = err.find(from)) != std::string::npos;) err.replace(at, from.size(), where);
+    return false;
+}
+
 bool strict_of(const Json* v) {
     if (!v) return false;
     if (v->is_object()) return (v->get("strict") && v->get("strict")->is_bool() && v->get("strict")->as_bool()) || strict_of(v->get("function")) || strict_of(v->get("tools"));
@@ -487,8 +516,8 @@ std::string grammar_key(const Json& spec) {
 
 
 // a forced call's opening (serve/frontend.py forced_call): required or a named tool, in the model's call format
-bool forced_opening(const std::string& kind, const std::string& tc_name, const Json& tools, bool qwen4, bool llama, std::string& force,
-                    std::string& err) {
+bool forced_opening(const std::string& kind, const std::string& tc_name, const Json& tools, bool mistral5, bool qwen4, bool llama,
+                    std::string& force, std::string& err) {
     if (kind != "required" && kind != "named") return true;
     std::vector<std::string> names;
     if (tools.is_array())
@@ -504,7 +533,8 @@ bool forced_opening(const std::string& kind, const std::string& tc_name, const J
         err = "tool_choice: the request has no tool named '" + name + "'";
         return false;
     }
-    if (qwen4) force = "<tool_call>" + (name.empty() ? std::string("\n<function=") : "\n<function=" + name + ">\n");
+    if (mistral5) force = mistral5_call_opening(name);
+    else if (qwen4) force = "<tool_call>" + (name.empty() ? std::string("\n<function=") : "\n<function=" + name + ">\n");
     else if (llama) force = name.empty() ? "{\"name\": \"" : "{\"name\": \"" + name + "\", \"parameters\": ";
     else force = "<tool_call>\n{\"name\": \"" + (name.empty() ? std::string() : name + "\", \"arguments\": ");
     return true;
@@ -565,6 +595,23 @@ bool logit_bias_key(const Json& body, const Json& info, std::vector<std::pair<st
     }
     keys.emplace_back("logit_bias", k);
     return true;
+}
+
+// tokens the rest of a request may not write (serve/service_think.py _ban_reasoning), added to its own biases; an engine
+// that applies none (beside other slots) is not asked to
+void ban_tokens(const std::vector<int32_t>& ids, const Json& info, std::vector<std::pair<std::string, std::string>>& keys) {
+    if (std::atoll(info.get_string("logit_bias").c_str()) <= 0) return;
+    if (std::atoll(info.get_string("batch_slots").c_str()) > 0 && !info.get("slot_bias")) return;
+    std::map<int64_t, std::string> bias;
+    if (const auto at = std::find_if(keys.begin(), keys.end(), [](const auto& k) { return k.first == "logit_bias"; }); at != keys.end()) {
+        std::istringstream in(at->second);
+        for (std::string one; std::getline(in, one, ',');) bias[std::atoll(one.c_str())] = one.substr(one.find(':') + 1);
+        keys.erase(at);
+    }
+    for (const int32_t id : ids) bias[id] = "-100";
+    std::string k;
+    for (const auto& [id, b] : bias) k += (k.empty() ? "" : ",") + std::to_string(id) + ":" + b;
+    if (!k.empty()) keys.emplace_back("logit_bias", k);
 }
 
 // logprobs and top_logprobs (serve/api/logprobs.py checked): the alternatives asked for, -1 for none
@@ -1364,7 +1411,7 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
         return false;
     }
     // the family: llama writes Llama 3's turns, the others ChatML (serve/models/decoder.py); Qwen4 by its chat
-    // protocol or its pre-tokenizer (serve/models chat_protocol)
+    // protocol or its pre-tokenizer (serve/models chat_protocol), Mistral 5 by its architecture or its pre-tokenizer
     std::string arch, protocol;
     {
         std::string src, e2;
@@ -1393,10 +1440,13 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
         }
     }
     qwen4_ = protocol == "qwen4" || vocab_.pre() == "qwen4";
+    mistral5_ = arch == "mistral5" || vocab_.pre() == "mistral5";
     std::vector<std::string> stop_texts;
     llama_ = arch == "llama";
     thinks_ = arch == "qwen3";
-    if (arch == "llama") {
+    if (mistral5_) {
+        stop_texts = {kMistral5Eos};
+    } else if (arch == "llama") {
         bos_text_ = "<|begin_of_text|>";
         eos_text_ = "<|eot_id|>";
         stop_texts = {"<|eot_id|>", "<|eom_id|>", "<|end_of_text|>"};
@@ -1410,7 +1460,7 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
         std::string e2;
         if (vocab_.encode(s, true, ids, e2) && ids.size() == 1) eos_ids_.push_back(ids[0]);
     }
-    if (!qwen4_ && !has_template) {
+    if (!qwen4_ && !mistral5_ && !has_template) {
         err = cfg.pack + ": no chat template (" + terr + ")";
         return false;
     }
@@ -1431,6 +1481,7 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
         }
     }
     if (has_template) template_src_.assign((const char*) tbytes.data(), tbytes.size());
+    if (mistral5_) template_src_ = "mistral5 encoder (src/front/mistral5.cpp)";   // what /props names, as the Python front does
     for (size_t i = 0; i + 1 < cfg.engine_args.size(); ++i)
         if (cfg.engine_args[i] == "--max-context") configured_ctx_ = std::atoll(cfg.engine_args[i + 1].c_str());
     images_ = std::find(cfg.engine_args.begin(), cfg.engine_args.end(), "--vision") != cfg.engine_args.end();
@@ -2072,12 +2123,12 @@ Json Front::props_json() {
         std::lock_guard<std::mutex> lk(life_mu_);
         p["is_sleeping"] = !(load_ == Load::Loaded && engine_.alive());
     }
-    Json caps = Json::object();   // serve/models: qwen.py for Qwen4, decoder.py for the decoder family
+    Json caps = Json::object();   // serve/models: qwen.py for Qwen4, mistral5.py, decoder.py for the decoder family
     caps["supports_tool_calls"] = true;
     caps["supports_parallel_tool_calls"] = qwen4_ || !llama_;
-    caps["supports_reasoning_effort"] = qwen4_;
+    caps["supports_reasoning_effort"] = qwen4_ || mistral5_;
     caps["supports_system_role"] = true;
-    caps["supports_preserve_reasoning"] = qwen4_;
+    caps["supports_preserve_reasoning"] = qwen4_ || mistral5_;
     p["chat_template_caps"] = caps;
     p["model_path"] = cfg_.pack;
     const Json& info = engine_.info();
@@ -2139,9 +2190,15 @@ bool Front::render(const Json& body, std::string& prompt, std::string& err, Json
     if (anthropic ? !anthropic_to_template(body, true, messages, tools, kwargs, err, images)
                   : !openai_to_template(body, messages, tools, kwargs, err, images))
         return false;
-    if (images && !images->empty() && !qwen4_) {
+    if (images && !images->empty() && !qwen4_ && !mistral5_) {
         err = "this model reads no images through the native front";
         return false;
+    }
+    if (mistral5_) {   // its prompt states the schema of a JSON format
+        Json rf = body.get("response_format") ? *body.get("response_format") : Json();
+        bool json_format = false;
+        if (anthropic ? !anthropic_format(body, rf, err) : !check_format(&rf, json_format, err)) return false;
+        kwargs["json_schema"] = mistral5_schema(rf);
     }
     return render_messages(messages, tools, kwargs, prompt, err, tools_out, kwargs_out, plain);
 }
@@ -2161,8 +2218,8 @@ bool Front::render_messages(const Json& messages, const Json& tools, Json kwargs
     }
     if (tools_out) *tools_out = tools;
     if (kwargs_out) *kwargs_out = kwargs;
-    if (qwen4_) {
-        // the frontend's level as the encoder takes it (serve/models/qwen4.py effort_level): xhigh, high, low
+    if (qwen4_ || mistral5_) {
+        // the frontend's level as the encoder takes it (serve/models effort_level): Qwen4's are xhigh, high, low
         std::string effort;
         if (const Json* e = kwargs.get("reasoning_effort")) {
             if (!e->is_string()) {
@@ -2170,12 +2227,15 @@ bool Front::render_messages(const Json& messages, const Json& tools, Json kwargs
                 return false;
             }
             const std::string lv = e->str();
-            effort = lv == "max" || lv == "xhigh" ? "xhigh" : lv == "high" || lv == "medium" ? "high" : lv;
+            effort = mistral5_ ? mistral5_effort(lv) : lv == "max" || lv == "xhigh" ? "xhigh" : lv == "high" || lv == "medium" ? "high" : lv;
         }
         const Json et = kwargs.get("enable_thinking") ? *kwargs.get("enable_thinking") : Json();
         const bool preserve = kwargs.get("preserve_reasoning") ? kwargs.get_bool("preserve_reasoning", true) : true;
+        const Json schema = kwargs.get("json_schema") ? *kwargs.get("json_schema") : Json();
         Rendered r;
-        if (!qwen4_render(messages, tools, true, et, effort, preserve, r, err)) return false;
+        if (mistral5_ ? !mistral5_render(messages, tools, et, effort, preserve, schema, r, err)
+                      : !qwen4_render(messages, tools, true, et, effort, preserve, r, err))
+            return false;
         prompt = std::move(r.text);
         if (plain) *plain = std::move(r.plain);
         return true;
@@ -2195,6 +2255,14 @@ bool Front::render_messages(const Json& messages, const Json& tools, Json kwargs
     if (any) literals_.unmark(prompt, spans);
     if (plain) *plain = std::move(spans);
     return true;
+}
+
+// off for a request that turns it off (serve/service_prompt.py thinking_on), but on Mistral 5, where off is the lowest
+// level and the model still opens a block: there only a forced call's opening at the prompt's end leaves it no place
+bool Front::thinking_on(const Json& kwargs, const std::string& force) const {
+    const Json* on = kwargs.get("enable_thinking");
+    const bool off = on && on->is_bool() && !on->as_bool();
+    return mistral5_ ? !off || force.empty() : (thinks_ || qwen4_) && !off;
 }
 
 void Front::apply_template(http::Response& res, const Json& body) {
@@ -2386,6 +2454,8 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
         o.refusal = ContextRefusal{prompt, 0, ctx_.load(), {}};
         return fail(400, o.refusal->text());
     };
+    if (mistral5_ && !images_ && !job.images.empty())   // (serve/service_prompt.py _check_images)
+        return fail(400, "this server was started without image input (--vision), so it cannot read images");
     std::string err;
     GenRequest g;
     g.text = job.prompt;
@@ -2402,7 +2472,8 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
     const Json& spec = job.spec;
     const bool has_tools = job.tools.is_array() && !job.tools.empty();
     std::unique_ptr<OutputParser> parser_owner;
-    if (qwen4_) parser_owner = std::make_unique<QwenParser>(thinking, job.tools, job.stream, false, false);
+    if (mistral5_) parser_owner = std::make_unique<Mistral5Parser>(job.stream);
+    else if (qwen4_) parser_owner = std::make_unique<QwenParser>(thinking, job.tools, job.stream, false, false);
     else parser_owner = std::make_unique<DecoderParser>(thinking, has_tools, job.stream, llama_);
     OutputParser& parser = *parser_owner;
     LpChannels lpc;
@@ -2492,8 +2563,9 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
     if (!job.images.empty()) {   // the prompt as ids: each image's pad as many pads as it has tokens (serve/service.py _expand_images)
         std::vector<int32_t> ids, pad, start, literal;
         std::string e2;
-        if (!vocab_.encode_spans(job.prompt, job.plain, ids, e2) || !vocab_.encode("<|image_pad|>", true, pad, e2) ||
-            !vocab_.encode("<|vision_start|>", true, start, e2) || !vocab_.encode("<|image_pad|>", false, literal, e2) || pad.size() != 1)
+        const char* const pad_text = mistral5_ ? kMistral5Image : "<|image_pad|>";
+        if (!vocab_.encode_spans(job.prompt, job.plain, ids, e2) || !vocab_.encode(pad_text, true, pad, e2) ||
+            !vocab_.encode("<|vision_start|>", true, start, e2) || !vocab_.encode(pad_text, false, literal, e2) || pad.size() != 1)
             return fail(500, "the prompt could not be tokenized: " + e2);
         std::vector<int64_t> counts;
         bool fault = false;
@@ -2501,7 +2573,8 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
         std::vector<int32_t> out;
         size_t k = 0;
         for (size_t j = 0; j < ids.size(); ++j) {
-            if (ids[j] == pad[0] && j > 0 && start.size() == 1 && ids[j - 1] == start[0]) {
+            // (Mistral 5 writes no start before a picture: each pad outside the data is one)
+            if (ids[j] == pad[0] && (mistral5_ || (j > 0 && start.size() == 1 && ids[j - 1] == start[0]))) {
                 if (k == counts.size()) return fail(400, "the prompt and its images do not match");
                 out.insert(out.end(), (size_t) counts[k++], pad[0]);
             } else if (ids[j] == pad[0]) {
@@ -2573,7 +2646,7 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
     bool have_first = false, err_request = false;
     // The thinking's budget (serve/service.py reasoning_budget, answer_budget): the request's, else the server's, and
     // limited so the answer keeps its room; the wrap-up written at the limit comes out of the thinking's share.
-    const std::string close_text = qwen4_ ? "</think>" : thinks_ ? "\n</think>\n\n" : "";
+    const std::string close_text = mistral5_ ? kMistral5ThinkEnd : qwen4_ ? "</think>" : thinks_ ? "\n</think>\n\n" : "";
     const std::string wrap_text = qwen4_ ? "\n\nI have thought about this long enough; time to give my answer.</think>" : "";
     const bool explicit_budget = job.explicit_budget;
     const int64_t req_budget = job.req_budget;
@@ -2751,9 +2824,10 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
             else if (looped) std::printf("[server] thinking repeated one token %lld times, ending it\n", (long long) run_n);
             else std::printf("[server] thinking budget reached (%lld tokens), wrapping up\n", (long long) thought);
         } else if (opens) {   // the thinking closed itself: the call opens after the blank line the template puts there
+            const int64_t blank = mistral5_ ? 0 : 2;   // (Mistral 5's puts none)
             size_t nl = 0;
             while (nl < tail2.size() && tail2[tail2.size() - 1 - nl] == '\n') ++nl;
-            extra = tokens_of(std::string((size_t) std::max<int64_t>(0, 2 - (int64_t) nl), '\n') + force);
+            extra = tokens_of(std::string((size_t) std::max<int64_t>(0, blank - (int64_t) nl), '\n') + force);
             force.clear();
             if (max_new - generated - (int64_t) extra.size() < 1) break;   // no room for the call: length
         }
@@ -2768,6 +2842,8 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
             finish = "stop";
             break;
         }
+        // the thinking was closed for the model, which opens its own on Mistral 5: it may not open another
+        if (mistral5_ && (ended_thinking || wrap)) ban_tokens(tokens_of(kMistral5Think), engine_.info(), g.keys);
         if (prompt_ids.empty()) {
             std::string e2;
             if (g.use_text) {
@@ -2866,15 +2942,14 @@ void Front::chat(const http::Request& req, http::Response& res, const Json& body
     Json body_r = body;
     if (tc_kind == "none") body_r.erase("tools");
     if (!render(body_r, job.prompt, err, &job.tools, &kwargs, &job.plain, &image_parts)) return error_reply(res, 400, err);
-    if (!forced_opening(tc_kind, tc_name, job.tools, qwen4_, llama_, job.force, err)) return error_reply(res, 400, err);
+    if (!forced_opening(tc_kind, tc_name, job.tools, mistral5_, qwen4_, llama_, job.force, err)) return error_reply(res, 400, err);
     // the grammar the engine enforces: tools and JSON formats, on by default (serve/api/grammar.py)
     bool json_format = false;
     if (!check_format(body.get("response_format"), json_format, err)) return error_reply(res, 400, err);
     job.spec = grammar_spec(cfg_.grammar, job.tools, body.get("tool_choice"), body.get("tools"), body.get("response_format"));
     if (json_format && grammar_spec(cfg_.grammar, Json(), nullptr, nullptr, body.get("response_format")).is_null())   // structured.py unenforced
         return error_reply(res, 400, "response_format asks for JSON, which needs the grammar (the server option grammar, or strict: true)");
-    const bool off = kwargs.get("enable_thinking") && kwargs.get("enable_thinking")->is_bool() && !kwargs.get("enable_thinking")->as_bool();
-    job.thinking = (thinks_ || qwen4_) && !off;
+    job.thinking = thinking_on(kwargs, job.force);
     if (!job.spec.is_null() && !job.thinking && qwen4_) job.spec["think"] = false;   // thinking off: the grammar never opens a think block
     for (const Json& part : image_parts.items()) {
         std::string bytes;
@@ -3112,7 +3187,7 @@ void Front::messages(const http::Request& req, http::Response& res, const Json& 
     Json body_r = body;
     if (tc_kind == "none") body_r.erase("tools");
     if (!render(body_r, job.prompt, err, &job.tools, &kwargs, &job.plain, &image_parts, true)) return error_reply(res, 400, err);
-    if (!forced_opening(tc_kind, tc_name, job.tools, qwen4_, llama_, job.force, err)) return error_reply(res, 400, err);
+    if (!forced_opening(tc_kind, tc_name, job.tools, mistral5_, qwen4_, llama_, job.force, err)) return error_reply(res, 400, err);
     job.stops = stop_list(body);
     if (count_only) {   // Anthropic's token count: the rendered, tokenized prompt (serve/handler.py _count_tokens)
         std::vector<int32_t> ids;
@@ -3122,36 +3197,12 @@ void Front::messages(const http::Request& req, http::Response& res, const Json& 
         return json_reply(res, 200, out);
     }
     if (!checked_max_tokens(body, {"max_tokens"}, job.want, err)) return error_reply(res, 400, err);
-    // structured outputs (serve/api/structured.py anthropic_format): output_config.format, or the older output_format
-    Json rf;
-    {
-        const Json* oc = body.get("output_config");
-        const Json* fmt = oc && oc->is_object() ? oc->get("format") : nullptr;
-        std::string where = "output_config.format";
-        if ((!fmt || fmt->is_null()) && body.get("output_format") && !body.get("output_format")->is_null()) {
-            fmt = body.get("output_format");
-            where = "output_format";
-        }
-        if (fmt && !fmt->is_null()) {
-            if (!fmt->is_object() || fmt->get_string("type") != "json_schema") return error_reply(res, 400, where + ".type must be json_schema");
-            rf = Json::object();
-            rf["type"] = "json_schema";
-            rf["json_schema"] = Json::object();
-            rf["json_schema"]["name"] = "output";
-            rf["json_schema"]["schema"] = fmt->get("schema") ? *fmt->get("schema") : Json();
-            bool json_format = false;
-            if (!check_format(&rf, json_format, err)) {
-                for (const std::string from : {"response_format.json_schema", "response_format"})
-                    for (size_t at; (at = err.find(from)) != std::string::npos;) err.replace(at, from.size(), where);
-                return error_reply(res, 400, err);
-            }
-            if (grammar_spec(cfg_.grammar, Json(), nullptr, nullptr, &rf).is_null())
-                return error_reply(res, 400, "output_config.format json_schema asks for JSON, which needs the grammar (the server option grammar)");
-        }
-    }
+    Json rf;   // structured outputs
+    if (!anthropic_format(body, rf, err)) return error_reply(res, 400, err);
+    if (!rf.is_null() && grammar_spec(cfg_.grammar, Json(), nullptr, nullptr, &rf).is_null())
+        return error_reply(res, 400, "output_config.format json_schema asks for JSON, which needs the grammar (the server option grammar)");
     job.spec = grammar_spec(cfg_.grammar, job.tools, body.get("tool_choice"), body.get("tools"), rf.is_null() ? nullptr : &rf);
-    const bool off = kwargs.get("enable_thinking") && kwargs.get("enable_thinking")->is_bool() && !kwargs.get("enable_thinking")->as_bool();
-    job.thinking = (thinks_ || qwen4_) && !off;
+    job.thinking = thinking_on(kwargs, job.force);
     if (!job.spec.is_null() && !job.thinking && qwen4_) job.spec["think"] = false;
     if (!logprobs_of(body, job.top_lp, err)) return error_reply(res, 400, err);   // Basalt's logprobs, as Chat Completions takes them
     for (const Json& part : image_parts.items()) {
@@ -4261,7 +4312,7 @@ void Front::responses(const http::Request& req, http::Response& res, const Json&
         return refuse(re);
     }
     if (tc_kind == "none") tools = Json();
-    if (!forced_opening(tc_kind, tc_name, tools.is_null() ? Json::array() : tools, qwen4_, llama_, job.force, err)) {
+    if (!forced_opening(tc_kind, tc_name, tools.is_null() ? Json::array() : tools, mistral5_, qwen4_, llama_, job.force, err)) {
         re.set(err, "tool_choice");
         return refuse(re);
     }
@@ -4306,6 +4357,7 @@ void Front::responses(const http::Request& req, http::Response& res, const Json&
         }
     job.top_lp = want_lp ? (int) body.get_int("top_logprobs", 0) : -1;
     job.stops = stop_list(body);
+    if (mistral5_) kwargs["json_schema"] = mistral5_schema(rf);   // as render() does for the other APIs
     if (!render_messages(messages, tools, kwargs, job.prompt, err, &job.tools, &kwargs, &job.plain)) {
         re.set(err, "input");
         return refuse(re);
@@ -4319,8 +4371,7 @@ void Front::responses(const http::Request& req, http::Response& res, const Json&
         }
         job.images.push_back(std::move(bytes));
     }
-    const bool off = kwargs.get("enable_thinking") && kwargs.get("enable_thinking")->is_bool() && !kwargs.get("enable_thinking")->as_bool();
-    job.thinking = (thinks_ || qwen4_) && !off;
+    job.thinking = thinking_on(kwargs, job.force);
     if (!job.spec.is_null() && !job.thinking && qwen4_) job.spec["think"] = false;
     if (std::string lerr; !ensure_engine(lerr)) {
         RespError e5;

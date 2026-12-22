@@ -32,8 +32,8 @@ target_link_libraries(serve_shared PUBLIC tiers model engine_session grammar tok
 # the native front (docs/design/native-front.md): JSON, HTTP, chat templates, the engine client, the APIs
 add_library(front STATIC src/front/machine.cpp src/front/json.cpp src/front/jinja.cpp src/front/http.cpp src/front/engine.cpp
                          src/front/tokens.cpp src/front/literals.cpp src/front/dialect.cpp src/front/qwen_parser.cpp src/front/qwen4.cpp
-                         src/front/server.cpp src/front/config.cpp src/front/vision.cpp src/front/companion.cpp)
-target_include_directories(front PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+                         src/front/mistral5.cpp src/front/server.cpp src/front/config.cpp src/front/vision.cpp src/front/companion.cpp)
+target_include_directories(front PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(front PUBLIC core tokenizer platform warnings)
 if(WIN32)
   target_link_libraries(front PUBLIC ws2_32)
@@ -48,6 +48,9 @@ if(BUILD_TESTING)
   add_executable(front_qwen_parser_test tests/front/qwen_parser_test.cpp)
   target_link_libraries(front_qwen_parser_test PRIVATE front warnings)
   basalt_cpu_test(NAME front_qwen_parser_test COMMAND front_qwen_parser_test)
+  add_executable(front_mistral5_test tests/front/mistral5_test.cpp)
+  target_link_libraries(front_mistral5_test PRIVATE front warnings)
+  basalt_cpu_test(NAME front_mistral5_test COMMAND front_mistral5_test)
   foreach(_t http_test tokens_test config_test literals_test)
     add_executable(front_${_t} tests/front/${_t}.cpp)
     target_link_libraries(front_${_t} PRIVATE front warnings)

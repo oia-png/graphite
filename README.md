@@ -111,8 +111,9 @@ greedy answers differ from plain decoding on MMVQ.
   as they are, about 4.5 times the disk, and conversations are not kept as parts (no memory across conversations).
 - The benchmark scripts are not in this repository yet, and the long-context checks are synthetic facts in long text,
   not RULER or LongBench.
-- Basalt's own models (DeepSeek, GLM, Gemma, Mistral 5 Nano, Muse Glimmer and the others) run as in Basalt 0.10.0, through
-  its Python front (`--python`, with the build's `-DBASALT_PYTHON_ENV=ON`).
+- Basalt's own models (DeepSeek, GLM, Gemma, Muse Glimmer and the others) run as in Basalt 0.10.0, through its Python front
+  (`--python`, with the build's `-DBASALT_PYTHON_ENV=ON`). Mistral 5 Nano is the exception: the native server speaks its
+  chat format.
 
 ## Build and run (Windows)
 
