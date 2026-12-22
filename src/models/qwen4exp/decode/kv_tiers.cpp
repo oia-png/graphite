@@ -299,8 +299,10 @@ bool choose_own(const QsaState& st, int64_t R, const int32_t* rows, float* scrat
             err = "magnifier: the rows' settings could not be written";
             return false;
         }
-        k::qsa_block_topk(scratch, P.zsteps, R, max_blocks, best_cells, s, P.ids, stream, arch);
-        if (cudaMemcpyAsync(P.h_best.data(), P.ids, P.h_best.size() * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+        // the kernel wants a full selection's room a row and fills the width
+        k::qsa_block_topk(scratch, P.zsteps, R, max_blocks, cap, s, P.ids, stream, arch);
+        if (cudaMemcpy2DAsync(P.h_best.data(), (size_t) best_cells * 4, P.ids, (size_t) cap * 4, (size_t) best_cells * 4,
+                              (size_t) R, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
             cudaStreamSynchronize(cs) != cudaSuccess) {
             err = "magnifier: the rows' best blocks could not be read";
             return false;
