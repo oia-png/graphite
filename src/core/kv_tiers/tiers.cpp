@@ -5,6 +5,7 @@
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/kv_votes.hpp"
 #include "basalt/kernels/kvtc.hpp"
+#include "basalt/kernels/kvtc_union.hpp"
 #include "basalt/log.hpp"
 
 #include <cuda_runtime.h>
@@ -26,6 +27,8 @@ constexpr float kDecay = 0.5f;            // the share of the earlier probes' he
 constexpr float kHold = 0.0f;             // a held block's margin against a newcomer
 
 constexpr int64_t kZoneCells = 16384;          // the most cells a conversation's memory zone takes
+constexpr int64_t kUnionSlots = 2048;          // MEMORY: a layer's slots for the packed blocks a prompt chunk decodes
+constexpr int64_t kUnionList = 65536;          // the packed blocks a chunk's rows choose, listed at most
 constexpr int64_t kMinPartCells = 4096;        // a conversation shorter than this is not kept as a part
 constexpr int64_t kPartsSearched = 262144;     // the newest parts' blocks the zone searches
 constexpr uint64_t kPartsDiskBytes = 20ull << 30;   // the parts on disk at most (the oldest go first)
@@ -131,7 +134,27 @@ struct Tiers::State {
     int64_t memory_cells = 0;
     uint8_t* d_pool = nullptr;   // [packed.slots()][record]
     PackedRing packed;
-    bool readers = true;   // every layer's decode attention reads packed blocks
+    bool readers = true;          // every layer's decode attention reads packed blocks
+    bool prompt_readers = true;   // and every layer's prompt path (prompt_union)
+    int64_t union_slots = 0;      // the ring's last slots, reserved for prompt_union
+    // prompt_union's device state (kernels/kvtc_union.hpp), one set for the layers in turn
+    int32_t *d_votes = nullptr, *d_saved = nullptr, *d_ulist = nullptr, *d_ucount = nullptr, *d_uchosen = nullptr,
+            *d_uvotes = nullptr;
+    uint8_t* d_urecs = nullptr;
+    std::vector<int32_t> h_ulist, h_uvotes;
+    // what prompt_union did since the last prepare (logged there): layer chunks with packed blocks, blocks decoded,
+    // the most a chunk, chunks over the slots, host time
+    int64_t u_chunks = 0, u_blocks = 0, u_max = 0, u_over = 0;
+    double u_ms = 0;
+    void log_union() {
+        if (u_chunks == 0) return;
+        basalt::log::info("basalt", "K/V memory: the prompt path read %lld packed blocks in %lld layer chunks (at most "
+                          "%lld a chunk; %lld chunks chose again past the %lld slots), %.0f ms",
+                          (long long) u_blocks, (long long) u_chunks, (long long) u_max, (long long) u_over,
+                          (long long) union_slots, u_ms);
+        u_chunks = u_blocks = u_max = u_over = 0;
+        u_ms = 0;
+    }
     bool shown = false;    // the tables show the packed blocks (decode) or hide them (prompts)
     // --exp kv_refocus=N: while the model answers, every N windows the blocks its rows chose become the magnifier's
     // next votes, and at most refocus_max blocks a layer come back exact (decode sees the packed blocks, so its own
@@ -202,6 +225,8 @@ Tiers::State::~State() {
     for (auto& L : layers)
         if (L) cudaFree(L->d_votes);
     if (h_votes) cudaFreeHost(h_votes);
+    for (int32_t* p : {d_votes, d_saved, d_ulist, d_ucount, d_uchosen, d_uvotes}) cudaFree(p);
+    cudaFree(d_urecs);
 }
 
 // Every buffer is allocated while the layers are built: an allocation later (a device or page-locked one) may wait for
@@ -751,7 +776,9 @@ void Tiers::configure(const Config& c) {
     a.magnifier = std::max<int64_t>(c.magnifier_cells, 0) / a.page;
     a.codec_path = c.codec == "none" ? std::string() : c.codec;
     a.memory_cells = a.codec_path.empty() ? 0 : std::max<int64_t>(c.memory_cells, 0);
-    a.ring = (a.window + kMarginCells) / a.page + a.magnifier + (a.codec_path.empty() ? 0 : kZoneCells / a.page);
+    a.union_slots = a.memory_cells > 0 ? kUnionSlots : 0;
+    a.ring = (a.window + kMarginCells) / a.page + a.magnifier + (a.codec_path.empty() ? 0 : kZoneCells / a.page) +
+             a.union_slots;
     std::error_code ec;
     std::filesystem::path d = c.dir.empty() ? std::filesystem::temp_directory_path(ec) / "basalt-kv-archive"
                                             : std::filesystem::path(c.dir);
@@ -759,13 +786,17 @@ void Tiers::configure(const Config& c) {
     a.dir = d.string();
     remove_stale_live_files(a.dir);   // the live files of runs that ended without their exit
     basalt::log::info("basalt", "K/V archive: %lld cells per layer in VRAM (ring of %lld slots: window %lld, magnifier "
-                      "%lld blocks), the rest in %s%s", (long long) (a.ring * a.page), (long long) a.ring,
-                      (long long) a.window, (long long) a.magnifier, a.dir.c_str(),
+                      "%lld blocks, %lld for the packed blocks a prompt chunk reads), the rest in %s%s",
+                      (long long) (a.ring * a.page), (long long) a.ring, (long long) a.window, (long long) a.magnifier,
+                      (long long) a.union_slots, a.dir.c_str(),
                       a.codec_path.empty() ? " as exact records" : (", coded with " + a.codec_path).c_str());
 }
 
 bool Tiers::on() const { return s_->window > 0; }
 int64_t Tiers::ring_slots() const { return s_->ring; }
+int64_t Tiers::ring_blocks() const { return s_->ring - s_->union_slots; }
+int64_t Tiers::union_slots() const { return s_->union_slots; }
+bool Tiers::prompt_reads_packed() const { return s_->d_pool != nullptr && s_->prompt_readers; }
 int64_t Tiers::read_chunk_max() const { return kMarginCells; }
 bool Tiers::read_group_fits(int64_t chunk, int64_t group) const {
     return chunk <= kMarginCells && (group - 1) * chunk <= s_->window;
@@ -828,6 +859,19 @@ int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
                 return -1;
             }
             a.packed.init(spec.blocks, slots);
+            // prompt_union's state: votes and saved entries a block, the listed and chosen blocks, their records
+            const size_t nb = (size_t) spec.blocks * 4;
+            if (cudaMalloc((void**) &a.d_votes, nb) != cudaSuccess || cudaMalloc((void**) &a.d_saved, nb) != cudaSuccess ||
+                cudaMalloc((void**) &a.d_ulist, (size_t) kUnionList * 4) != cudaSuccess ||
+                cudaMalloc((void**) &a.d_uvotes, (size_t) kUnionList * 4) != cudaSuccess ||
+                cudaMalloc((void**) &a.d_ucount, 16) != cudaSuccess ||
+                cudaMalloc((void**) &a.d_uchosen, (size_t) kUnionSlots * 4) != cudaSuccess ||
+                cudaMalloc((void**) &a.d_urecs, (size_t) (kUnionSlots * a.codec.record_bytes())) != cudaSuccess ||
+                cudaMemset(a.d_votes, 0, nb) != cudaSuccess || cudaMemset(a.d_ucount, 0, 16) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "K/V memory: no room for the prompt path's decoding of packed blocks";
+                return -1;
+            }
             if (!a.codec.prepare_reading(err)) return -1;
             // the rate: the calibration's bits a K or V value (one record holds both tables of every layer)
             const basalt::kernels::KvtcTables& t = a.codec.tables();
@@ -892,8 +936,9 @@ int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
     L->sin_tab = spec.sin_tab;
     L->n_rot = spec.n_rot;
     L->rope_base = spec.rope_base;
-    L->ring.init(spec.blocks, a.ring);
+    L->ring.init(spec.blocks, a.ring, a.union_slots);
     a.readers = a.readers && spec.packed;
+    a.prompt_readers = a.prompt_readers && spec.prompt_packed;
     if (a.d_pool != nullptr && !spec.packed) {
         err = "K/V memory: --memory needs every attention layer to read packed blocks in decode; this one does not";
         return -1;
@@ -941,6 +986,7 @@ bool Tiers::prepare(const std::vector<int>& layers, int64_t lo, int64_t hi, cons
     const auto t0 = std::chrono::steady_clock::now();
     const std::vector<Layer*> Ls = a.of(layers);
     if (Ls.empty()) return true;
+    a.log_union();
     if (a.coded && (Ls.size() != a.order.size() || (int) a.order.size() != a.codec.layers())) {
         err = "K/V archive: the codec's " + std::to_string(a.codec.layers()) + " layers are not this sequence's " +
               std::to_string(Ls.size());
@@ -960,7 +1006,8 @@ bool Tiers::prepare(const std::vector<int>& layers, int64_t lo, int64_t hi, cons
         for (Layer* L : Ls)
             for (int64_t b = std::max(top_r, a.arch_hi); b < old_hi; ++b) L->ring.give_up(b);
     }
-    if (!a.show_packed(false, drain, err)) return false;   // the prompt path reads no packed block
+    // the prompt path reads packed blocks where every layer's calls prompt_union, else they are hidden from it
+    if (!a.show_packed(a.prompt_readers, drain, err)) return false;
     if (lo == 0) {
         for (Layer* L : Ls) L->ring.reset();
         a.packed.reset();
@@ -1029,12 +1076,95 @@ bool Tiers::rewind_window(const std::vector<int>& layers, int64_t lo, int64_t hi
     return a.show_packed(true, drain, err);   // prepare() hid them for a prompt; decode reads them
 }
 
+bool Tiers::prompt_union(int layer, const int32_t* ids, const int32_t* steps, int64_t rows, int64_t cap,
+                         int step_stride, int width_at, int nkv_at, int64_t slots, void* stream, bool& reselect,
+                         std::string& err) {
+    namespace k = basalt::kernels;
+    State& a = *s_;
+    reselect = false;
+    Layer* L = a.at(layer);
+    if (L == nullptr || a.d_pool == nullptr || !a.shown || rows <= 0) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    const cudaStream_t cs = (cudaStream_t) stream;
+    int32_t* table = L->table.device();
+    k::kvtc_union_votes(table, (int) a.page, ids, steps, rows, cap, step_stride, width_at, nkv_at, a.d_votes, a.d_saved,
+                        a.d_ulist, kUnionList, a.d_ucount, cs);
+    int32_t count = 0;
+    if (cudaMemcpyAsync(&count, a.d_ucount, 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+        cudaStreamSynchronize(cs) != cudaSuccess) {
+        err = std::string("K/V memory: counting a chunk's packed blocks failed: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (count == 0) return true;
+    // the blocks to decode: all of them when the slots hold them, else the most chosen of those listed
+    slots = std::min(std::max<int64_t>(slots, 0), a.union_slots);
+    const int64_t listed = std::min<int64_t>(count, kUnionList);
+    a.h_ulist.resize((size_t) listed);
+    if (cudaMemcpyAsync(a.h_ulist.data(), a.d_ulist, (size_t) listed * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
+        err = "K/V memory: reading a chunk's packed blocks failed";
+        return false;
+    }
+    std::vector<int32_t> chosen = a.h_ulist;
+    if (count > slots) {
+        a.h_uvotes.resize((size_t) listed);
+        k::kvtc_union_votes_of(a.d_votes, a.d_ulist, listed, a.d_uvotes, cs);
+        if (cudaMemcpyAsync(a.h_uvotes.data(), a.d_uvotes, (size_t) listed * 4, cudaMemcpyDeviceToHost, cs) !=
+                cudaSuccess ||
+            cudaStreamSynchronize(cs) != cudaSuccess) {
+            err = "K/V memory: reading a chunk's packed blocks failed";
+            return false;
+        }
+        std::vector<int32_t> order((size_t) listed);
+        for (int64_t i = 0; i < listed; ++i) order[(size_t) i] = (int32_t) i;
+        std::stable_sort(order.begin(), order.end(), [&](int32_t x, int32_t y) {
+            return a.h_uvotes[(size_t) x] > a.h_uvotes[(size_t) y];
+        });
+        chosen.clear();
+        for (int64_t i = 0; i < slots; ++i) chosen.push_back(a.h_ulist[(size_t) order[(size_t) i]]);
+        std::sort(chosen.begin(), chosen.end());
+        reselect = true;
+    } else if (cudaStreamSynchronize(cs) != cudaSuccess) {
+        err = "K/V memory: reading a chunk's packed blocks failed";
+        return false;
+    }
+    const int64_t n = (int64_t) chosen.size(), first = ring_blocks();
+    if (n > 0) {
+        // their records from the pool, decoded into the layer's reserved slots as the magnifier restores a block
+        std::vector<int32_t> phys((size_t) n);
+        for (int64_t i = 0; i < n; ++i) phys[(size_t) i] = (int32_t) (first + i);
+        if (cudaMemcpyAsync(a.d_uchosen, chosen.data(), (size_t) n * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+            err = "K/V memory: copying a chunk's packed blocks failed";
+            return false;
+        }
+        k::kvtc_union_gather(a.d_pool, a.codec.record_bytes(), a.d_saved, a.d_uchosen, n, a.d_urecs, cs);
+        if (!a.codec.decompress_device(a.pools_of(0), a.pools_of(1), L->index, chosen.data(), phys.data(), n,
+                                       L->cos_tab, L->sin_tab, a.d_urecs, cs, err))
+            return false;
+        k::kvtc_union_point(table, a.d_uchosen, n, first, (int64_t) L->pages.mul, cs);
+    }
+    if (reselect) k::kvtc_union_hide(table, L->blocks, a.d_votes, a.d_saved, cs);
+    ++a.u_chunks;
+    a.u_blocks += n;
+    a.u_max = std::max<int64_t>(a.u_max, count);
+    a.u_over += reselect ? 1 : 0;
+    a.u_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+void Tiers::prompt_union_end(int layer, void* stream) {
+    State& a = *s_;
+    Layer* L = a.at(layer);
+    if (L == nullptr || a.d_pool == nullptr) return;
+    basalt::kernels::kvtc_union_restore(L->table.device(), L->blocks, a.d_votes, a.d_saved, a.d_ucount, stream);
+}
+
 bool Tiers::ensure(const std::vector<int>& layers, int64_t hi, const Drain& drain, std::string& err) {
     State& a = *s_;
     if (!on() || hi > a.end + 4096) return true;
     const std::vector<Layer*> Ls = a.of(layers);
     if (Ls.empty()) return true;
     const bool first = !a.shown;
+    a.log_union();   // the prompt read before this decode
     if (!a.show_packed(true, drain, err)) return false;   // decode reads the packed blocks
     if (a.refocus_every > 0 && a.shown) {
         if (first) {

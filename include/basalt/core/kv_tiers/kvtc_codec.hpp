@@ -48,6 +48,11 @@ public:
                     const int32_t* blocks, const int32_t* phys, int64_t n, const float* cos_tab, const float* sin_tab,
                     const uint8_t* in, void* stream, std::string& err);
 
+    /// The same from records already on the card (in [n][record_bytes], device); blocks and phys on the host.
+    bool decompress_device(const basalt::kernels::KvtcPools& kp, const basalt::kernels::KvtcPools& vp, int layer,
+                           const int32_t* blocks, const int32_t* phys, int64_t n, const float* cos_tab,
+                           const float* sin_tab, const uint8_t* in, void* stream, std::string& err);
+
     /// The tables decode attention reads records in place with (kernels/kvtc_attn.hpp): each component's bit offset and
     /// the value basis and mean through each head's Hadamard, made on the card once (while the layers are built).
     bool prepare_reading(std::string& err);
@@ -77,6 +82,9 @@ private:
         basalt::kernels::KvtcQuant quant() const;
     };
     void release();
+    bool decode(const basalt::kernels::KvtcPools& kp, const basalt::kernels::KvtcPools& vp, int layer, const int32_t* blocks,
+                const int32_t* phys, int64_t n, const float* cos_tab, const float* sin_tab, const uint8_t* in,
+                bool on_device, void* stream, std::string& err);
     bool measure_batch(const basalt::kernels::KvtcPools& kp, const basalt::kernels::KvtcPools& vp, int64_t m,
                        const float* cos_tab, const float* sin_tab, void* stream);
     Table t_[2];

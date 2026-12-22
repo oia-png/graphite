@@ -196,6 +196,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                 m.steps_host.data(), m.sel_scores, m.sel_batch, m.max_blocks, m.cap, s, m.cs, err))
         return false;
     tick(3);
+    // the chunk's selection (made again below when the MEMORY mode hides packed blocks it cannot decode)
+    const auto select_all = [&]() -> bool {
     for (int64_t t0 = 0; t0 < T; t0 += sel_win) {
         const int64_t nb = std::min(sel_win, T - t0);
         const int32_t* steps0 = m.steps_dev + t0 * basalt::kernels::kStepCount;
@@ -269,6 +271,26 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                       (long long) m.max_blocks);
             }
         }
+    }
+    return true;
+    };
+    if (!select_all()) return false;
+    // the MEMORY mode: the packed blocks the rows chose are decoded into the layer's reserved slots for this chunk, so
+    // the prompt kernels below never meet a packed entry; past the slots the rest are hidden and the selection is made
+    // again (the entries go back after the attention)
+    struct UnionEnd {   // on every way out of the layer, failures too
+        const core::QsaState* st = nullptr;
+        void* cs = nullptr;
+        ~UnionEnd() {
+            if (st != nullptr) core::qsa_tiers::prompt_union_end(*st, cs);
+        }
+    } union_end;
+    if (st.tier_layer >= 0 && core::qsa_tiers::prompt_reads_packed()) {
+        union_end.st = &st;
+        union_end.cs = (void*) m.cs;
+        bool reselect = false;
+        if (!core::qsa_tiers::prompt_union(st, m.sel_ids, m.steps_dev, T, m.cap, m.cs, reselect, err)) return false;
+        if (reselect && !select_all()) return false;
     }
     // debugging aid: BASALT_QSA_DUMP=path appends each chunk's selection (qsa layer, p0, T, cap, then T x cap ids) for a
     // comparison against another implementation's selected cells

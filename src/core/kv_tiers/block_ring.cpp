@@ -19,9 +19,10 @@ int32_t pop_lowest(std::vector<int32_t>& h) {
 }
 }  // namespace
 
-void BlockRing::init(int64_t blocks, int64_t pages) {
+void BlockRing::init(int64_t blocks, int64_t pages, int64_t reserved) {
     page_of_.assign((size_t) std::max<int64_t>(blocks, 0), -1);
     block_on_.assign((size_t) std::max<int64_t>(pages, 0), -1);
+    reserved_ = std::min(std::max<int64_t>(reserved, 0), std::max<int64_t>(pages, 0));
     reset();
     mark_clean();
 }
@@ -30,12 +31,12 @@ void BlockRing::reset() {
     std::fill(page_of_.begin(), page_of_.end(), -1);
     std::fill(block_on_.begin(), block_on_.end(), -1);
     free_.clear();
-    const int64_t n = std::min(pages(), blocks());
+    const int64_t n = std::min(usable(), blocks());
     for (int64_t i = 0; i < n; ++i) {
         page_of_[(size_t) i] = (int32_t) i;
         block_on_[(size_t) i] = (int32_t) i;
     }
-    for (int64_t p = n; p < pages(); ++p) push_free(free_, (int32_t) p);   // page n is taken first
+    for (int64_t p = n; p < usable(); ++p) push_free(free_, (int32_t) p);   // page n is taken first
     dirty_lo_ = 0;
     dirty_hi_ = blocks() - 1;
 }
@@ -124,8 +125,10 @@ bool BlockRing::consistent() const {
         if (p >= (int32_t) block_on_.size() || block_on_[(size_t) p] != (int32_t) b || seen[(size_t) p]) return false;
         seen[(size_t) p] = 1;
     }
-    for (uint8_t s : seen)
-        if (!s) return false;   // a page neither free nor held: lost
+    for (int64_t p = 0; p < usable(); ++p)
+        if (!seen[(size_t) p]) return false;   // a page neither free nor held: lost
+    for (int64_t p = usable(); p < pages(); ++p)
+        if (seen[(size_t) p]) return false;    // a reserved page in use
     return true;
 }
 

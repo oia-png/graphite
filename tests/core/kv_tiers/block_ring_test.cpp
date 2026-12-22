@@ -113,6 +113,21 @@ void follow_up_stays_backed() {
     CHECK(r.consistent());
 }
 
+// The last pages of a ring can be reserved: no block holds them and none is handed out.
+void reserved_pages() {
+    BlockRing r;
+    r.init(40, 12, 4);
+    CHECK(r.usable() == 8 && r.free_pages() == 0);
+    for (int64_t b = 0; b < 8; ++b) CHECK(r.page_of(b) == b);
+    CHECK(!r.resident(8) && r.consistent());
+    for (int64_t b = 0; b < 8; ++b) r.give_up(b);
+    const std::vector<int32_t> all = r.pop_free(20);
+    CHECK(all.size() == 8);
+    for (int32_t p : all) CHECK(p < 8);
+    r.put_back(all);
+    CHECK(r.consistent());
+}
+
 void random_run_keeps_every_page() {
     BlockRing r;
     r.init(500, 64);
@@ -157,6 +172,7 @@ int main() {
     coldest_order();
     failed_read_gives_pages_back();
     follow_up_stays_backed();
+    reserved_pages();
     random_run_keeps_every_page();
     if (failures) {
         std::fprintf(stderr, "block_ring_test: %d failures\n", failures);

@@ -165,6 +165,10 @@ Built:
   with no table and the same blocks masked on the host (scores bitwise, hidden `-inf`, top-k ids bitwise, no cell of a
   hidden block). `kvtc_nvfp4_parity`: the codec's pages against `kv_append_q4` / `kv_gather_q4_step` with `fp4` (writer
   byte for byte, reader exact), RoPE off and on, a round trip through an identity basis.
+  `kv_tiers_group_test` (a layered group past the window refused before anything is archived; a rewind inside the
+  window), `kv_tiers_union_test` (the MEMORY mode's prompt path: a chunk's packed blocks decoded into the reserved
+  slots byte for byte as `Codec::decompress` decodes them, every entry back after; past the slots the most chosen
+  decoded and the rest hidden).
 
 Step 3: GQA decode, decode MMA, window and prompt (f16, i8) with blocks exact by identity, exact in a ring slot, packed,
 hidden and host, at head widths 64, 128 and 256; the packed form against a CPU reference over the decoded pages

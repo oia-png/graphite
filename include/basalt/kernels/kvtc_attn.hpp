@@ -62,6 +62,7 @@ struct KvtcAttnScratch {
     float* lsum = nullptr;             ///< [rows][16]
     float* z = nullptr;                ///< [rows][16][kept_pad V]
     uint64_t* pbit = nullptr;          ///< [rows][cap]: each listed cell's first bit in the pool (all ones: dropped)
+    float* tmax = nullptr;             ///< [rows][2][cap / 256 rounded up][8]: the logits' maximum of each 256 cells
 };
 
 /// The union holds every row's blocks (a selection of `cap` cells names at most cap / 4 + 1 blocks of 4), so no cell is
