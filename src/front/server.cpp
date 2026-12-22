@@ -1470,7 +1470,11 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
     load_ = Load::Loading;
     loader_ = std::thread([this] {
         std::string e;
-        const bool ok = load_engine(e);
+        bool ok;
+        {   // whole, as any load: a control that asked the engine meanwhile could take the start's lines from it
+            std::lock_guard<std::shared_mutex> g(gen_mu_);
+            ok = load_engine(e);
+        }
         {
             std::lock_guard<std::mutex> lk(life_mu_);
             load_ = ok ? Load::Loaded : Load::Failed;
@@ -1673,6 +1677,13 @@ bool Front::control_route(const std::string& path, const Json& body, http::Respo
         return true;
     }
     if (path == "/v1/trace") {   // a flight recorder dump (--trace-ring): TRACE -> TRACE path=<file> | TRACE ERR <why>
+        std::shared_lock<std::shared_mutex> g(gen_mu_, std::try_to_lock);   // beside requests, not while the engine starts or ends
+        if (!g.owns_lock()) {
+            Json out = Json::object();
+            out["status"] = "busy";
+            json_reply(res, 409, out);
+            return true;
+        }
         std::string reply, err;
         if (!engine_.command("TRACE", {"TRACE"}, reply, err, 15.0)) {
             error_reply(res, 503, err, "server_error");

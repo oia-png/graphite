@@ -204,6 +204,42 @@ void asleep(const Running& front, const Script& script) {
     check(a.status == 200 && front.ask(chat("\"a\"")).status == 200, "is started again by the wake", statuses(a));
 }
 
+// the controls that ask the engine, while it starts, answers one of them or ends
+void controls(const basalt::test::Scratch& dir, const std::string& pack, const std::string& engine, const Script& script) {
+    const auto slow = [&](const std::string& line) { script.set(R"("reply":"hello<|im_end|>","slow":")" + line + "\""); };
+    const auto seen = [&](const std::string& mark) {   // the engine has taken this line
+        std::string got;
+        for (int i = 0; i < 200 && !has(got, mark); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            got += script.taken();
+        }
+        return has(got, mark);
+    };
+    const auto busy = [](const Answer& a) { return a.status == 409 && has(a.body, "\"busy\""); };
+    script.taken();
+    slow("start");
+    const Running front(with_engine(dir, pack, engine));
+    const auto post = [&](const std::string& path) { return front.ask(request("POST", path, "{}")); };
+    check(seen("a terminal of its own"), "the engine starts");
+    const Answer t1 = post("/v1/trace"), v = post("/v1/vram");
+    check(busy(t1) && busy(v), "while the engine starts, a trace and the VRAM reserve are refused", statuses(t1) + " " + statuses(v));
+    check(post("/load").status == 200, "and the start is not disturbed");
+    slow("TRACE");
+    Client trace(front.port());
+    trace.send(request("POST", "/v1/trace", "{}"));
+    check(seen("TRACE"), "a trace is asked for");
+    const Answer held = post("/unload"), t2 = trace.answer();
+    check(held.status == 409, "the engine is not unloaded under it", statuses(held));
+    check(has(t2.body, "the recorder is off"), "and answers it", statuses(t2));
+    slow("QUIT");
+    Client unload(front.port());
+    unload.send(request("POST", "/unload", "{}"));
+    check(seen("QUIT"), "an unload begins");
+    const Answer t3 = post("/v1/trace"), u = unload.answer();
+    check(busy(t3), "while the engine ends, a trace is refused", statuses(t3));
+    check(u.status == 200 && has(u.body, "unloaded"), "and the engine ends", statuses(u));
+}
+
 void queued(const Running& front, const Script& script) {
     const auto waiting = [&] {
         Json s;
@@ -373,6 +409,7 @@ int main(int argc, char** argv) {
             queued(front, script);
             unread_parts(front);
         }
+        controls(dir, pack, engine, script);
         too_long(dir, pack, engine, script);
         image_files(dir, engine, script, temp);
     }

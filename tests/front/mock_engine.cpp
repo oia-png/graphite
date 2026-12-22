@@ -7,8 +7,9 @@
 // a request's first pass writes `reply`, a pass that continues a reply (key reply=N) writes `continue`, a token every
 // `ms` milliseconds; special tokens in the texts (<think>, <|im_end|>, ...) are written as the special tokens. With
 // "kv_room": TEXT a request whose text holds TEXT is refused for the KV pool's room; with "dies_asleep": true the engine ends once it sleeps;
-// "image_bytes": N is the size of an encoded image (ENC); with "record": FILE each line taken from stdin, with a
-// request's text, is added to FILE, after one that says whether the engine has a terminal of its own.
+// "image_bytes": N is the size of an encoded image (ENC); "slow": LINE makes the engine take 2 s over that command (or its "start"); with
+// "record": FILE each line taken from stdin, with a request's text, is added to FILE, after one that says whether the engine has a
+// terminal of its own.
 #include "basalt/front/json.hpp"
 #include "basalt/front/tokens.hpp"
 #include "basalt/platform/process.hpp"
@@ -120,6 +121,7 @@ int main(int argc, char** argv) {
     const int64_t context = script.get_int("context", 4096);
     if (const std::string record = script.get_string("record"); !record.empty())
         std::ofstream(record, std::ios::binary | std::ios::app) << (own_terminal() ? "a terminal of its own\n" : "the server's terminal\n");
+    if (script.get_string("slow") == "start") std::this_thread::sleep_for(std::chrono::seconds(2));
     std::vector<int32_t> eos;
     for (const char* t : {"<|im_end|>", "<|eot_id|>", "<|endoftext|>"}) {
         std::vector<int32_t> ids;
@@ -178,6 +180,7 @@ int main(int argc, char** argv) {
         load_script(script);   // a test may change the script between requests
         if (const std::string record = script.get_string("record"); !record.empty())
             std::ofstream(record, std::ios::binary | std::ios::app) << line << "\n";
+        if (f[0] == script.get_string("slow")) std::this_thread::sleep_for(std::chrono::seconds(2));
         if (f[0] == "QUIT") break;
         if (f[0] == "STATS") continue;
         if (f[0] == "VRAM" || f[0] == "SLEEP" || f[0] == "WAKE") {   // the controls between requests: a VRAM line
