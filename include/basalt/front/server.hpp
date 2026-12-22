@@ -128,13 +128,16 @@ private:
         double used = 0;
     };
     struct LaneHold;
-    int take_lane(const std::string& text);
+    // the lane, or -1 when `waiting` said the request's client is gone: asked every half second in the queue, and once
+    // more before the lane is given
+    int take_lane(const std::string& text, const std::function<bool()>& waiting);
     void give_lane(int lane);
     void size_lanes();   // after a load: a lane per batch slot of the engine
     std::mutex lane_mu_;
     std::condition_variable lane_cv_;
     std::vector<Lane> lanes_;
-    uint64_t lane_tickets_ = 0, lane_turn_ = 0;
+    uint64_t lane_tickets_ = 0;      // given out so far
+    std::set<uint64_t> lane_queue_;   // those of the requests that wait, the next one first
     std::mutex life_mu_;
     std::condition_variable life_cv_;
     Load load_ = Load::Unloaded;

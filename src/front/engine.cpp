@@ -260,7 +260,19 @@ bool Engine::generate(const GenRequest& r, const std::function<bool(const GenEve
         return false;
     }
     // the control stream is one request's at a time: a solo run's whole, a slot's admission (the slots then run beside)
-    std::unique_lock<std::mutex> ctl(ctl_mu_);
+    std::unique_lock<std::timed_mutex> ctl(ctl_mu_, std::defer_lock);
+    const auto take_control = [&] {   // false: the caller gave the request up while it waited
+        const auto wait = std::chrono::milliseconds((int64_t) (beat_s * 1000));
+        while (!ctl.try_lock_for(wait)) {
+            GenEvent e;
+            e.kind = GenEvent::Kind::Heartbeat;
+            if (on_event(e)) continue;
+            err = "the request was cancelled while it waited for the engine";
+            return false;
+        }
+        return true;
+    };
+    if (!take_control()) return false;
     for (bool admitted = false; !admitted;) {
         {   // lines left from an earlier request (a drained one) are not this one's
             std::lock_guard<std::mutex> lk(mu_);
@@ -282,8 +294,12 @@ bool Engine::generate(const GenRequest& r, const std::function<bool(const GenEve
         // a heartbeat every beat_s whatever the engine says (the caller checks its client there, as the Python front's
         // watcher does), not only after a quiet spell: during a long prompt read the engine talks twice a second
         const auto heartbeat = [&]() {
-            if (stopped || std::chrono::duration<double>(Clock::now() - beat).count() < beat_s) return;
+            if (std::chrono::duration<double>(Clock::now() - beat).count() < beat_s) return;
             beat = Clock::now();
+            if (stopped) {   // again: the engine drops a STOP that came before it took the request up
+                send_line("STOP\n");
+                return;
+            }
             GenEvent e;
             e.kind = GenEvent::Kind::Heartbeat;
             if (!on_event(e)) stop();
@@ -391,7 +407,7 @@ bool Engine::generate(const GenRequest& r, const std::function<bool(const GenEve
                 return false;
             }
             lk.unlock();
-            ctl.lock();
+            if (!take_control()) return false;
         }
     }
     ctl.unlock();
@@ -482,7 +498,7 @@ bool Engine::command(const std::string& line, const std::vector<std::string>& re
         err = "the engine is not running";
         return false;
     }
-    std::lock_guard<std::mutex> ctl(ctl_mu_);   // its reply comes on the control stream
+    std::lock_guard<std::timed_mutex> ctl(ctl_mu_);   // its reply comes on the control stream
     {
         std::lock_guard<std::mutex> lk(mu_);
         lines_.clear();
@@ -527,7 +543,7 @@ bool Engine::encode_images(const std::vector<std::pair<std::string, std::string>
         err = "the engine is not running";
         return false;
     }
-    std::lock_guard<std::mutex> ctl(ctl_mu_);   // its replies come on the control stream
+    std::lock_guard<std::timed_mutex> ctl(ctl_mu_);   // its replies come on the control stream
     {
         std::lock_guard<std::mutex> lk(mu_);
         lines_.clear();

@@ -73,8 +73,9 @@ public:
     Json info() const;   // a copy: a load writes it while the status routes read it
     std::vector<int32_t> eos_ids() const;
 
-    /// Runs one solo request: `on_event` gets each event (a heartbeat every `beat_s` seconds of quiet); returning
-    /// false stops the request (STOP, then the lines up to DONE are drained). False with `err` on ERR, a dead engine
+    /// Runs one solo request: `on_event` gets each event (a heartbeat every `beat_s` seconds of quiet, also while the
+    /// request waits for the control stream or for room); returning false stops the request (STOP, then the lines up to
+    /// DONE are drained). False with `err` on ERR, a dead engine
     /// or silence; `err_request` tells a client's fault (the prompt does not fit) from an engine failure.
     /// `slot` >= 0 runs it in that batch slot (the caller owns the slot until this returns); the events and the figures
     /// are a solo run's. Requests in different slots run at once.
@@ -112,7 +113,7 @@ private:
     std::deque<std::string> lines_;                 // the control stream (solo replies, admissions, ENC, ...)
     std::vector<std::deque<std::string>> slot_lines_;   // each batch slot's BT/BP/BDONE lines
     uint64_t slot_ends_ = 0;                        // BDONE lines so far (a request told BWAIT waits for the next)
-    std::mutex ctl_mu_;                             // one reader of the control stream at a time
+    std::timed_mutex ctl_mu_;                       // one reader of the control stream at a time
     bool eof_ = false;
     int64_t context_ = 0;
     bool can_stop_ = false;

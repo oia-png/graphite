@@ -53,6 +53,15 @@ struct KeepAlive {
     bool due(double s = 10.0) const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count() >= s; }
 };
 
+// a request that waits for the engine: false once its client is gone. A stream that waits long is opened and gets a
+// comment now and then, so that its client does not give it up (serve/handler.py _take_turn)
+bool still_waiting(http::Response& res, bool stream, const http::Headers& head, KeepAlive& ka) {
+    if (res.client_gone()) return false;
+    if (!stream || !ka.due()) return true;
+    ka.wrote();
+    return (res.streaming() || res.sse_begin(head)) && res.sse_comment("keep-alive");
+}
+
 // the engine ended a request itself (DONE error or room): an error, as serve/service.py raises it
 const char* engine_end_error(const std::string& finish) {
     if (finish == "room")
@@ -1754,26 +1763,37 @@ namespace {
 constexpr size_t kSharedHeadMin = 4096;
 }  // namespace
 
-// a request's lane and its shared hold of the engine, given back at its end
+// a request's lane and its shared hold of the engine, given back at its end; no lane (`gone`) for one whose client left
+// the queue
 struct Front::LaneHold {
     Front& f;
     std::shared_lock<std::shared_mutex> g;
     int id;
-    LaneHold(Front& front, const std::string& text) : f(front), g(front.gen_mu_), id(front.take_lane(text)) {}
+    LaneHold(Front& front, const std::string& text, const std::function<bool()>& waiting)
+        : f(front), g(front.gen_mu_), id(front.take_lane(text, waiting)) {}
     ~LaneHold() { f.give_lane(id); }
+    bool gone() const { return id < 0; }
     LaneHold(const LaneHold&) = delete;
     LaneHold& operator=(const LaneHold&) = delete;
 };
 
-int Front::take_lane(const std::string& text) {
+int Front::take_lane(const std::string& text, const std::function<bool()>& waiting) {
     std::unique_lock<std::mutex> lk(lane_mu_);
     const uint64_t ticket = lane_tickets_++;
-    lane_cv_.wait(lk, [&] {
-        if (ticket != lane_turn_) return false;
-        for (const Lane& l : lanes_)
-            if (!l.busy) return true;
-        return false;
-    });
+    lane_queue_.insert(ticket);
+    const auto my_turn = [&] {
+        return *lane_queue_.begin() == ticket && std::any_of(lanes_.begin(), lanes_.end(), [](const Lane& l) { return !l.busy; });
+    };
+    for (bool here = false; !here || !my_turn();) {
+        lane_cv_.wait_for(lk, std::chrono::milliseconds(500), my_turn);
+        lk.unlock();   // the client is asked over its socket
+        here = waiting();
+        lk.lock();
+        if (here) continue;
+        lane_queue_.erase(ticket);
+        lane_cv_.notify_all();
+        return -1;
+    }
     // The lane (batch slot) whose K/V the prompt goes on from, as the Python front picks a slot (serve/engine/process.py
     // pick_slot): the conversation it continues (the lane's last prompt is a start of it, the longest such); else the one
     // it shares a long start with (a system prompt with tools: the engine reads from where they part); else an empty
@@ -1800,7 +1820,7 @@ int Front::take_lane(const std::string& text) {
     l.busy = true;
     l.text = text;
     l.used = now_f();
-    ++lane_turn_;
+    lane_queue_.erase(ticket);
     lane_cv_.notify_all();
     return best;
 }
@@ -1951,7 +1971,7 @@ Json Front::status_json() {
         std::lock_guard<std::mutex> lk(lane_mu_);
         s["concurrency"]["serving"] = (int64_t) std::max<size_t>(1, lanes_.size());
         s["concurrency"]["requested"] = (int64_t) std::max<size_t>(1, lanes_.size());
-        s["concurrency"]["queued"] = (int64_t) (lane_tickets_ - lane_turn_);
+        s["concurrency"]["queued"] = (int64_t) lane_queue_.size();
     }
     Json dialects = Json::array();
     dialects.push_back("/v1/chat/completions");
@@ -2197,17 +2217,27 @@ void Front::completions(const http::Request& req, http::Response& res, const Jso
         c["choices"].push_back(ch);
         return c;
     };
-    LaneHold lane(*this, g.text);
-    if (!engine_.alive()) return error_reply(res, 503, "the engine stopped; the next request loads it again", "server_error");
+    KeepAlive ka;
+    LaneHold lane(*this, g.text, [&] { return still_waiting(res, stream, {}, ka); });
+    if (lane.gone()) return;
+    const auto fail = [&](int status, const std::string& message, const char* type) {
+        if (!res.streaming()) return error_reply(res, status, message, type);
+        Json e = Json::object();
+        e["error"] = Json::object();
+        e["error"]["message"] = message;
+        e["error"]["type"] = type;
+        res.sse_data(e.dump());
+        res.sse_data("[DONE]");
+    };
+    if (!engine_.alive()) return fail(503, "the engine stopped; the next request loads it again", "server_error");
     begin_live(lane.id, "completions", want);
     Json live_t;
     const auto live_end = [&] { end_live(lane.id, live_t); };
     ScopeExit<decltype(live_end)> live_guard{live_end};
-    if (stream && !res.sse_begin()) return;
+    if (stream && !res.streaming() && !res.sse_begin()) return;
     GenDone done;
     std::string err;
     bool err_request = false;
-    KeepAlive ka;
     bool eos = false;
     const bool ok = run_gen(lane.id, g, [&](const GenEvent& e) {
         if (e.kind == GenEvent::Kind::Counted) prompt_tokens = e.a;
@@ -2243,19 +2273,9 @@ void Front::completions(const http::Request& req, http::Response& res, const Jso
         }
         return true;
     }, done, err, err_request);
-    if (ok && !client_gone && engine_end_error(done.finish)) err = engine_end_error(done.finish);
-    if (!ok || (!client_gone && engine_end_error(done.finish))) {
-        if (stream) {
-            Json e = Json::object();
-            e["error"] = Json::object();
-            e["error"]["message"] = err;
-            res.sse_data(e.dump());
-            res.sse_data("[DONE]");
-            return;
-        }
-        return error_reply(res, err_request ? 400 : 500, err, err_request ? "invalid_request_error" : "server_error");
-    }
     if (client_gone) return;
+    if (ok && engine_end_error(done.finish)) err = engine_end_error(done.finish);
+    if (!ok || engine_end_error(done.finish)) return fail(err_request ? 400 : 500, err, err_request ? "invalid_request_error" : "server_error");
     if (!stopped_by_text && (finish != "stop" || eos)) {   // the run's own end, or its end token: what is held is text
         std::string rest = detok.flush() + stops.flush();
         if (stream && !rest.empty()) res.sse_data(chunk(rest, nullptr).dump());
@@ -2304,6 +2324,7 @@ struct Front::ChatJob {
 };
 
 struct Front::ChatSink {
+    std::function<bool()> waiting;                        // asked now and then until the reply starts; false: the client is gone
     std::function<bool(int64_t)> begin;                   // the reply starts, the prompt counted (a stream's head); false: the client is gone
     std::function<void(const Event&)> event;              // what the parser read, stop strings applied
     std::function<void(std::vector<LpChannels::Item>)> lp;   // logprobs entries, before the events of their token
@@ -2418,7 +2439,11 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
     };
     ScopeExit<decltype(unregister)> live_registered{unregister};
     if (std::string lerr; !ensure_engine(lerr)) return fail(503, lerr);
-    LaneHold lane(*this, job.prompt);
+    LaneHold lane(*this, job.prompt, sink.waiting);
+    if (lane.gone()) {
+        o.gone = true;
+        return o;
+    }
     if (!engine_.alive()) return fail(503, "the engine stopped; the next request loads it again");
     set_state("prompt");
     begin_live(lane.id, job.api, job.want);
@@ -2576,8 +2601,7 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
                 return true;
             }
             if (e.kind == GenEvent::Kind::Heartbeat) {
-                if (!begun) return true;   // nothing goes out before the prompt is counted
-                if (!sink.ping()) sink.gone = true;
+                if (!(begun ? sink.ping() : sink.waiting())) sink.gone = true;
                 return !sink.gone;
             }
             if (e.kind != GenEvent::Kind::Token) return true;
@@ -2739,7 +2763,7 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
         done.generated = decoded;
         done.finish = last.finish;
     }
-    if (!ok) {
+    if (!ok && !sink.gone) {
         o.ok = false;
         o.err = err;
         o.err_request = err_request;
@@ -2873,9 +2897,10 @@ void Front::chat(const http::Request& req, http::Response& res, const Json& body
         ka.wrote();
         return !sink.gone;
     };
+    sink.waiting = [&] { return still_waiting(res, stream, rid_header, ka); };
     sink.begin = [&](int64_t) {
         if (!stream) return true;
-        if (!res.sse_begin(rid_header)) return false;
+        if (!res.streaming() && !res.sse_begin(rid_header)) return false;
         Json d = Json::object();
         d["role"] = "assistant";
         d["content"] = "";
@@ -2969,16 +2994,18 @@ void Front::chat(const http::Request& req, http::Response& res, const Json& body
     };
     const ChatOutcome o = run_chat(job, sink);
     if (!o.ok) {
-        if (stream && o.started) {
+        const int status = o.status ? o.status : o.err_request ? 400 : 500;
+        const char* const type = status == 400 ? "invalid_request_error" : "server_error";
+        if (res.streaming()) {
             Json e = Json::object();
             e["error"] = Json::object();
             e["error"]["message"] = o.err;
+            e["error"]["type"] = type;
             res.sse_data(e.dump());
             res.sse_data("[DONE]");
             return;
         }
-        const int status = o.status ? o.status : o.err_request ? 400 : 500;
-        return error_reply(res, status, o.err, status == 400 ? "invalid_request_error" : "server_error");
+        return error_reply(res, status, o.err, type);
     }
     if (o.gone) return;
     // a call whose final event never came was cut off: not "tool_calls"
@@ -3204,9 +3231,10 @@ void Front::messages(const http::Request& req, http::Response& res, const Json& 
         emit("content_block_delta", e);
     };
     int64_t input_tokens = 0;
+    sink.waiting = [&] { return still_waiting(res, stream, rid_header, ka); };
     sink.begin = [&](int64_t prompt_tokens) {
         input_tokens = prompt_tokens;
-        if (stream && !res.sse_begin(rid_header)) return false;
+        if (stream && !res.streaming() && !res.sse_begin(rid_header)) return false;
         Json m = Json::object();
         m["id"] = mid;
         m["type"] = "message";
@@ -3294,16 +3322,16 @@ void Front::messages(const http::Request& req, http::Response& res, const Json& 
     };
     const ChatOutcome o = run_chat(job, sink);
     if (!o.ok) {
-        if (stream && o.started) {
+        const int status = o.status ? o.status : o.err_request ? 400 : 500;
+        if (res.streaming()) {
             Json e = Json::object();
             e["type"] = "error";
             e["error"] = Json::object();
-            e["error"]["type"] = "api_error";
+            e["error"]["type"] = status == 400 ? "invalid_request_error" : "api_error";
             e["error"]["message"] = o.err;
             res.sse_data(e.dump(), "error");
             return;
         }
-        const int status = o.status ? o.status : o.err_request ? 400 : 500;
         return error_reply(res, status, o.err, status == 400 ? "invalid_request_error" : "server_error");
     }
     if (o.gone) return;
@@ -4335,8 +4363,10 @@ void Front::responses(const http::Request& req, http::Response& res, const Json&
         evs.clear();
         return !sink.gone;
     };
+    KeepAlive ka;
+    sink.waiting = [&] { return still_waiting(res, stream, rid_header, ka); };
     sink.begin = [&](int64_t) {
-        if (stream && !res.sse_begin(rid_header)) return false;
+        if (stream && !res.streaming() && !res.sse_begin(rid_header)) return false;
         asm_.start(evs);
         return flush();
     };
@@ -4361,16 +4391,18 @@ void Front::responses(const http::Request& req, http::Response& res, const Json&
     };
     const ChatOutcome o = run_chat(job, sink);
     if (!o.ok) {
-        if (stream && o.started) {
-            evs.push_back(asm_.failed(o.err));
-            flush();
-            return;
-        }
         RespError e;
         e.status = o.status ? o.status : o.err_request ? 400 : 500;
         if (e.status != 400) e.kind = "server_error";
         const bool ctx = o.err.find("context") != std::string::npos;
-        e.set(o.err, e.status == 400 ? "input" : "", e.status == 400 ? (ctx ? "context_length_exceeded" : "") : "server_error");
+        const char* const code = e.status == 400 ? (ctx ? "context_length_exceeded" : "") : "server_error";
+        if (res.streaming()) {
+            if (!o.started) asm_.start(evs);   // opened while the request waited
+            evs.push_back(asm_.failed(o.err, *code ? code : "invalid_prompt"));
+            flush();
+            return;
+        }
+        e.set(o.err, e.status == 400 ? "input" : "", code);
         return refuse(e);
     }
     if (o.gone) return;

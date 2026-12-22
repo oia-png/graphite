@@ -204,6 +204,69 @@ void asleep(const Running& front, const Script& script) {
     check(a.status == 200 && front.ask(chat("\"a\"")).status == 200, "is started again by the wake", statuses(a));
 }
 
+void queued(const Running& front, const Script& script) {
+    const auto waiting = [&] {
+        Json s;
+        std::string err;
+        Json::parse(front.ask(request("GET", "/v1/status")).body, s, err);
+        const Json* c = s.get("concurrency");
+        return c ? c->get_int("queued", -1) : -1;
+    };
+    const auto wait_for = [&](int64_t n, double seconds) {
+        for (int i = 0; i < seconds * 10; ++i) {
+            if (waiting() == n) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        return false;
+    };
+    const auto started = [&](const std::string& mark) {   // the engine has the request with this text
+        std::string seen;
+        for (int i = 0; i < 100 && !has(seen, mark); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            seen += script.taken();
+        }
+        return has(seen, mark);
+    };
+    const auto slow = [&](int tokens) { script.set("\"ms\":100,\"reply\":\"" + std::string((size_t) tokens, 'x') + "<|im_end|>\""); };
+    script.taken();
+    {
+        slow(40);
+        Client a(front.port()), c(front.port());
+        a.send(chat("\"first\""));
+        check(started("first"), "a request runs");
+        script.set(R"("reply":"hello<|im_end|>")");
+        {
+            Client b(front.port());
+            b.send(chat("\"second\""));
+            check(wait_for(1, 3), "another waits for it");
+        }
+        check(wait_for(0, 3), "and leaves the queue when its client does");
+        c.send(chat("\"third\""));
+        check(a.answer().status == 200 && c.answer().status == 200, "the first and the third are answered");
+        const std::string got = script.taken();
+        check(has(got, "third") && !has(got, "second"), "the engine never sees the second", got);
+    }
+    {
+        slow(125);
+        Client a(front.port()), b(front.port()), c(front.port()), d(front.port());
+        a.send(chat("\"first\""));
+        check(started("first"), "a long request runs");
+        script.set(R"("reply":"hello<|im_end|>")");
+        b.send(chat("\"b\"", ",\"stream\":true"));
+        c.send(messages("\"c\"", ",\"stream\":true,\"max_tokens\":100000"));
+        d.send(responses("\"d\"", ",\"stream\":true,\"max_output_tokens\":100000"));
+        const auto beat = [](const std::string& got) { return has(got, ": keep-alive\n\n"); };
+        const std::string b1 = b.read(12, beat), c1 = c.read(3, beat), d1 = d.read(3, beat);
+        check(b1.rfind("HTTP/1.1 200", 0) == 0 && beat(b1) && !has(b1, "data:") && beat(c1) && beat(d1), "streams that wait long open and are kept alive", b1);
+        const auto end = [](const std::string&) { return false; };
+        const std::string b2 = b.read(20, end), c2 = c.read(20, end), d2 = d.read(20, end);
+        check(has(b2, "\"content\":\"hello\"") && has(b2, "data: [DONE]") && !has(b2, "HTTP/1.1"), "then the reply follows in the open stream", b2);
+        check(has(c2, "event: error") && has(c2, "invalid_request_error"), "or the error that ends it: messages", c2);
+        check(has(d2, "response.created") && has(d2, "response.failed") && has(d2, "context_length_exceeded"), "and responses", d2);
+        check(a.answer().status == 200, "the long request is answered");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -220,6 +283,7 @@ int main(int argc, char** argv) {
             terminal(front, script);
             quoted_markup(front, script);
             asleep(front, script);
+            queued(front, script);
         }
     }
     std::printf("%d failed\n", basalt::test::fails);
