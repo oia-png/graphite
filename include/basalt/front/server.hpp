@@ -92,8 +92,12 @@ private:
     struct ChatOutcome;
     ChatOutcome run_chat(ChatJob& job, ChatSink& sink);
     void apply_template(http::Response& res, const Json& body);
+    // `shown`: the prompt is only shown, its pictures not read, so none is refused
     bool render(const Json& body, std::string& prompt, std::string& err, Json* tools_out = nullptr, Json* kwargs_out = nullptr,
-                std::vector<std::pair<size_t, size_t>>* plain = nullptr, Json* images = nullptr, bool anthropic = false);
+                std::vector<std::pair<size_t, size_t>>* plain = nullptr, Json* images = nullptr, bool anthropic = false, bool shown = false);
+    // whether the template messages' pictures can reach the prompt (serve/service_prompt.py _check_images); asked before
+    // they are read, so that a server that takes none says so whatever their sources are
+    bool takes_images(const Json& messages, std::string& err) const;
     // whether the reply may open a thinking block; `force` is a forced call's opening
     bool thinking_on(const Json& kwargs, const std::string& force) const;
 

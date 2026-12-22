@@ -121,6 +121,10 @@ void prompts() {
           turns(R"([{"role":"user","content":"x"},{"role":"assistant","content":"","tool_calls":[{"function":{"name":"f","arguments":{"k":["\u00e9",1.0]}}},)"
                 R"({"function":{"name":"g","arguments":"{\"k\":2}"}},{"name":"h","arguments":"no \"json"}]}])"),
           "[INST]x[/INST][TOOL_CALLS]f[ARGS]{\"k\": [\"\xC3\xA9\", 1.0]}[TOOL_CALLS]g[ARGS]{\"k\": 2}[TOOL_CALLS]h[ARGS]\"no \\\"json\"</s>");
+    check("numbers past int64 and past a double as Python writes them",
+          turns(R"([{"role":"user","content":"x"},{"role":"assistant","content":"","tool_calls":[{"function":{"name":"f",)"
+                R"("arguments":"{\"id\": 12345678901234567890, \"x\": NaN, \"y\": 1e-400}"}}]}])"),
+          R"([INST]x[/INST][TOOL_CALLS]f[ARGS]{"id": 12345678901234567890, "x": NaN, "y": 0.0}</s>)");
     check("a role the format has no turn for", prompt(R"([{"role":"critic","content":"x"}])"), "error: unknown role 'critic'");
 }
 
@@ -191,7 +195,9 @@ void pictures() {
     for (const auto& [messages, want] : cases) check("a picture in " + want, turns("[" + messages + "]"), want);
     check("none in a reply", prompt(R"([{"role":"user","content":"x"},{"role":"assistant","content":[)" + I + "]}]"),
           "error: an assistant message cannot hold an image");
-    check("nor in a system prompt", prompt(R"([{"role":"system","content":[)" + I + "]}]"), "error: a system prompt cannot hold an image");
+    // (the server refuses to answer one in a system prompt; the prompt alone is shown without it)
+    check("a system prompt has no place for one", prompt(R"([{"role":"system","content":[)" + A + "," + I + "," + B + "]}]"),
+          "<s>[SYSTEM_PROMPT]ab[/SYSTEM_PROMPT]");
 }
 
 // everything a request writes is data, whose spans the engine reads as plain text, and nothing else is
@@ -239,7 +245,7 @@ std::string run(const std::string& reply, size_t piece, bool stream) {
             calls += " T(" + e.call.name + " " + e.call.arguments.dump_py(false) + ")";
             if (!stream) continue;
             const std::string& sent = streamed.at(e.call.id);
-            if (!(parsed(sent.empty() ? "{}" : sent) == e.call.arguments)) calls += " but streamed " + sent;
+            if (parsed(sent.empty() ? "{}" : sent).dump_py(false) != e.call.arguments.dump_py(false)) calls += " but streamed " + sent;
         }
     }
     if (stream ? started < ended : started > 0) calls += " with " + std::to_string(started) + " starts";
@@ -275,6 +281,8 @@ void replies() {
     reply("half a marker at the end is text", "a [TOOL_CALL", "R[] C[a [TOOL_CALL]");
     reply("a call without arguments", "[TOOL_CALLS] f [ARGS]", "R[] C[] T(f {})");
     reply("a call cut off in its name is text", "[TOOL_CALLS]get_wea", "R[] C[[TOOL_CALLS]get_wea]");
+    reply("numbers only Python's JSON has", R"([TOOL_CALLS]f[ARGS]{"id": 12345678901234567890, "x": [NaN, -Infinity]})",
+          R"(R[] C[] T(f {"id": 12345678901234567890, "x": [NaN, -Infinity]}))");
     reply("arguments that are no object are text", "x[TOOL_CALLS]f[ARGS] [1, 2]\n", "R[] C[x[TOOL_CALLS]f[ARGS][1, 2]]");
     // a call's arguments may quote the call markers: inside a JSON string they are text, not the start of another call
     const std::string quoting = R"(CALL = "[TOOL_CALLS]"; ARGS = "[ARGS]"; a path "C:\\x" and a \" quote then [TOOL_CALLS])";

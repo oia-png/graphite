@@ -55,7 +55,7 @@ bool no_api_key(const Json& section, std::string& err) {
 
 std::string value_text(const Json& v) {
     if (v.is_string()) return v.str();
-    if (v.is_int()) return std::to_string(v.as_int());
+    if (v.is_int()) return v.dump();
     return py_float(v.as_number());
 }
 

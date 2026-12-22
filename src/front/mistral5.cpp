@@ -127,13 +127,8 @@ bool mistral5_render(const Json& messages, const Json& tools, const Json& enable
         end = i + 1;
         while ((role == "user" || role == "assistant") && end < all.size() && all[end].get_string("role") == role) ++end;
         if (role == "system") {
-            const Pieces text = pieces_of(all[i].get("content"));
-            if (has_picture(text)) {
-                err = "a system prompt cannot hold an image";
-                return false;
-            }
             prompt.control("[SYSTEM_PROMPT]");
-            prompt.write(text);
+            for (const Piece& p : pieces_of(all[i].get("content"))) prompt.data(p.text);   // a picture has no text and no place here
             prompt.control("[/SYSTEM_PROMPT]");
         } else if (role == "user") {
             if (!std::exchange(head_done, true)) {

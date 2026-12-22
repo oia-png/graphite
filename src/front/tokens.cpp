@@ -159,10 +159,4 @@ std::string Detokenizer::push(int32_t id) {
     return out;
 }
 
-std::string Detokenizer::flush() {
-    std::string out = held_.empty() ? std::string() : utf8_clean(held_, nullptr);
-    held_.clear();
-    return out;
-}
-
 }  // namespace basalt::front

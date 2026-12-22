@@ -42,7 +42,8 @@ private:
     std::vector<std::string> controls_;
 };
 
-/// Token bytes in, whole UTF-8 out: a multi-byte character split across tokens waits for its last byte.
+/// Token bytes in, whole UTF-8 out: a multi-byte character split across tokens waits for its last byte; one that the end of
+/// the tokens cut is no text.
 class Detokenizer {
 public:
     explicit Detokenizer(const Vocab& v) : v_(v) {}
@@ -50,8 +51,6 @@ public:
     std::string push(int32_t id);
     /// Bytes still held (a character not yet complete).
     bool pending() const { return !held_.empty(); }
-    /// What is held, as U+FFFD (the end of a stream).
-    std::string flush();
 
 private:
     const Vocab& v_;

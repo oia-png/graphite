@@ -195,17 +195,13 @@ struct Parser {
         const char* a = s.data() + start;
         const char* b = s.data() + i;
         if (!frac) {
-            int64_t v = 0;
-            const auto r = std::from_chars(a, b, v);
-            if (r.ec == std::errc() && r.ptr == b) {
-                out = Json(v);
-                return true;
-            }
+            out = Json::integer({a, (size_t) (b - a)});
+            return true;
         }
         double d = 0.0;
         const auto r = std::from_chars(a, b, d);
-        if (r.ptr != b && r.ec != std::errc::result_out_of_range) return fail("a bad number");
-        if (r.ec == std::errc::result_out_of_range) d = (*a == '-') ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity();
+        if (r.ec == std::errc::result_out_of_range) d = std::strtod(std::string(a, b).c_str(), nullptr);   // tells 0 from infinity
+        else if (r.ptr != b) return fail("a bad number");
         out = Json(d);
         return true;
     }
@@ -275,6 +271,17 @@ struct Parser {
             std::string str;
             if (!string(str)) return false;
             out = Json(std::move(str));
+            return true;
+        }
+        // what Python's json reads and writes for a double that is no number: a model's call may hold one
+        if (const size_t sign = c == '-'; s.substr(i + sign, 8) == "Infinity") {
+            i += sign + 8;
+            out = Json(sign ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity());
+            return true;
+        }
+        if (s.substr(i, 3) == "NaN") {
+            i += 3;
+            out = Json(std::numeric_limits<double>::quiet_NaN());
             return true;
         }
         if (c == '-' || (c >= '0' && c <= '9')) return number(out);
@@ -371,6 +378,16 @@ std::string py_float(double v) {
     return out;
 }
 
+Json Json::integer(std::string_view digits) {
+    Json j((int64_t) 0);
+    if (std::from_chars(digits.data(), digits.data() + digits.size(), j.i_).ec == std::errc::result_out_of_range) {
+        j.i_ = digits[0] == '-' ? std::numeric_limits<int64_t>::min() : std::numeric_limits<int64_t>::max();
+        j.s_ = digits;
+        j.d_ = std::strtod(j.s_.c_str(), nullptr);
+    }
+    return j;
+}
+
 const Json* Json::get(std::string_view key) const {
     if (type_ != Type::Object) return nullptr;
     for (const auto& m : members_)
@@ -444,7 +461,7 @@ void Json::write(std::string& out, bool ascii, bool spaced, int indent, int dept
     switch (type_) {
     case Type::Null: out += "null"; break;
     case Type::Bool: out += b_ ? "true" : "false"; break;
-    case Type::Int: out += std::to_string(i_); break;
+    case Type::Int: out += s_.empty() ? std::to_string(i_) : s_; break;
     case Type::Float: out += py_float(d_); break;
     case Type::String: json_quote(out, s_, ascii); break;
     case Type::Array:
@@ -486,7 +503,7 @@ std::string Json::dump_py(bool ascii, int indent) const {
 
 bool Json::operator==(const Json& o) const {
     if (is_number() && o.is_number()) {
-        if (type_ == Type::Int && o.type_ == Type::Int) return i_ == o.i_;
+        if (type_ == Type::Int && o.type_ == Type::Int) return i_ == o.i_ && s_ == o.s_;
         return as_number() == o.as_number();
     }
     if (type_ != o.type_) return false;
