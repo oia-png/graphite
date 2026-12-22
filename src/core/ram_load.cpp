@@ -1,5 +1,6 @@
 // src/core/ram_load.cpp - the RAM tier's memory: allocation, pinning and registration.
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
@@ -391,6 +392,15 @@ uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uin
     return extra;
 }
 
+const char* ram_kind_name(RamKind kind) {
+    return kind == RamKind::HostAlloc ? "cudaHostAlloc" : kind == RamKind::Registered ? "registration" : "host VMM";
+}
+
+RamKind ram_kind() {
+    const int v = (int) exp_flag("ram-kind", 0);
+    return v == 1 ? RamKind::HostAlloc : v == 2 ? RamKind::Registered : RamKind::Vmm;
+}
+
 RamAllocation::~RamAllocation() { reset(); }
 
 RamAllocation::RamAllocation(RamAllocation&& other) noexcept { *this = std::move(other); }
@@ -402,18 +412,31 @@ RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
     bytes_ = std::exchange(other.bytes_, 0);
     capacity_ = std::exchange(other.capacity_, 0);
     allocation_pinned_ = std::exchange(other.allocation_pinned_, false);
+    host_alloc_ = std::exchange(other.host_alloc_, false);
     vmm_capped_ = std::exchange(other.vmm_capped_, false);
     vmm_shared_ = std::exchange(other.vmm_shared_, false);
     vmm_device_ = std::exchange(other.vmm_device_, -1);
     return *this;
 }
 
-bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devices) {
+void RamAllocation::free_pinned() {
+    if (host_alloc_) {
+        if (cudaFreeHost(data_) != cudaSuccess) (void) cudaGetLastError();
+    } else {
+        vmm::free_host(data_, capacity_);
+    }
+    data_ = nullptr;
+    host_alloc_ = false;
+}
+
+bool RamAllocation::allocate(uint64_t bytes, RamKind kind, bool huge, bool all_devices) {
     reset();
     if (!bytes) return true;
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
-    if constexpr (platform::kPreferHostVmm) {
-        if (pin && vmm::host_granularity() > 0) {
+    // Both kinds that come pinned are charged to one account: the driver backs them from the same allowance.
+    const bool host_alloc = kind == RamKind::HostAlloc;
+    if (host_alloc || (kind == RamKind::Vmm && platform::kPreferHostVmm)) {
+        if (host_alloc || vmm::host_granularity() > 0) {
             std::lock_guard<std::mutex> lk(g_host_vmm_mu);
             int dev_count = 0;
             const bool multi_gpu = (cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count > 1);
@@ -513,7 +536,19 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
             // Track cumulative host-VMM allocations per adapter (or across adapters for shared peer mappings)
             // so multi-layer loops stay below WDDM host commit and hidden local VidMm ceilings.
             if ((!track.budget_known && !known) || bytes <= remaining) {
-                data_ = vmm::alloc_host(bytes, capacity_, all_devices);
+                if (host_alloc) {
+                    void* p = nullptr;
+                    const uint64_t padded = ram_padded(bytes);
+                    if (cudaHostAlloc(&p, (size_t) padded, all_devices ? cudaHostAllocPortable : cudaHostAllocDefault) == cudaSuccess) {
+                        data_ = static_cast<uint8_t*>(p);
+                        capacity_ = padded;
+                        host_alloc_ = true;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                } else {
+                    data_ = vmm::alloc_host(bytes, capacity_, all_devices);
+                }
                 if (data_ != nullptr) {
                     bool post_ok = true;
                     if constexpr (platform::kBoundHostRegistration) {
@@ -522,8 +557,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                         post_ok = min_mapped_vram(post_nvml, post_cuda, post_has_nvml);
                     }
                     if (!post_ok) {
-                        vmm::free_host(data_, capacity_);
-                        data_ = nullptr;
+                        free_pinned();
                         capacity_ = 0;
                         vmm_capped_ = true;
                         track.budget_known = true;
@@ -535,15 +569,15 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                                 track.initial_budget = std::min<uint64_t>(track.pinned, rb_cap);
                                 basalt::log::warn(
                                     "RAM allocation",
-                                    "host VMM rollback on %s at %.2f GiB (re-derived limit %.2f GiB); keeping remaining spans pageable",
-                                    track_name().c_str(), (double) track.pinned / 1073741824.0,
+                                    "%s rollback on %s at %.2f GiB (re-derived limit %.2f GiB); keeping remaining spans pageable",
+                                    ram_kind_name(kind), track_name().c_str(), (double) track.pinned / 1073741824.0,
                                     (double) rb_cap / 1073741824.0);
                             } else {
                                 track.initial_budget = track.pinned;
                                 basalt::log::warn(
                                     "RAM allocation",
-                                    "host VMM rollback on %s at %.2f GiB: device memory query still failing; keeping remaining spans pageable",
-                                    track_name().c_str(), (double) track.pinned / 1073741824.0);
+                                    "%s rollback on %s at %.2f GiB: device memory query still failing; keeping remaining spans pageable",
+                                    ram_kind_name(kind), track_name().c_str(), (double) track.pinned / 1073741824.0);
                             }
                         } else {
                             track.initial_budget = track.pinned;
@@ -561,8 +595,8 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                         track.warned = true;
                         basalt::log::warn(
                             "RAM allocation",
-                            "host VMM allocation refused on %s at %.2f GiB (%.2f GiB requested); keeping remaining spans pageable",
-                            track_name().c_str(), (double) track.pinned / 1073741824.0, (double) bytes / 1073741824.0);
+                            "%s allocation refused on %s at %.2f GiB (%.2f GiB requested); keeping remaining spans pageable",
+                            ram_kind_name(kind), track_name().c_str(), (double) track.pinned / 1073741824.0, (double) bytes / 1073741824.0);
                     }
                 }
             } else {
@@ -589,8 +623,8 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                     }
                     basalt::log::warn(
                         "RAM allocation",
-                        "host VMM cap reached on %s (%.2f GiB pinned, %.2f GiB limit; %s); keeping remaining spans pageable",
-                        track_name().c_str(), (double) track.pinned / 1073741824.0,
+                        "%s cap reached on %s (%.2f GiB pinned, %.2f GiB limit; %s); keeping remaining spans pageable",
+                        ram_kind_name(kind), track_name().c_str(), (double) track.pinned / 1073741824.0,
                         (double) (track.budget_known ? track.initial_budget : cur_safe) / 1073741824.0,
                         detail.c_str());
                 }
@@ -608,7 +642,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
 
 void RamAllocation::reset() {
     if (allocation_pinned_) {
-        vmm::free_host(data_, capacity_);
+        free_pinned();
         std::lock_guard<std::mutex> lk(g_host_vmm_mu);
         HostVmmTrack* track = vmm_shared_ ? &g_host_vmm_shared
                                           : (vmm_device_ >= 0 && vmm_device_ < kMaxTrackedDevices

@@ -188,6 +188,19 @@ pageable 31.5; write-combined 4.2 as the known bad case), so the pool's 3-7 GB/s
 copies from host VMM at 12.8 GB/s, from cudaHostAlloc at 17.9 and from registered malloc at 18.8 (pageable 8.0):
 the RAM tier's host VMM costs the copies about 30%.
 
+`--exp ram-kind=N` picks the kind of every RAM tier (`core::RamKind`, for the tiers and for Qwen4's cache complement):
+
+- 0, host VMM as before; 1, cudaHostAlloc. Both are pinned as they are allocated and share one account: at most
+  min(the shared-memory budget less a reserve, (card free by NVML - 512 MiB) x 24), about 9 GiB on this machine. The
+  spans past it are pageable. So 0 against 1 pins the same bytes and compares only the copy rate.
+- 2, ordinary memory registered with the driver after the read, bounded by the shared-memory budget alone, which is the
+  larger bound. More of the tier may come out pinned, so against 0 it changes two things at once; the start logs what
+  each kind pinned ("CUDA-pinned through"). A driver that no longer allocates after the pinning ends the start.
+
+The kind changes no byte of an expert and no kernel. It pays only through copies to the card (promotions, the bus): at
+the 12-30% of lookups the card answers it is worth little, with the bus copies on more. Test: host_registration_test
+(the three kinds on every card).
+
 ## Open questions
 
 - Copies compete with the card's own memory traffic (dense weights 4.2 GiB a token); the copy engine is separate.

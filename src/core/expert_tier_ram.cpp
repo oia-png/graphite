@@ -152,11 +152,12 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
     const bool all_devices = !peers_.empty();
+    const core::RamKind kind = core::ram_kind();
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
+        if (!ram_allocations_[(size_t) l].allocate(span, kind, huge, all_devices)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }
@@ -360,9 +361,16 @@ bool ExpertTier::land_ram(std::string& err) {
             if (a.allocation_pinned()) host_pinned += a.capacity();
         ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
         if (host_pinned)
-            basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through host VMM", host_pinned / 1073741824.0);
+            basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through %s", host_pinned / 1073741824.0,
+                              core::ram_kind_name(core::ram_kind()));
         int unpinned = 0;
-        for (const core::RamPin& p : ram_pins_) unpinned += p.registered_bytes == 0;
+        uint64_t registered = 0;
+        for (const core::RamPin& p : ram_pins_) {
+            unpinned += p.registered_bytes == 0;
+            if (!p.allocation_backed) registered += p.registered_bytes;
+        }
+        if (registered)
+            basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through registration", registered / 1073741824.0);
         if (unpinned > 0)
             basalt::log::warn(s_.area.c_str(), "RAM expert tier: %d of %d layers not pinned, locked: %s", unpinned, n_layers_,
                               ram_pins_[(size_t) n_layers_ - 1].lock_note.c_str());
