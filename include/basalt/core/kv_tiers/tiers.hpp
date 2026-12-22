@@ -40,6 +40,7 @@ struct Config {
     int64_t block_cells = 4;       ///< the model's block
     std::string dir;               ///< --kv-archive-dir (empty: the temporary folder)
     std::string codec;             ///< --kv-archive-codec (empty: exact records)
+    bool parts = true;             ///< --kv-archive-memory: room in the ring for a zone of earlier conversations (needs a codec)
     int64_t memory_cells = 0;      ///< --memory: cells past the window kept coded on the card (0: off; needs a codec)
     bool exact = false;            ///< --kv-archive-exact: with a codec, exact records beside its own (blocks come back exact)
 };

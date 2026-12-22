@@ -282,6 +282,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::kv_resident: o.kv_resident = v.number; break;
     case Flag::kv_window: o.kv_window = std::max<long long>(0, v.number); break;
     case Flag::kv_magnifier_cells: o.kv_magnifier = std::max<long long>(0, v.number); break;
+    case Flag::kv_magnifier_follow: o.kv_magnifier_follow = std::max<long long>(0, v.number); break;
     case Flag::kv_archive_dir: o.kv_archive_dir = text; break;
     case Flag::kv_archive_codec: o.kv_archive_codec = text; break;
     case Flag::kv_archive_memory: o.kv_archive_memory = !(text == "off" || text == "0" || text == "false"); break;

@@ -70,6 +70,8 @@ struct CommonOptions {
     /// which the magnifier brings back the blocks a prompt wants (0: off; qwen4exp, one slot)
     int64_t kv_window = model::flag_default::kv_window;
     int64_t kv_magnifier = model::flag_default::kv_magnifier_cells;   ///< --kv-magnifier-cells: cells per layer the magnifier brings back
+    /// --kv-magnifier-follow N: the magnifier chooses again every N answered tokens (0: only prompts choose)
+    int64_t kv_magnifier_follow = model::flag_default::kv_magnifier_follow;
     /// --kv-archive-dir PATH: where --kv-window keeps its archive (empty: the system's temporary folder)
     std::string kv_archive_dir;
     /// --kv-archive-codec FILE|none: the archive's blocks coded with KVTC (a calibration file; empty or none: exact pages)

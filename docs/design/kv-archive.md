@@ -59,7 +59,7 @@ per model instance (not a global), and a small interface each model family imple
 ## Known problems to fix on the way (from the reviews of 2026-12-09)
 
 - Fewer visible cells than the selection's width: a window smaller than one selection plus a block is refused at start
-  (done). Still open: a prompt chunk longer than the ring's margin (16384 cells) archives window blocks below the chunk
+  (done). Still open: a prompt chunk longer than the ring's margin (8192 cells) archives window blocks below the chunk
   and may give their pages up, so its first queries can see fewer cells than a selection. Non-resident blocks are now
   hidden in the block table (no score, writes dropped), but a selection with fewer visible cells than its width would
   still pick hidden ones.

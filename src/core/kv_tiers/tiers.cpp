@@ -21,7 +21,7 @@ namespace basalt::core::kv_tiers {
 namespace {
 
 constexpr int64_t kBatch = 4096;          // slots a staging pass of exact records
-constexpr int64_t kMarginCells = 16384;   // ring slots past the window and the magnifier: the writes ahead
+constexpr int64_t kMarginCells = 8192;    // ring slots past the window and the magnifier: the writes ahead
 constexpr int64_t kAheadCells = 1024;     // a decode window's slots are assigned this far ahead
 constexpr float kDecay = 0.5f;            // the share of the earlier probes' heat a probe keeps
 constexpr float kHold = 0.0f;             // a held block's margin against a newcomer
@@ -93,6 +93,7 @@ void unrope_row(float* x, int64_t pos, int n_rot, double base) {
 // block's layers together.
 struct Tiers::State {
     int64_t window = 0, magnifier = 0, ring = 0, page = 4;
+    int64_t zone_cells = 0;   // the ring's room for a conversation's memory zone (0: no parts)
     std::string dir, codec_path;
     int64_t end = 0, arch_hi = 0, written = 0;
     int64_t disk_hi = 0;   // the records are valid below this block (>= arch_hi): a deep rewind brings blocks back from
@@ -779,7 +780,8 @@ void Tiers::configure(const Config& c) {
     a.memory_cells = a.codec_path.empty() ? 0 : std::max<int64_t>(c.memory_cells, 0);
     a.exact_beside = c.exact && !a.codec_path.empty();
     a.union_slots = a.memory_cells > 0 ? kUnionSlots : 0;
-    a.ring = (a.window + kMarginCells) / a.page + a.magnifier + (a.codec_path.empty() ? 0 : kZoneCells / a.page) +
+    a.zone_cells = c.parts && !a.codec_path.empty() ? kZoneCells : 0;
+    a.ring = (a.window + kMarginCells) / a.page + a.magnifier + a.zone_cells / a.page +
              a.union_slots;
     std::error_code ec;
     std::filesystem::path d = c.dir.empty() ? std::filesystem::temp_directory_path(ec) / "basalt-kv-archive"
@@ -1239,7 +1241,7 @@ bool Tiers::magnify(int layer, const int32_t* ids, int64_t rows, int64_t stride,
     return true;
 }
 
-int64_t Tiers::zone_max() const { return on() && !s_->codec_path.empty() ? kZoneCells : 0; }
+int64_t Tiers::zone_max() const { return on() ? s_->zone_cells : 0; }
 int64_t Tiers::zone_blocks() const { return s_->zone; }
 
 void Tiers::enable_parts() {
@@ -1277,7 +1279,7 @@ int64_t Tiers::begin_conversation(const std::vector<int>& layers, int64_t cells,
     a.skip_part = false;   // the new conversation is kept when it ends
     // the new conversation: a zone as large as the searched parts allow
     a.end = 0;
-    a.zone = a.coded && a.parts_on ? std::min<int64_t>(kZoneCells / a.page, (int64_t) a.src_part.size()) : 0;
+    a.zone = a.coded && a.parts_on ? std::min<int64_t>(a.zone_cells / a.page, (int64_t) a.src_part.size()) : 0;
     a.arch_hi = a.zone;
     a.packed.reset();
     a.disk_hi = a.zone;

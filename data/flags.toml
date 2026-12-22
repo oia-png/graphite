@@ -78,6 +78,8 @@ kv-window.flag = {value = "N", type = "i64", default = 0, models = ["qwen4exp", 
 kv-window.help = "K/V archive: keep the newest N cells of each attention layer exact in VRAM\nand move older blocks to the archive (docs/design/kv-archive.md); the dense\ndecoders keep them as a far tier coded on the card. 0 (default): off"
 kv-magnifier-cells.flag = {value = "N", type = "i64", default = 8192, models = ["qwen4exp", "llama", "qwen2", "qwen3"]}
 kv-magnifier-cells.help = "cells per layer the magnifier brings back from the archive (default {default})"
+kv-magnifier-follow.flag = {value = "N", type = "i64", default = 8, models = ["qwen4exp"]}
+kv-magnifier-follow.help = "the magnifier chooses again every N answered tokens, from what the answer itself\nlooks for (default {default}); 0: only prompts choose, which decodes faster"
 kv-archive-dir.flag = {value = "DIR", type = "string", models = ["qwen4exp", "llama", "qwen2", "qwen3"]}
 kv-archive-dir.help = "the archive's folder: its live records and, with a codec, the parts\n(earlier conversations, searched by later ones); default: the temporary folder"
 kv-archive-codec.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}

@@ -33,6 +33,8 @@
 "                       and move older blocks to the archive (docs/design/kv-archive.md); the dense\n"
 "                       decoders keep them as a far tier coded on the card. 0 (default): off\n"
 "  --kv-magnifier-cells N  cells per layer the magnifier brings back from the archive (default 8192)\n"
+"  --kv-magnifier-follow N  the magnifier chooses again every N answered tokens, from what the answer itself\n"
+"                       looks for (default 8); 0: only prompts choose, which decodes faster\n"
 "  --kv-archive-dir DIR the archive's folder: its live records and, with a codec, the parts\n"
 "                       (earlier conversations, searched by later ones); default: the temporary folder\n"
 "  --kv-archive-codec FILE  a KVTC calibration: blocks are coded smaller (lossy) and conversations\n"

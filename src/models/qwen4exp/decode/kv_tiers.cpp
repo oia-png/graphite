@@ -18,13 +18,13 @@ namespace basalt::core::qsa_tiers {
 namespace {
 
 // probe rows a prompt chunk (--exp kv_probe_rows=N), and the archived blocks each of them is sure to get back
-// (--exp kv_row_best=N, 0: the common vote alone)
+// (--exp kv_row_best=N, 0: the common vote alone): the vote alone loses what one row of many looks for
 int64_t probe_rows() {
     static const int64_t n = std::clamp<int64_t>((int64_t) basalt::core::exp_flag("kv_probe_rows", 64), 1, 256);
     return n;
 }
 int64_t row_best() {
-    static const int64_t n = std::clamp<int64_t>((int64_t) basalt::core::exp_flag("kv_row_best", 0), 0, 128);
+    static const int64_t n = std::clamp<int64_t>((int64_t) basalt::core::exp_flag("kv_row_best", 16), 0, 128);
     return n;
 }
 
@@ -65,7 +65,7 @@ bool probe_alloc(int64_t rows, int64_t idxq, int64_t cap) {
     return true;
 }
 
-// The magnifier following the answer (--exp kv_follow=N): the last kFollowKept positions' indexer queries of each layer,
+// The magnifier following the answer (--kv-magnifier-follow N): the last kFollowKept positions' indexer queries of each layer,
 // written by the decode windows; every N positions the newest of them (at most kFollowRows) choose again, as a prompt
 // chunk's probe rows do.
 constexpr int kFollowKept = 64;
@@ -87,7 +87,6 @@ Follow& follow() {
 
 bool follow_attach(int layer, int64_t pages, const basalt::kernels::QsaShapes& s) {
     Follow& F = follow();
-    F.every = std::max<int64_t>(0, (int64_t) basalt::core::exp_flag("kv_follow", 0));
     if (F.every == 0) return true;
     F.shapes = s;
     if ((size_t) layer >= F.layers.size()) F.layers.resize((size_t) layer + 1);
@@ -133,7 +132,7 @@ kv_tiers::Tiers& tiers() {
 }
 
 void configure(int64_t window_cells, int64_t magnifier_cells, int64_t page_cells, const std::string& dir,
-               const std::string& codec, int64_t memory_cells, bool exact) {
+               const std::string& codec, int64_t memory_cells, bool exact, bool parts, int64_t follow_every) {
     kv_tiers::Config c;
     c.window_cells = window_cells;
     c.magnifier_cells = magnifier_cells;
@@ -141,8 +140,10 @@ void configure(int64_t window_cells, int64_t magnifier_cells, int64_t page_cells
     c.dir = dir;
     c.codec = codec;
     c.memory_cells = memory_cells;
+    c.parts = parts;
     c.exact = exact;
     tiers().configure(c);
+    follow().every = std::max<int64_t>(0, follow_every);
 }
 
 bool on() { return tiers().on(); }
