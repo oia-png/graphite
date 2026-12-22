@@ -143,12 +143,13 @@ struct TierExperts::Impl {
     std::vector<int> want_job;
     // what the doorbell met, for the log at the end: the pairs (on the card, the pool's, of those from the file), the
     // pool's layer batches by window rows (1 to 4, more) and by whether the layer's RAM places are registered with the
-    // card, and the visits' file reads (experts, visits with any, ms waited for them, rounds beyond the first)
+    // card (all batches, and the batches with no expert from the file apart), and the visits' file reads (experts,
+    // visits with any, ms waited for them, rounds beyond the first)
     struct PoolStat {
         int64_t visits = 0, jobs = 0, pairs = 0, file_jobs = 0;
         double bytes = 0, ms = 0;
     };
-    PoolStat by_rows[5], by_reg[2];
+    PoolStat by_rows[5], by_reg[2], by_ram[2];
     int64_t n_pairs = 0, n_card = 0, n_cpu_pairs = 0, n_file_pairs = 0;
     int64_t n_read = 0, n_read_visits = 0, n_rounds = 0;
     double read_wait_ms = 0, read_span_ms = 0;   // waited for the reads; from their start until they landed
@@ -269,13 +270,15 @@ struct TierExperts::Impl {
                               (long long) n_rounds, read_wait_ms / (double) n_read_visits, read_span_ms / (double) n_read_visits,
                               read_span_ms > 0 ? (double) n_read * (double) blob_bytes[0] / 1e6 / read_span_ms : 0.0);
         static const char* kRows[5] = {"1 row", "2 rows", "3 rows", "4 rows", "5+ rows"};
-        for (int i = 0; i < 7; ++i) {
-            const PoolStat& s = i < 5 ? by_rows[i] : by_reg[i - 5];
+        static const char* kKind[4] = {"pageable RAM layers", "registered RAM layers", "no file expert, pageable RAM layers",
+                                       "no file expert, registered RAM layers"};
+        for (int i = 0; i < 9; ++i) {
+            const PoolStat& s = i < 5 ? by_rows[i] : i < 7 ? by_reg[i - 5] : by_ram[i - 7];
             if (s.visits == 0) continue;
             const double v = (double) s.visits;
             basalt::log::info("basalt mistral5", "pool, %s: %lld layer batches, %.2f jobs and %.2f pairs a batch (file %.2f), "
                               "%.3f ms a batch, %.1f GB/s",
-                              i < 5 ? kRows[i] : i == 5 ? "pageable RAM layers" : "registered RAM layers", (long long) s.visits,
+                              i < 5 ? kRows[i] : kKind[i - 5], (long long) s.visits,
                               (double) s.jobs / v, (double) s.pairs / v, (double) s.file_jobs / v, s.ms / v,
                               s.ms > 0 ? s.bytes / 1e6 / s.ms : 0.0);
         }
@@ -439,8 +442,11 @@ struct TierExperts::Impl {
             n_bus_pairs += bus_pairs;
             n_cpu_pairs += cpu_pairs;
             n_file_pairs += file_pairs;
+            const int reg = tier->ram_registered(layer) ? 1 : 0;
+            PoolStat* ram_only = file_jobs + read_jobs == 0 ? &by_ram[reg] : nullptr;
             if (nj + read_jobs > 0)
-                for (PoolStat* s : {&by_rows[std::min(rows, 5) - 1], &by_reg[tier->ram_registered(layer) ? 1 : 0]}) {
+                for (PoolStat* s : {&by_rows[std::min(rows, 5) - 1], &by_reg[reg], ram_only}) {
+                    if (!s) continue;
                     ++s->visits;
                     s->jobs += nj + read_jobs;
                     s->pairs += cpu_pairs;
