@@ -309,6 +309,11 @@ uint64_t ElasticArray::island_bytes() const {
     return n;
 }
 
+void ElasticArray::start_at(uint64_t bytes) {
+    if (unusable_ || plain_ || !base_ || step_ == 0 || !extents_.empty() || !islands_.empty()) return;
+    front_ = backed_ = std::min(bytes, reserved_) / step_ * step_;
+}
+
 bool ElasticArray::restore_front(uint64_t bytes, std::string& err, void* stream) {
     out_of_memory_ = false;
     if (unusable_) {
@@ -320,12 +325,35 @@ bool ElasticArray::restore_front(uint64_t bytes, std::string& err, void* stream)
         err = "islands lie below the front";
         return false;
     }
-    if (reservoir_) {   // the front is mapped from the array's own allocations, which a held floor's pages do not mix with
-        err = "the front of an array backed by a held KV floor is not restored";
-        return false;
-    }
     const OnDevice on_device(device_);
     const uint64_t lo = bytes / step_ * step_;
+    while (reservoir_ && front_ > lo) {   // the reservoir's pages, one granule each
+        const uint64_t at = front_ - gran_;
+        const unsigned long long h = reservoir_->take(&out_of_memory_);
+        if (!h) {
+            err = out_of_memory_ ? "out of device memory for the array" : "the array's new backing could not be created";
+            return false;
+        }
+        if (!vmm::map_handle(base_ + at, gran_, h)) {
+            reservoir_->give(h);
+            unusable_ = true;   // a failed map may leave the range in an unknown state
+            err = "the array's new backing could not be mapped";
+            return false;
+        }
+        bool idle = false;
+        if (!clear_extent(base_ + at, gran_, idle, (cudaStream_t) stream)) {
+            if (idle && vmm::unmap_only(base_ + at, gran_)) {
+                reservoir_->give(h);
+            } else {   // still mapped: recorded for the destructor, its page not given back
+                extents_.insert(extents_.begin(), Extent{at, gran_, h});
+                unusable_ = true;
+            }
+            err = "cannot initialize the array's new backing";
+            return false;
+        }
+        extents_.insert(extents_.begin(), Extent{at, gran_, h});
+        front_ = at;
+    }
     while (front_ > lo) {   // downwards from the front, so what a failed step leaves backed is one run
         const uint64_t at = step_extents_ ? std::max(lo, (front_ - 1) / step_ * step_) : lo;
         if (!map_extent(at, front_ - at, true, err, stream)) return false;

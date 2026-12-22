@@ -1,6 +1,6 @@
 // core::ElasticArray: growing by steps keeps every byte already backed at its address, zeroes the new bytes, and `growth`
 // names exactly what a grow maps; a trim followed by a grow zeroes again; a grow or a session's back that fails part way
-// gives back what it mapped. Needs a CUDA device; skips (77) without one.
+// gives back what it mapped; a released front comes back and a run may start past it. Needs a CUDA device; skips (77) without one.
 #include "basalt/core/elastic_array.hpp"
 #include "basalt/core/kv_reservoir.hpp"
 #include "basalt/core/pooled_kv.hpp"
@@ -17,9 +17,9 @@
 
 namespace {
 int fails = 0;
-void check(bool ok, const char* what) {
+void check(bool ok, const std::string& what) {
     if (!ok) {
-        std::printf("FAIL %s\n", what);
+        std::printf("FAIL %s\n", what.c_str());
         ++fails;
     }
 }
@@ -167,6 +167,50 @@ int main() {
         check(pk.growth(6) == 4 * gran, "growth counts from what is backed");
         pk.trim(0, shared);
         check(pk.backing() == 0 && shared.pool.free() == kBudget && shared.reservoir.owned_pages() == 0, "trim(0) gives everything back");
+    }
+    // a released front brought back, and a run that starts past the first position, from the caches' own mappings and from a
+    // held floor's pages
+    for (const bool held : {false, true}) {
+        const std::string of = held ? " (a held floor)" : "";
+        basalt::core::SharedKvPool shared;
+        constexpr uint64_t kBudget = 1ull << 40;
+        shared.pool.set_budget(kBudget);
+        if (held) check(shared.hold_floor(5 * gran, err), "hold a floor of five pages");
+        basalt::core::PooledKv pk;
+        uint8_t* cells = static_cast<uint8_t*>(pk.add(gran, 64, err, true));
+        check(cells != nullptr, "a cache of a granule a position");
+        if (!cells) continue;
+        const auto holds = [&](int64_t cell, uint8_t value) {
+            std::vector<uint8_t> h(gran);
+            if (cudaMemcpy(h.data(), cells + (uint64_t) cell * gran, gran, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+            for (const uint8_t b : h)
+                if (b != value) return false;
+            return true;
+        };
+        bool refused = false;
+        check(pk.back(10, shared, nullptr, refused, err), "back ten positions" + of);
+        for (int c = 0; c < 10; ++c) check(cudaMemset(cells + (uint64_t) c * gran, c + 1, gran) == cudaSuccess, "write a position" + of);
+        pk.release_front(6, shared);
+        check(pk.front() == 6 && pk.backing() == 4 * gran && shared.pool.free() == kBudget - 4 * gran, "the front goes back to the pool" + of);
+        const bool back = pk.restore_front(3, shared, nullptr, refused, err);
+        check(back && !refused, "the front comes back" + of);
+        if (back) {
+            check(pk.front() == 3 && pk.backing() == 7 * gran && shared.pool.free() == kBudget - 7 * gran, "and is counted" + of);
+            bool zeros = true, kept = true;
+            for (int c = 3; c < 6; ++c) zeros = zeros && holds(c, 0);
+            for (int c = 6; c < 10; ++c) kept = kept && holds(c, (uint8_t) (c + 1));
+            check(zeros, "its positions are zero" + of);
+            check(kept, "the positions after it are unchanged" + of);
+        }
+        pk.drop_cells(shared, 20);
+        check(pk.backing() == 0 && pk.backed() == 20 && shared.pool.free() == kBudget, "every cell dropped, the next run from 20" + of);
+        check(pk.back(24, shared, nullptr, refused, err) && pk.front() == 20 && pk.backing() == 4 * gran, "back maps from there" + of);
+        check(holds(20, 0) && holds(23, 0), "its positions are zero again" + of);
+        pk.drop_cells(shared);
+        check(pk.back(2, shared, nullptr, refused, err) && pk.front() == 0 && pk.backing() == 2 * gran, "and from the start again" + of);
+        pk.trim(0, shared);
+        check(pk.backing() == 0 && shared.pool.free() == kBudget, "trim(0) gives everything back" + of);
+        if (held) check(shared.reservoir.owned_pages() == 5 && shared.reservoir.free_pages() == 5, "the floor is whole again");
     }
     check(cudaGetLastError() == cudaSuccess, "no sticky error");
     std::printf(fails == 0 ? "elastic_array_test: ok\n" : "elastic_array_test: %d failures\n", fails);

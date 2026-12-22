@@ -93,8 +93,9 @@ public:
     bool restore_front(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err);
     /// The first position every per-position cache backs (0 until release_front).
     int64_t front() const;
-    /// Every per-position cache unmapped (the fixed regions stay): the next back maps cells from position 0 again.
-    void drop_cells(SharedKvPool& shared);
+    /// Every per-position cache unmapped (the fixed regions stay): the next back maps cells from position `from` (rounded
+    /// down to a step), the positions before it a released front's.
+    void drop_cells(SharedKvPool& shared, int64_t from = 0);
     /// The far tier's magnifier: positions [pos, pos + n) below front() backed again, an island of each per-position
     /// cache (whole granules of each), taken from `shared`, not cleared. False with nothing counted when the pool is short
     /// (`refused`) or a map failed (`err`).

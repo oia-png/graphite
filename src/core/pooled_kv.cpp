@@ -196,8 +196,10 @@ void PooledKv::trim(int64_t positions, SharedKvPool& shared) {
     backed_ = std::min(backed_, cells);
 }
 
-void PooledKv::drop_cells(SharedKvPool& shared) {
+void PooledKv::drop_cells(SharedKvPool& shared, int64_t from) {
     if (arrays_.empty()) return;
+    from = std::max<int64_t>(from, 0);
+    int64_t low = from;
     const std::lock_guard<std::mutex> lk(shared.mu);
     uint64_t freed = 0;
     for (size_t i = 0; i < arrays_.size(); ++i) {
@@ -206,9 +208,11 @@ void PooledKv::drop_cells(SharedKvPool& shared) {
         const uint64_t before = arrays_[i]->mapped();
         arrays_[i]->trim(0, &shared.reservoir);
         freed += before - arrays_[i]->mapped();
+        arrays_[i]->start_at(std::min<uint64_t>((uint64_t) from * cell_[i], arrays_[i]->capacity()));
+        low = std::min<int64_t>(low, (int64_t) (arrays_[i]->backed() / cell_[i]));
     }
     shared.pool.give(freed);
-    backed_ = 0;
+    backed_ = low;
 }
 
 void PooledKv::release_front(int64_t positions, SharedKvPool& shared) {

@@ -43,7 +43,11 @@ public:
     /// Gives back the whole allocations that lie before `bytes` (the device is synchronised first): the bytes before
     /// front() are not backed any more. The allocation that holds `bytes` and everything after it stay.
     void release_front(uint64_t bytes);
-    /// Backs the bytes from `bytes` (rounded down to a step) up to front() again, zeroed on `stream`. False with `err`.
+    /// With nothing backed: the next grow starts at `bytes` rounded down to a step, and the bytes before it stay unbacked
+    /// (they are a released front's). Nothing changes while anything is backed.
+    void start_at(uint64_t bytes);
+    /// Backs the bytes from `bytes` (rounded down to a step) up to front() again, zeroed on `stream`, from where the array's
+    /// pages come (its reservoir, or its own mappings). False with `err`.
     bool restore_front(uint64_t bytes, std::string& err, void* stream = nullptr);
     /// The device bytes restore_front(bytes) would back.
     uint64_t front_growth(uint64_t bytes) const;
