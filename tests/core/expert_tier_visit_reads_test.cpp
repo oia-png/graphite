@@ -1,0 +1,140 @@
+// tests/core/expert_tier_visit_reads_test.cpp - with ExpertTierSpec::visit_reads the visits own the RAM places: a lookup
+// moves no place, read_visit never takes the place of an expert the visit uses, and every expert read lands its own bytes
+// in its place; the pack is not mapped (needs a GPU).
+#include "basalt/core/expert_tier.hpp"
+
+#include "basalt/core/loader.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/platform/file.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+using namespace basalt;
+
+static int g_fail = 0;
+#define CHECK(c)                                                              \
+    do {                                                                      \
+        if (!(c)) {                                                           \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
+            ++g_fail;                                                         \
+        }                                                                     \
+    } while (0)
+
+namespace {
+constexpr int kLayers = 3, kExperts = 48, kRam = 8, kSlots = 4, kDim = 256, kQ4K = 12;
+}  // namespace
+
+int main() {
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
+        std::printf("expert_tier_visit_reads_test: no GPU, skipped\n");
+        return 77;
+    }
+    const kernels::NativeExpertLayout L = kernels::native_expert_layout(kQ4K, kQ4K, kDim, kDim);
+    const uint64_t blob = L.bytes;
+    const std::string path = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_visit_reads_test.bin";
+    std::vector<uint8_t> data((size_t) kLayers * kExperts * blob);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = (uint8_t) (i / blob * 7 + i % 251);   // each blob its own bytes
+    {
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        f.write((const char*) data.data(), (std::streamsize) data.size());
+    }
+    const int fd = platform::open_fd_utf8(path);
+    CHECK(fd >= 0);
+    if (fd < 0) return 1;
+    const auto expected = [&](int l, int e) { return data.data() + ((size_t) l * kExperts + (size_t) e) * blob; };
+
+    for (const bool pool : {false, true}) {
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "test";
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.top_k = 1;
+        spec.n_embd = kDim;
+        spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = kRam;   // the rest of the experts stay in the file
+        spec.diag_tier_vram = kSlots;
+        spec.diag_tier_frozen = true;   // no promotion: only the visits' reads move bytes
+        spec.visit_reads = true;
+        spec.diag_layer_places = !pool;
+        core::ExpertTier tier(spec);
+        float* h_rows = nullptr;
+        CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+        core::LoadPlan plan;
+        std::string err;
+        core::ExpertTier::Reserve reserve;
+        bool ok = tier.open(reserve, h_rows, plan, err);
+        if (ok) {
+            core::Loader loader;
+            ok = loader.run(plan, err) && tier.attach(err);
+        }
+        if (!ok) std::fprintf(stderr, "open: %s\n", err.c_str());
+        CHECK(ok);
+        if (!ok) return 1;
+        CHECK(tier.visit_reads());
+        CHECK(!tier.file_mapped());
+
+        // every expert of `l` with a RAM place holds its own bytes there
+        const auto places_hold = [&](int l) {
+            for (int e = 0; e < kExperts; ++e) {
+                if (tier.ram_table()[(size_t) l * kExperts + e] < 0) continue;
+                const uint8_t* p = tier.host_blob(l, e);
+                if (!p || std::memcmp(p, expected(l, e), blob) != 0) return false;
+            }
+            return true;
+        };
+        const int layer = 1;
+        std::vector<int32_t> file_ids, ram_ids;
+        for (int e = 0; e < kExperts; ++e) {
+            if (tier.locate(layer, e).dev) continue;
+            (tier.ram_table()[(size_t) layer * kExperts + e] < 0 ? file_ids : ram_ids).push_back(e);
+        }
+        CHECK(file_ids.size() >= 4 && ram_ids.size() >= 4);
+        file_ids.resize(4);
+        // a lookup (a window late) reads nothing and moves no place; a file expert has no host bytes
+        const std::vector<int32_t> before = tier.ram_table();
+        tier.begin_token(1);
+        core::ExpertTier::Lookup lk;
+        CHECK(tier.lookup(layer, file_ids.data(), (int) file_ids.size(), lk, err));
+        CHECK(tier.await_reads(err));
+        CHECK(tier.ram_table() == before);
+        CHECK(tier.host_blob(layer, file_ids[0]) == nullptr);
+        // a visit using two of the layer's RAM experts beside the four file ones
+        std::vector<int32_t> in_use(file_ids);
+        in_use.push_back(ram_ids[0]);
+        in_use.push_back(ram_ids[1]);
+        std::vector<std::pair<const uint8_t*, int>> used;   // the places the visit computes from
+        for (int i = 4; i < 6; ++i) used.push_back({tier.host_blob(layer, in_use[(size_t) i]), in_use[(size_t) i]});
+        std::vector<const uint8_t*> host(file_ids.size(), nullptr);
+        const int started = tier.read_visit(layer, file_ids.data(), (int) file_ids.size(), in_use.data(), (int) in_use.size(), host.data());
+        CHECK(started == 4);
+        CHECK(tier.await_reads(err));
+        for (size_t i = 0; i < file_ids.size(); ++i)
+            CHECK(host[i] && std::memcmp(host[i], expected(layer, file_ids[i]), blob) == 0);
+        for (const auto& [p, e] : used) CHECK(std::memcmp(p, expected(layer, e), blob) == 0);   // never a used place
+        CHECK(tier.visit_evicted().size() == 4);
+        for (const int32_t o : tier.visit_evicted()) {
+            CHECK(std::find(in_use.begin(), in_use.end(), o % kExperts) == in_use.end() || o / kExperts != layer);
+            CHECK(tier.ram_table()[(size_t) o] < 0);
+            if (!pool) CHECK(o / kExperts == layer);
+        }
+        for (int l = 0; l < kLayers; ++l) CHECK(places_hold(l));
+        cudaFreeHost(h_rows);
+    }
+    platform::close_fd(fd);
+    std::printf("expert_tier_visit_reads_test: %s\n", g_fail ? "FAILED" : "ok");
+    return g_fail ? 1 : 0;
+}
