@@ -49,9 +49,14 @@ void kvtc_gather(const KvtcPools& pools, const int32_t* blocks, const int32_t* p
 
 /// C [M][N] = A [M][K] * B^T, B [N][K] half (the basis rows).
 void kvtc_gemm_nt(const float* A, const uint16_t* B, float* C, int64_t M, int64_t N, int64_t K, void* stream);
-/// C [M][N] = A [M][K] * B [K][col0 .. col0 + N) (row stride ldb, half) + mean[col0 + n].
+/// C [M][N] = A [M][K] * B [K][col0 .. col0 + N) (row stride ldb, half) + mean[col0 + n], on tensor cores: A rounded
+/// to fp16 as it is loaded (the decode attention's loaders round the coefficients so too), fp32 sums. Against
+/// kvtc_gemm_nn_f32 an output moves by at most about 2^-11 of sum_k |A B| (kvtc_gemm_parity).
 void kvtc_gemm_nn(const float* A, const uint16_t* B, int64_t ldb, int64_t col0, const float* mean, float* C, int64_t M,
                   int64_t N, int64_t K, void* stream);
+/// The same in fp32 throughout (the parity test's reference).
+void kvtc_gemm_nn_f32(const float* A, const uint16_t* B, int64_t ldb, int64_t col0, const float* mean, float* C,
+                      int64_t M, int64_t N, int64_t K, void* stream);
 
 /// Records [n_blocks][rec_bytes] <- the symbols of Yk / Yv [4 * n_blocks][kept]: per position K's then V's components,
 /// LSB first, a block's 4 positions back to back.

@@ -5,6 +5,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <mma.h>
 
 namespace basalt::kernels {
 namespace {
@@ -84,6 +85,65 @@ __global__ void scatter_kernel(KvtcPools pools, int layer, const int32_t* __rest
     uint8_t* dst = pools.base[layer] + ((page * NKV + h) * CELLS + cell) * (long long) ROW;
 #pragma unroll
     for (int g = 0; g < 8; ++g) store_fp4(reg[g], lane, dst + g * SLOT);
+}
+
+// C [M][N] = A [M][K] (fp32, rounded to fp16 as loaded) * B [K][col0 ..) (fp16) + add[col0 + n] on tensor cores: 64 x 64
+// tiles, four warps of 32 x 32 (2 x 2 fragments of 16 x 16 x 16), k-steps of 32, fp32 sums; the tile goes out through
+// shared memory (bounds and the mean)
+__global__ void __launch_bounds__(128) gemm_nn_tc_kernel(const float* __restrict__ A, const uint16_t* __restrict__ B,
+                                                         int64_t ldb, int64_t col0, const float* __restrict__ add,
+                                                         float* __restrict__ C, int64_t M, int64_t N, int64_t K) {
+    namespace w = nvcuda::wmma;
+    constexpr int TA = 32 + 8, TB = 64 + 8, TC = 64 + 4;
+    __shared__ __align__(32) unsigned char raw[64 * TC * 4];   // A and B tiles, then the output tile
+    __half* As = reinterpret_cast<__half*>(raw);                 // [64][TA]
+    __half* Bs = As + 64 * TA;                                    // [32][TB]
+    float* Cs = reinterpret_cast<float*>(raw);                    // [64][TC]
+    const int t = threadIdx.x, warp = t >> 5, wm = (warp >> 1) * 32, wn = (warp & 1) * 32;
+    const int64_t m0 = (int64_t) blockIdx.y * 64, n0 = (int64_t) blockIdx.x * 64;
+    w::fragment<w::accumulator, 16, 16, 16, float> acc[2][2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) w::fill_fragment(acc[i][j], 0.0f);
+    for (int64_t k0 = 0; k0 < K; k0 += 32) {
+        for (int e = t; e < 64 * 32; e += 128) {
+            const int r = e / 32, c = e % 32;
+            const int64_t m = m0 + r, k = k0 + c;
+            As[r * TA + c] = (m < M && k < K) ? __float2half_rn(A[m * K + k]) : __float2half_rn(0.0f);
+        }
+        for (int e = t; e < 32 * 64; e += 128) {
+            const int r = e / 64, c = e % 64;
+            const int64_t k = k0 + r, n = n0 + c;
+            Bs[r * TB + c] = (k < K && n < N) ? __ushort_as_half(B[k * ldb + col0 + n]) : __float2half_rn(0.0f);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 16) {
+            w::fragment<w::matrix_a, 16, 16, 16, __half, w::row_major> a[2];
+            w::fragment<w::matrix_b, 16, 16, 16, __half, w::row_major> b[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) w::load_matrix_sync(a[i], As + (wm + 16 * i) * TA + kk, TA);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) w::load_matrix_sync(b[j], Bs + kk * TB + wn + 16 * j, TB);
+#pragma unroll
+            for (int i = 0; i < 2; ++i)
+#pragma unroll
+                for (int j = 0; j < 2; ++j) w::mma_sync(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+            w::store_matrix_sync(Cs + (wm + 16 * i) * TC + wn + 16 * j, acc[i][j], TC, w::mem_row_major);
+    __syncthreads();
+    for (int e = t; e < 64 * 64; e += 128) {
+        const int r = e / 64, c = e % 64;
+        const int64_t m = m0 + r, n = n0 + c;
+        if (m < M && n < N) C[m * N + n] = Cs[r * TC + c] + (add ? add[col0 + n] : 0.0f);
+    }
 }
 
 // 64 x 64 tiles, 256 threads of 4 x 4 outputs, k-steps of 16
@@ -290,6 +350,12 @@ void kvtc_gemm_nt(const float* A, const uint16_t* B, float* C, int64_t M, int64_
 
 void kvtc_gemm_nn(const float* A, const uint16_t* B, int64_t ldb, int64_t col0, const float* mean, float* C, int64_t M,
                   int64_t N, int64_t K, void* stream) {
+    const dim3 g((unsigned) ((N + 63) / 64), (unsigned) ((M + 63) / 64));
+    gemm_nn_tc_kernel<<<g, 128, 0, (cudaStream_t) stream>>>(A, B, ldb, col0, mean, C, M, N, K);
+}
+
+void kvtc_gemm_nn_f32(const float* A, const uint16_t* B, int64_t ldb, int64_t col0, const float* mean, float* C,
+                      int64_t M, int64_t N, int64_t K, void* stream) {
     const dim3 g((unsigned) ((N + 63) / 64), (unsigned) ((M + 63) / 64));
     gemm_kernel<false><<<g, 256, 0, (cudaStream_t) stream>>>(A, B, ldb, col0, mean, C, M, N, K);
 }
