@@ -176,7 +176,8 @@ cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-
 
 ## Flags
 
-- `--max-context N`: default 32,768, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
+- `--max-context N`: default 8,192, as for every model; 1,024 up to 1,048,576 (the model's training length; there is no
+  scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
