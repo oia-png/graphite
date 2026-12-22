@@ -50,8 +50,8 @@ They hold no CUDA libraries and no Python environment. Needs:
   `version 'GLIBC_2.38' not found` and `version 'GLIBCXX_3.4.32' not found`. Build from source on such a host, or use a
   container image; there is no older-baseline archive. A source build on Ubuntu 22.04 needs GCC 13+ and CMake 3.24+,
   which that release does not ship (it has GCC 11.4 and CMake 3.22), so the toolchain has to be raised first.
-- The server's Python environment in a `.venv` at the archive's top directory, which `bin/basalt serve` uses when it is
-  there. [uv](https://docs.astral.sh/uv/getting-started/installation/) makes it with the versions `uv.lock` pins, and
+- Only for `bin/basalt serve --python` and `bin/basalt doctor`: a Python environment in a `.venv` at the archive's top
+  directory (`bin/basalt serve` itself needs none). [uv](https://docs.astral.sh/uv/getting-started/installation/) makes it with the versions `uv.lock` pins, and
   installs a Python 3.12-3.14 when the machine has none:
 
 ```sh
@@ -65,8 +65,9 @@ reads the archive's `data/bench`.
 
 ## Container image
 
-`Dockerfile` builds the engine, the server and the server's venv into one image on a CUDA 13 base: the release archive's tree,
-with the venv and FFmpeg runtime libraries already installed. Building it needs no GPU.
+`Dockerfile` builds the engine and the Python server's venv (it configures with `-DBASALT_PYTHON_ENV=ON`, off elsewhere) into
+one image on a CUDA 13 base: the release archive's tree, with the venv and FFmpeg runtime libraries already installed. The
+entrypoint runs the native front; `--python` after the image name runs the Python one. Building it needs no GPU.
 
 ```sh
 docker build -t basalt .

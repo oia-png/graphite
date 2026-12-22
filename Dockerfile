@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 #
-# Container image for Basalt: the engine, the Python server and its venv on an
-# NVIDIA CUDA 13 runtime.
+# Container image for Basalt: the engine with its native front, and the Python
+# server with its venv, on an NVIDIA CUDA 13 runtime.
 #
 # Build from the repository root:
 #   docker build -t basalt .
@@ -15,9 +15,10 @@
 # installed: bin/, serve/, tools/, data/ and .venv/ under one top directory. A
 # binary finds its install root as the directory above itself, and reads the
 # expert profiles from <install root>/data/profiles, execs the python of
-# <install root>/.venv for `basalt serve` and looks for the basalt-vision
-# sidecar beside itself. The top directory is the same fixed path in both stages
-# because the venv's own scripts name it absolutely.
+# <install root>/.venv for `basalt serve --python` (plain `basalt serve` runs
+# the native front) and looks for the basalt-vision sidecar beside itself. The
+# top directory is the same fixed path in both stages because the venv's own
+# scripts name it absolutely.
 #
 # The server runs as the unprivileged user basalt (uid and gid 1000) and writes
 # only to /data and /tmp, so the image runs with a read-only root
@@ -48,9 +49,10 @@ RUN apt-get update \
 WORKDIR /opt/basalt
 COPY . /opt/basalt/
 
-# The build makes .venv with uv (cmake/python_env.cmake) on the image's /usr/bin/python3, which the final stage has at the
-# same path: never on a Python uv would download into the builder's home, which the final stage does not copy.
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" \
+# BASALT_PYTHON_ENV is off by default; the image has it on, for `basalt serve --python`. The build then makes .venv with uv
+# (cmake/python_env.cmake) on the image's /usr/bin/python3, which the final stage has at the same path: never on a Python
+# uv would download into the builder's home, which the final stage does not copy.
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_PYTHON_ENV=ON -DBASALT_MODELS="${BASALT_MODELS}" \
     && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
        cmake --build build -j"$(nproc)"
 

@@ -1,8 +1,9 @@
 # Building and testing
 
-`cmake --workflow --preset release` configures `build/` and builds every model into `bin/` and the server's Python
-environment into `.venv` (the [README](../README.md)'s quick start). The rest of this page is for builds of your own:
-some models, the tests, another generator. Windows: [platforms](platforms.md).
+`cmake --workflow --preset release` configures `build/` and builds every model into `bin/` (the
+[README](../README.md)'s quick start). It makes no Python environment: only `basalt serve --python` needs one
+([below](#the-servers-python-environment)). The rest of this page is for builds of your own: some models, the tests,
+another generator. Windows: [platforms](platforms.md).
 
 ## What a build needs
 
@@ -23,9 +24,9 @@ needs 3.24.
 ## The server's Python environment
 
 In graphite the environment is off by default: the native front serves with no Python. With `-DBASALT_PYTHON_ENV=ON` (for
-`basalt serve --python`) the `python_env` target, part of every build, runs `uv sync --locked --inexact` in the source tree: `.venv` there gets the
+`basalt serve --python`) the `python_env` target, part of the build then, runs `uv sync --locked --inexact` in the source tree: `.venv` there gets the
 packages `pyproject.toml` names at the versions `uv.lock` pins, and uv installs a Python 3.12-3.14 when the machine has none.
-`basalt serve` runs the server with that interpreter. Packages added to `.venv` by hand are left in place. The build runs it
+`basalt serve --python` runs the server with that interpreter. Packages added to `.venv` by hand are left in place. The build runs it
 again after `pyproject.toml` or `uv.lock` changes, or when `.venv` is deleted.
 
 uv is the one on `PATH`, or `-DBASALT_UV=/path/to/uv`. Without one, the configure downloads the uv release
