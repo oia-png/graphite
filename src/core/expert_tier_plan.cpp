@@ -824,6 +824,8 @@ void ExpertTier::report(const char* tag) const {
         const double ms = pl->ms_multi_gu + pl->ms_multi_down;
         basalt::log::info(s_.area.c_str(), "TIER %s: the CPU pool's batches: %.0f MB in %.1f ms, %.1f GB/s", tag,
                           (double) pl->multi_bytes / 1e6, ms, (double) pl->multi_bytes / 1e6 / (ms > 0 ? ms : 1e-9));
+        for (const std::string& line : pl->worker_report())
+            basalt::log::info(s_.area.c_str(), "TIER %s: the CPU pool's %s", tag, line.c_str());
     }
     if (claimed_now_ > 0)
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld copies windows claimed for themselves", tag, (long long) claimed_now_);

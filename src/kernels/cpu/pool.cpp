@@ -104,7 +104,41 @@ int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
+int64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 }  // namespace
+
+std::vector<ExpertPool::WorkerTimes> ExpertPool::worker_times() const {
+    std::vector<WorkerTimes> out((size_t) n_);
+    for (int i = 0; i < n_; ++i) {
+        const WorkerClock& c = wclock_[(size_t) i];
+        WorkerTimes& t = out[(size_t) i];
+        t.batches = c.batches.load(std::memory_order_relaxed);
+        t.on_p = c.on_p.load(std::memory_order_relaxed);
+        t.missed = c.missed;
+        t.wake_ms = (double) c.wake_ns.load(std::memory_order_relaxed) / 1e6;
+        t.busy_ms = (double) c.busy_ns.load(std::memory_order_relaxed) / 1e6;
+        t.tail_ms = (double) c.tail_ns / 1e6;
+    }
+    return out;
+}
+
+std::vector<std::string> ExpertPool::worker_report() const {
+    std::vector<std::string> lines;
+    const std::vector<WorkerTimes> ts = worker_times();
+    char buf[256];
+    for (size_t i = 0; i < ts.size(); ++i) {
+        const WorkerTimes& t = ts[i];
+        if (t.batches == 0 && t.missed == 0) continue;
+        const double b = t.batches > 0 ? (double) t.batches : 1.0;
+        std::snprintf(buf, sizeof buf, "worker %zu: %lld batches (%lld ended without it, %.0f%% begun on a P-core): wake-up %.3f ms, "
+                      "busy %.3f ms, idle tail %.3f ms a batch", i, (long long) t.batches, (long long) t.missed,
+                      100.0 * (double) t.on_p / b, t.wake_ms / b, t.busy_ms / b, t.tail_ms / b);
+        lines.push_back(buf);
+    }
+    return lines;
+}
 
 void ExpertPool::diag(std::FILE* f) const {
     const uint64_t h = head_.load();
@@ -135,6 +169,7 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     active_.store(n_);
     wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
     for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);
+    wclock_.reset(new WorkerClock[(size_t) n_]);
     hstate_ms_.store(now_ms());
     g_diag_pool.store(this);
     basalt::core::diag_pool_fn().store(&diag_active_pool);
@@ -185,6 +220,7 @@ void ExpertPool::publish() {
     // order at least one of them sees the other's write - the worker sees the new epoch and does not sleep, or
     // the host sees the sleeper and notifies under the mutex the worker holds until it is inside `wait`.
     // On x86 the fetch_add is a locked xadd either way, so this costs the token path nothing.
+    publish_ns_.store(now_ns(), std::memory_order_relaxed);
     epoch_.fetch_add(1, std::memory_order_seq_cst);
     if (sleepers_.load(std::memory_order_seq_cst) != 0) {
         std::lock_guard<std::mutex> lk(sleep_mu_);
@@ -248,12 +284,28 @@ void ExpertPool::worker(int id) {
             continue;
         }
         parked_.fetch_sub(1, std::memory_order_acq_rel);   // leaving the park
+        const bool timed = mode_ == 8 || mode_ == 9;     // a native batch: the worker's clock (worker_times)
+        const int64_t left_at = timed ? now_ns() : 0;
+        if (timed) {
+            WorkerClock& c = wclock_[(size_t) id];
+            c.wake_ns.fetch_add((std::max)((int64_t) 0, left_at - publish_ns_.load(std::memory_order_relaxed)),
+                                std::memory_order_relaxed);
+            if (basalt::platform::current_cpu() < topo_.p_threads) c.on_p.fetch_add(1, std::memory_order_relaxed);
+        }
 
         // Drain: one claim per iteration, so a slow worker takes fewer experts and a fast one takes more, with no
         // schedule made ahead.  Only this epoch's jobs: if the host has already moved on, the claims fail and the
         // worker parks again.
         wstate_[(size_t) id].store(kBetween, std::memory_order_relaxed);
         drain(id, seen);
+        if (timed) {
+            WorkerClock& c = wclock_[(size_t) id];
+            const int64_t end = now_ns();
+            c.busy_ns.fetch_add(end - left_at, std::memory_order_relaxed);
+            c.batches.fetch_add(1, std::memory_order_relaxed);
+            c.drain_end.store(end, std::memory_order_relaxed);
+            c.last_epoch.store(seen, std::memory_order_release);
+        }
         wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
         parked_.fetch_add(1, std::memory_order_acq_rel);   // back at the park
     }
@@ -942,6 +994,16 @@ void ExpertPool::finish_split_multi_native() {
     if (pend_tasks_ > 0) {
         drain(-1, pend_epoch_);
         wait_done(pend_tasks_);
+        {   // each worker's idle tail: from its last task until now (one that has not left the drain yet counts none)
+            const int64_t end = now_ns();
+            for (int i = 0; i < n_; ++i) {
+                WorkerClock& c = wclock_[(size_t) i];
+                if (c.last_epoch.load(std::memory_order_acquire) == pend_epoch_)
+                    c.tail_ns += (std::max)((int64_t) 0, end - c.drain_end.load(std::memory_order_relaxed));
+                else
+                    ++c.missed;
+            }
+        }
         hstate_.store(kIdle, std::memory_order_relaxed);
         hstate_ms_.store(now_ms(), std::memory_order_relaxed);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pend_t0_).count();
