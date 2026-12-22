@@ -56,6 +56,11 @@ void kvtc_unpack(const uint8_t* in, const KvtcQuant& qk, const KvtcQuant& qv, in
 void kvtc_scatter(const KvtcPools& pools, int layer, const int32_t* blocks, const int32_t* phys, int64_t n_blocks,
                   bool keys, const float* cos_tab, const float* sin_tab, const float* Xl, void* stream);
 
+/// The calibration's sums (core/kv_tiers/kvtc_tap.hpp) over X [rows][dims] fp32 (dims a multiple of 64): G += the
+/// upper 64 x 64 tiles of X^T X, tile (i, j), i <= j, at G + (i * T - i * (i - 1) / 2 + j - i) * 4096 row-major
+/// (T = dims / 64); s1 [dims] (fp64) += the column sums.
+void kvtc_gram(const float* X, int64_t rows, int64_t dims, float* G, double* s1, void* stream);
+
 /// out [n][dim] fp16 <- in [n][dim] half (indexer keys with RoPE removed), rotated by RoPE at pos0 + i * pos_step (NEOX
 /// pairs over the first n_rot dimensions, tables [pos][n_rot / 2]).
 void kvtc_pooled_rope(const uint16_t* in, int64_t n, int dim, int n_rot, const float* cos_tab, const float* sin_tab,

@@ -218,6 +218,52 @@ __global__ void unpack_kernel(const uint8_t* __restrict__ in, KvtcQuant qk, Kvtc
     }
 }
 
+// grid (T, T), 256 threads of 4 x 4 outputs, rows in steps of 16: tile (blockIdx.y, blockIdx.x) of X^T X, upper only
+__global__ void gram_kernel(const float* __restrict__ X, int64_t rows, int64_t dims, float* __restrict__ G) {
+    const int64_t ti = blockIdx.y, tj = blockIdx.x, T = dims / 64;
+    if (ti > tj) return;
+    __shared__ float As[16][64 + 1];
+    __shared__ float Bs[16][64 + 1];
+    const int tx = threadIdx.x % 16, ty = threadIdx.x / 16;
+    float acc[4][4] = {};
+    for (int64_t r0 = 0; r0 < rows; r0 += 16) {
+        for (int e = threadIdx.x; e < 16 * 64; e += 256) {
+            const int kk = e / 64, c = e % 64;
+            const int64_t r = r0 + kk;
+            As[kk][c] = r < rows ? X[r * dims + ti * 64 + c] : 0.0f;
+            Bs[kk][c] = r < rows ? X[r * dims + tj * 64 + c] : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            float a[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = As[kk][ty * 4 + i];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) b[j] = Bs[kk][tx * 4 + j];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] += a[i] * b[j];
+        }
+        __syncthreads();
+    }
+    float* g = G + (ti * T - ti * (ti - 1) / 2 + (tj - ti)) * 4096;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) g[(ty * 4 + i) * 64 + tx * 4 + j] += acc[i][j];
+}
+
+// one column a thread
+__global__ void colsum_kernel(const float* __restrict__ X, int64_t rows, int64_t dims, double* __restrict__ s1) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= dims) return;
+    double s = 0;
+    for (int64_t r = 0; r < rows; ++r) s += (double) X[r * dims + c];
+    s1[c] += s;
+}
+
 // one row a block of 128 threads: element d; pairs (i, i + n_rot / 2) for i < n_rot / 2 rotated
 __global__ void pooled_rope_kernel(const uint16_t* __restrict__ in, int dim, int n_rot, const float* __restrict__ cos_tab,
                                    const float* __restrict__ sin_tab, int64_t pos0, int64_t pos_step,
@@ -245,6 +291,13 @@ void kvtc_pooled_rope(const uint16_t* in, int64_t n, int dim, int n_rot, const f
     if (n <= 0) return;
     pooled_rope_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>(in, dim, n_rot, cos_tab, sin_tab, pos0, pos_step,
                                                                          out);
+}
+
+void kvtc_gram(const float* X, int64_t rows, int64_t dims, float* G, double* s1, void* stream) {
+    if (rows <= 0 || dims <= 0 || dims % 64 != 0) return;
+    const unsigned T = (unsigned) (dims / 64);
+    gram_kernel<<<dim3(T, T), 256, 0, (cudaStream_t) stream>>>(X, rows, dims, G);
+    colsum_kernel<<<(unsigned) ((dims + 255) / 256), 256, 0, (cudaStream_t) stream>>>(X, rows, dims, s1);
 }
 
 void kvtc_gather(const KvtcPools& pools, const int32_t* blocks, const int32_t* phys, int64_t n_blocks, bool keys,

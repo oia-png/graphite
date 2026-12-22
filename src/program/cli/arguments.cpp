@@ -287,6 +287,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::kv_archive_dir: o.kv_archive_dir = text; break;
     case Flag::kv_archive_codec: o.kv_archive_codec = text; break;
     case Flag::kv_archive_memory: o.kv_archive_memory = !(text == "off" || text == "0" || text == "false"); break;
+    case Flag::memory: o.memory = std::max<long long>(0, v.number); break;
     case Flag::ple_io: o.ple_io = text; break;
     case Flag::spec: o.spec = (int) v.number; o.spec_given = true; break;
     case Flag::spec_oracle: o.spec_oracle = text; break;

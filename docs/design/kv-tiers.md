@@ -135,9 +135,9 @@ bytes E2M1 nibbles (value j the low nibble of byte j, j + 16 the high one); valu
   NVFP4 in fp32 (exact); the decoder writes NVFP4 with the writer's group rules (`kv4_group_scale`, `kv4_group_code`,
   the lane layout of `kv_q4.cu`'s `fp4_group`). Writing NVFP4 again from decoded values rounds a second time (the
   scale follows the decoded group's largest value): a block brought back from KVTC carries the codec's error plus that.
-- The existing calibration file loads unchanged (KVTCQW40 v1); its bit allocation was fitted on q4_0-noised values. A
-  C++ calibrator over NVFP4-decoded pages is the follow-up. `--kv-archive-codec` needs `--kv nvfp4`; `none` is exact
-  records.
+- Calibration files (KVTCQW40 v1) come from the engine's own tap over NVFP4-decoded pages and `basalt kvtc fit`
+  ([kvtc-native](kvtc-native.md)); a file fitted on q4_0 pages also loads. `--kv-archive-codec` needs `--kv nvfp4`;
+  `none` is exact records.
 - Codec identity: `Codec::id()` = FNV-1a 64 of the calibration file. A part gets the mark `part-<id>.codec`; the meta
   stays format 2 (the 0.7.0-based build reads such parts and leaves the mark). A part marked by another codec is not
   searched; a part without a mark is adopted under the codec of the first start that reads it (logged).
@@ -176,5 +176,5 @@ earlier conversations in a new one, also after a restart; KL and top-1 against t
    file under the live-file rule.
 4. One magnifier, one archive store and one set of flags for both families; `ArchiveStore`, `Mover` and `Zone` out of
    `Tiers`; the old files removed.
-5. More forms and formats: GQA int8 and NVFP4 caches, packed pages for QSA, the host form beside the archive; a C++ KVTC
-   calibrator over NVFP4 pages.
+5. More forms and formats: GQA int8 and NVFP4 caches, packed pages for QSA (KVTC records read natively and the
+   MEMORY mode: [kvtc-native](kvtc-native.md)), the host form beside the archive.

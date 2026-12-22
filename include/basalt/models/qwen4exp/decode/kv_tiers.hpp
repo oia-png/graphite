@@ -23,9 +23,9 @@ namespace qsa_tiers {
 kv_tiers::Tiers& tiers();
 
 /// Before the sessions are built: the window in cells (0: off), the magnifier's cells per layer, the block (page) in
-/// cells, the folder, a KVTC calibration (empty or "none": exact records).
+/// cells, the folder, a KVTC calibration (empty or "none": exact records), the MEMORY mode's cells on the card (0: off).
 void configure(int64_t window_cells, int64_t magnifier_cells, int64_t page_cells, const std::string& dir,
-               const std::string& codec);
+               const std::string& codec, int64_t memory_cells);
 bool on();
 /// The VRAM slots of a layer's ring.
 int64_t ring_pages();

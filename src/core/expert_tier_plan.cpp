@@ -699,6 +699,14 @@ void ExpertTier::grow() {
 bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
     if (!await_reads(err)) return false;
     const size_t base = (size_t) layer * n_expert_;
+    const bool late = !late_.empty();
+    if (late) {   // neither the lookup's experts nor the experts of the reads promised already give a place
+        late_busy_.assign(ids, ids + k);
+        for (const LateRead& r : late_[(size_t) layer]) {
+            late_busy_.push_back(r.expert);
+            late_busy_.push_back(r.victim);
+        }
+    }
     blobs_.clear();
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
@@ -707,8 +715,16 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
             continue;
         }
-        const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
+        if (late && std::find(late_busy_.begin() + k, late_busy_.end(), e) != late_busy_.end()) continue;   // promised already
+        const int v = late ? core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, late_busy_.data(), (int) late_busy_.size())
+                           : core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
         if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
+        if (late) {   // the window in flight may still read v's place: the read waits for start_late
+            late_[(size_t) layer].push_back({e, v});
+            late_busy_.push_back(e);
+            late_busy_.push_back(v);
+            continue;
+        }
         ram_idx_[base + e] = ram_idx_[base + v];
         ram_idx_[base + v] = -1;
         place_owner_[(size_t) ram_idx_[base + e]] = (int32_t) (base + (size_t) e);
@@ -790,6 +806,27 @@ int ExpertTier::read_visit(int layer, const int32_t* want, int n, const int32_t*
     read_ += (int64_t) blobs_.size();
     reads_.start(blobs_);
     return (int) blobs_.size();
+}
+
+void ExpertTier::start_late(int layer) {
+    std::vector<LateRead>& rs = late_[(size_t) layer];
+    if (rs.empty()) return;
+    if (std::string err; !await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
+    const size_t base = (size_t) layer * n_expert_;
+    blobs_.clear();
+    for (const LateRead& r : rs) {
+        // (a victim that has lost its place since, or an expert that has one, has nothing to move)
+        if (ram_idx_[base + (size_t) r.victim] < 0 || ram_idx_[base + (size_t) r.expert] >= 0) continue;
+        const int32_t p = ram_idx_[base + (size_t) r.victim];
+        ram_idx_[base + (size_t) r.expert] = p;
+        ram_idx_[base + (size_t) r.victim] = -1;
+        place_owner_[(size_t) p] = (int32_t) (base + (size_t) r.expert);
+        blobs_.push_back({blob_off_at(layer, r.expert), blob_bytes_at(layer, r.expert), place_ptr(p)});
+    }
+    rs.clear();
+    if (blobs_.empty()) return;
+    read_ += (int64_t) blobs_.size();
+    reads_.start(blobs_);
 }
 
 uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {

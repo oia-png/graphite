@@ -4,11 +4,19 @@
 // Host logic only.
 #pragma once
 #include "basalt/core/kv_tiers/block_ring.hpp"
+#include "basalt/core/kv_tiers/packed_ring.hpp"
 
 #include <cstdint>
 #include <vector>
 
 namespace basalt::core::kv_tiers {
+
+/// Where the entries of blocks without a slot come from: the card's packed copies (MEMORY mode) and whether the table
+/// shows them (decode reads them) or hides them (the prompt path does not read them).
+struct PackedView {
+    const PackedRing* ring = nullptr;
+    bool shown = false;
+};
 
 class TierTable {
 public:
@@ -27,9 +35,11 @@ public:
     void set_hidden(int64_t b);
     void set(int64_t b, int32_t entry);
 
-    /// The entries of the ring's changed blocks from its view: a block with a slot exact there, the others hidden; the
-    /// ring is clean after.
-    void sync(BlockRing& ring);
+    /// The entries of the ring's changed blocks from its view: a block with a slot exact there, the others packed when
+    /// `packed` shows a copy of them, else hidden; the ring is clean after.
+    void sync(BlockRing& ring, const PackedView& packed = {});
+    /// Block b's entry from the ring and the packed copies, as sync() writes it.
+    void refresh(int64_t b, const BlockRing& ring, const PackedView& packed);
 
     /// The entries changed since the last mark_uploaded(): [changed_lo(), changed_hi()], none when hi < lo.
     bool changed() const { return hi_ >= lo_; }

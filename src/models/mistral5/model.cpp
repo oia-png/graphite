@@ -495,6 +495,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.read_depth = (int) core::exp_flag("read-depth", 0);
     s.diag_layer_places = core::exp_flag("file-path") < 3;
     s.diag_card_places = core::exp_flag("file-path") < 4;
+    // (ExpertTierSpec::reads_after_window stays off: the doorbell's layer locks keep the old path's late reads off the
+    // window's places, and its issue_copies holds tier_mu, which a host wait for a merge there must not)
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops

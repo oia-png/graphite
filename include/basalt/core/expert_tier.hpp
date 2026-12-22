@@ -149,6 +149,13 @@ struct ExpertTierSpec {
     bool diag_layer_places = false;
     /// A/B: the RAM places of experts a card holds give way by recency like the others, not before them.
     bool diag_card_places = false;
+    /// A model whose windows read the RAM places from tables written before the lookups that pick the places a file read
+    /// takes (a doorbell's lookups run a window late, or just before the window that reads the tables written earlier):
+    /// such a read must not land in a place the window in flight may still read. Its lookup promises it the victim's
+    /// place, and the place changes hands and the read starts only once issue_after() has seen the window's visit of
+    /// the layer end, or at settle() (no window in flight); until then the victim keeps its place and the expert stays in
+    /// the file. False: a lookup's reads start at once, for a model that computes the layer after the lookup.
+    bool reads_after_window = false;
     /// The prompt path's host buffers, which are allocated before the RAM tier is sized beside them. Each is optional.
     struct Host {
         std::function<bool(std::string&)> open;                 ///< before the RAM tier is sized
@@ -344,6 +351,7 @@ public:
     /// `layer`'s queued copies (promotions, second card moves) go out whole once `ev` (an event of any card) is reached:
     /// a model whose windows read the places from tables of their own, which keep the experts where they were until
     /// the copies land, issues them behind the layer's experts in the next window and lands them (settle) after it.
+    /// With ExpertTierSpec::reads_after_window the layer's promised file reads start once the host has seen `ev`.
     void issue_after(int layer, cudaEvent_t ev);
     static constexpr int kAllPieces = 1 << 20;
     /// Starts the bus copy of the pinned misses of `lk` beyond the CPU's half (core::policy::bus_count) into the VRAM tier; those
@@ -574,6 +582,14 @@ private:
     /// Gives the file experts of `ids` the RAM places of the layer's least recently used pinned experts outside `ids`
     /// and starts reading them there; `reading[i]` marks those of `ids`.
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
+    /// With reads_after_window: a file read a lookup promised, `expert` into `victim`'s place (layer * n_expert indices).
+    struct LateRead {
+        int32_t expert, victim;
+    };
+    std::vector<std::vector<LateRead>> late_;   ///< [layer] the reads promised and not started
+    std::vector<int32_t> late_busy_;            ///< read_misses: the lookup's experts and the layer's promised ones
+    /// The layer's promised reads: the places change hands and the reads start (after the batch before landed).
+    void start_late(int layer);
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
     uint64_t slot_total() const { return (uint64_t) (base_slots() + (int64_t) n_layers_ * ext_per_layer_); }   ///< slot numbers in use

@@ -40,6 +40,7 @@ struct Config {
     int64_t block_cells = 4;       ///< the model's block
     std::string dir;               ///< --kv-archive-dir (empty: the temporary folder)
     std::string codec;             ///< --kv-archive-codec (empty: exact records)
+    int64_t memory_cells = 0;      ///< --memory: cells past the window kept coded on the card (0: off; needs a codec)
 };
 
 /// What a model registers per layer (its hooks as data).
@@ -55,6 +56,7 @@ struct LayerSpec {
     const float* sin_tab = nullptr;
     int n_rot = 0;
     double rope_base = 0;             ///< their base: block keys are stored without RoPE in parts
+    bool packed = false;              ///< its decode attention reads packed blocks (the MEMORY mode shows them)
 };
 
 /// Scores `n` block keys (device, FP16 [n + 2][key_dim], turned to mid-zone positions; rows n and n + 1 zero: the tail

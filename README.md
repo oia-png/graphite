@@ -62,8 +62,10 @@ the RAM guard fired on either engine.
 
 On this branch (Basalt 0.10.0, `--kv nvfp4`, the tiers in core), single runs on the same machine: the six facts of a
 1,027,794-token prompt read in 10.1 min (1,688 tok/s) with the KVTC codec, all six right (the password given this
-time, "4780" for 4,780); 383,333 tokens in 1.7 min with exact records (the password declined) and 2.5 min with the
-codec and its error check; three facts of an earlier conversation recalled in new ones, also after a restart. Decode
+time, "4780" for 4,780), and again in 11.7 min with the codec file of graphite's own calibrator (the same six, the
+same "4780"); 383,333 tokens in 1.7 min with exact records (the password declined) and 2.5 min with the codec and its
+error check (all six with either file); three facts of an earlier conversation recalled in new ones, also after a
+restart. Decode
 on ten short prompts 78 tok/s on the 128K configuration and 81 tok/s on the 1M one; a 3,800-token prompt read at 3,170
 and 2,624 tok/s.
 
@@ -96,17 +98,17 @@ greedy answers differ from plain decoding on MMVQ.
 - This branch merges Basalt 0.10.0, which removed the Q4_0 K/V cache (`--kv q4_0`) that the release's 1M configuration
   ran on. Here the window, archive, magnifier and parts live in the engine core and the attention selection reads the
   archive's hidden blocks from its block table ([kv-tiers](docs/design/kv-tiers.md)); the 1M configuration runs on
-  `--kv nvfp4`, with or without `--kv-archive-codec`. The codec file in use was calibrated on Q4_0 pages: on NVFP4 its
-  1-bit records come back with a relative error of 0.26 (K) and 0.35 (V) against the exact pages; a calibration over
-  NVFP4 pages is not made yet.
+  `--kv nvfp4`, with or without `--kv-archive-codec`. Codec files are made by graphite's own calibrator over NVFP4
+  pages ([kvtc-native](docs/design/kvtc-native.md)): at 1 bit a value its records came back from a 400K-token read with
+  a relative error of 0.24 (K) and 0.27 (V) against the exact pages, where the Python file made on Q4_0 pages gave 0.26
+  and 0.35.
 - A new conversation chooses its memory zone only from a read of 64 tokens or more: a shorter first message does not
   recall earlier conversations.
 - The 1M configuration and the dense far tier keep one conversation at a time. On small dense models (1-3B) the far
   tier's compressed pages lose facts the full cache keeps; Qwen3-8B and Qwen4 keep them.
 - The dense decoder family keeps an fp16 K/V cache; the tile format runs with one session.
-- The KVTC calibrator (the codec file for `--kv-archive-codec`) is not in this release: without it the archive keeps
-  the K/V pages as they are, about 4.5 times the disk, and conversations are not kept as parts (no memory across
-  conversations).
+- No codec file ships with the repository: it is made per model (below). Without one the archive keeps the K/V pages
+  as they are, about 4.5 times the disk, and conversations are not kept as parts (no memory across conversations).
 - The benchmark scripts are not in this repository yet, and the long-context checks are synthetic facts in long text,
   not RULER or LongBench.
 - Basalt's own models (DeepSeek, GLM, Gemma, Mistral 5 Nano, Muse Glimmer and the others) run as in Basalt 0.10.0, through
@@ -149,8 +151,11 @@ For a million tokens, the model entry adds the window and the archive (one conve
 ```
 
 Without `kv-archive-codec` the archive keeps the K/V as it is (about 4.5 times the disk of the 1-bit KVTC records)
-and conversations are not kept as parts. The KVTC codec file (`--kv-archive-codec`) is a calibration of the model's K/V;
-graphite's own C++ calibrator is not in this release yet.
+and conversations are not kept as parts. The KVTC codec file (`--kv-archive-codec`) is a calibration of the model's K/V:
+serve with `"kv-window": 16384, "kv-archive-codec": "none", "exp": "kvtc_moments=1"`, send a few long prompts of the
+kind of text the model will read (the archive folder gets `kvtc-moments.bin`), then
+`basalt kvtc fit qwen4-1.0.kvtc kvtc-moments.bin --bits 1` writes the file on the CPU
+([kvtc-native](docs/design/kvtc-native.md)).
 
 ## References
 
