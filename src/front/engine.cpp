@@ -3,6 +3,7 @@
 
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
+#include "basalt/protocol.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -280,7 +281,7 @@ bool Engine::send_request(const GenRequest& r, int slot) {
     std::string ids;
     for (size_t i = 0; i < r.ids.size(); ++i) ids += (i ? "," : "") + std::to_string(r.ids[i]);
     const std::string cmd = r.embeddings.empty() ? (slot >= 0 ? "BGEN " : "GEN ") : (slot >= 0 ? "BGENI " : "GENI ");
-    const std::string emb = r.embeddings.empty() ? "" : " " + r.embeddings;
+    const std::string emb = r.embeddings.empty() ? "" : " " + protocol::path_field(r.embeddings);
     return send_line(cmd + at + std::to_string(r.max_new) + keys + emb + " " + ids + "\n");
 }
 
@@ -585,7 +586,7 @@ bool Engine::encode_images(const std::vector<std::pair<std::string, std::string>
         lines_.clear();
     }
     std::string cmd = "ENC";
-    for (const auto& [in, out] : jobs) cmd += " " + in + " " + out;
+    for (const auto& [in, out] : jobs) cmd += " " + protocol::path_field(in) + " " + protocol::path_field(out);
     if (!send_line(cmd + "\n")) {
         err = "the engine is gone";
         return false;

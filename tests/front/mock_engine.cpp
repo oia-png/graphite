@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <deque>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <mutex>
 #include <sstream>
@@ -186,9 +187,12 @@ int main(int argc, char** argv) {
             continue;
         }
         if (f[0] == "ENC") {   // the image encoder: 4 tokens an image, `image_bytes` of rows
-            for (size_t i = 1; i + 1 < f.size(); i += 2) {
-                std::ofstream(f[i + 1], std::ios::binary) << std::string((size_t) script.get_int("image_bytes", 64), 'r');
-                std::printf("ENC OK 4\n");
+            std::istringstream in(head.substr(3));   // its paths as the engine reads them (SessionRuntime::enc_command)
+            for (std::string image, rows; in >> std::quoted(image) >> std::quoted(rows);) {
+                std::ofstream out(rows, std::ios::binary);
+                out << std::string((size_t) script.get_int("image_bytes", 64), 'r');
+                if (std::ifstream(image) && out) std::printf("ENC OK 4\n");
+                else std::printf("ENC ERR cannot read %s or write %s\n", image.c_str(), rows.c_str());
             }
             std::fflush(stdout);
             continue;
@@ -202,6 +206,20 @@ int main(int argc, char** argv) {
             std::printf("ERR bad request: the mock engine does not take %s\n", f[0].c_str());
             std::fflush(stdout);
             continue;
+        }
+        if (f[0] == "GENI") {   // the images' file, found as the engine finds it (Request::parse)
+            size_t i = 2;
+            while (i < f.size() && f[i][0] != '"' && f[i].find('=') != std::string::npos) ++i;
+            const size_t from = i < f.size() ? head.find(" " + f[i]) + 1 : head.size();
+            const char* at = head.c_str() + from;
+            std::string path;
+            if (*at != '"') path = head.substr(from, head.rfind(' ') - from);
+            else basalt::protocol::take_quoted_path(at, path);
+            if (!std::ifstream(path)) {
+                std::printf("ERR bad request: no embeddings file '%s'\n", path.c_str());
+                std::fflush(stdout);
+                continue;
+            }
         }
         const int ms_now = (int) script.get_int("ms", 2);
         stop_asked = false;

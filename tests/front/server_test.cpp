@@ -316,11 +316,9 @@ int rows_files(const std::string& dir, const std::string& start = {}) {
     return n;
 }
 
-void image_files(const basalt::test::Scratch& dir, const std::string& engine, const Script& script) {
-    const std::string pack = basalt::test::tiny_pack(dir, "qwen3", "qwen4"), temp = dir.path("temp");
+void image_files(const basalt::test::Scratch& dir, const std::string& engine, const Script& script, const std::string& temp) {
+    const std::string pack = basalt::test::tiny_pack(dir, "qwen3", "qwen4");
     if (pack.empty()) return;
-    std::filesystem::create_directories(temp);
-    for (const char* name : {"TMP", "TEMP", "TMPDIR"}) basalt::platform::set_env(name, temp);   // where the front keeps the rows
     script.set(R"("reply":"<think>\n</think>\n\nhello<|im_end|>","image_bytes":64)");
     script.taken();
     const std::string png = "\x89PNG\r\n\x1a\n";
@@ -358,6 +356,10 @@ int main(int argc, char** argv) {
     const basalt::test::Scratch dir("front-server-test");
     const std::string pack = basalt::test::tiny_pack(dir);
     if (pack.empty()) return 1;
+    // where the fronts keep the rows of images; a user's folder may have a space or an = in its name
+    const std::string temp = dir.path("a=b c");
+    std::filesystem::create_directories(temp);
+    for (const char* name : {"TMP", "TEMP", "TMPDIR"}) basalt::platform::set_env(name, temp);
     who_may_ask(pack);
     if (argc > 1) {
         const std::string engine = argv[1];
@@ -372,7 +374,7 @@ int main(int argc, char** argv) {
             unread_parts(front);
         }
         too_long(dir, pack, engine, script);
-        image_files(dir, engine, script);
+        image_files(dir, engine, script, temp);
     }
     std::printf("%d failed\n", basalt::test::fails);
     return basalt::test::fails ? 1 : 0;
