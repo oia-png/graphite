@@ -383,12 +383,8 @@ bool FarTier::select(core::PooledKv& kv, core::SharedKvPool& pool, std::string& 
     return true;
 }
 
-bool FarTier::restore_pages(int from, int to, core::PooledKv& kv, core::SharedKvPool& pool, cudaStream_t s, std::string& err) {
+bool FarTier::restore_pages(int from, int to, const core::PooledKv& kv, cudaStream_t s, std::string& err) {
     if (from >= to) return true;
-    bool refused = false;
-    // the pages' cells mapped again: below the front, or from the end when a trim took every cell
-    if (kv.backed() < (int64_t) to * kPage && !kv.back((int64_t) to * kPage, pool, s, refused, err)) return false;
-    if (!kv.restore_front((int64_t) from * kPage, pool, s, refused, err)) return false;
     if (cudaStreamSynchronize(s) != cudaSuccess) {
         err = std::string("the far tier: ") + cudaGetErrorString(cudaGetLastError());
         return false;
@@ -406,18 +402,54 @@ int FarTier::rewind_page(int64_t pos) const {
 
 int64_t FarTier::rewind_cost(int64_t pos) const {
     if (!on_) return 0;
-    const int want = rewind_page(pos);
-    return want < far_ && want < coded_ ? (int64_t) (far_ - want) * kPage : 0;
+    const int want = rewind_page(pos), end = std::min(far_, page_end(pos));
+    return want < end && want < coded_ ? (int64_t) (end - want) * kPage : 0;
 }
 
-bool FarTier::rewind(int64_t pos, core::PooledKv& kv, core::SharedKvPool& pool, cudaStream_t s, std::string& err) {
+int64_t FarTier::backable(int64_t positions, int64_t exact, const core::PooledKv& kv) const {
+    if (!on_) return positions;
+    if (kv.backed() < floor()) return 0;
+    const int64_t islands = std::min<int64_t>((int64_t) slots_ * unit_ * kPage, floor());   // the most they take now
+    return std::min<int64_t>(positions, std::max<int64_t>(kv.backed(), floor() - islands + exact));
+}
+
+bool FarTier::rewind(int64_t pos, core::PooledKv& kv, core::SharedKvPool& pool, cudaStream_t s, bool& refused, std::string& err) {
+    refused = false;
     if (!on_) return true;
     // the window behind pos exact again: its pages come back from the archive and count as uncoded (coded again, the
     // same cells, when they fall behind)
     const int want = rewind_page(pos);
     if (want >= coded_) return true;   // nothing coded from there on
     drop_held(kv, pool);
-    if (want < far_ && !restore_pages(want, far_, kv, pool, s, err)) return false;
+    const int end = page_end(pos);   // the pages with a cell before pos: the cells after them are written again
+    if (kv.backed() < pos || pos <= kv.front()) {
+        // no cell of the run is before pos (or a trim took the run): it starts again under the window behind pos, rather
+        // than the whole prefix mapped, which the pool is not sized for
+        if (end > coded_) {
+            err = "the far tier: the cells before position " + std::to_string((long long) pos) + " are gone";
+            return false;
+        }
+        kv.drop_cells(pool, (int64_t) want * kPage);
+        if (!kv.back((int64_t) end * kPage, pool, s, refused, err)) {
+            kv.drop_cells(pool);
+            coded_ = far_ = end;   // every page before pos stays coded and archived
+            std::string e;
+            (void) rebuild(e);
+            return false;
+        }
+        if (!restore_pages(want, end, kv, s, err)) return false;
+    } else {
+        kv.trim(std::max<int64_t>(pos, (int64_t) far_ * kPage), pool);
+        if (want < far_) {
+            if (!kv.restore_front((int64_t) want * kPage, pool, s, refused, err)) {
+                kv.release_front((int64_t) far_ * kPage, pool);   // what it mapped holds nothing
+                std::string e;
+                (void) rebuild(e);
+                return false;
+            }
+            if (!restore_pages(want, far_, kv, s, err)) return false;
+        }
+    }
     coded_ = want;
     far_ = std::min(front_page(kv), coded_);
     std::fill(heat_.begin() + std::min<int64_t>(coded_, max_pages_), heat_.end(), 0.0f);

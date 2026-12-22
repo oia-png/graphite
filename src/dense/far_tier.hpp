@@ -67,13 +67,21 @@ public:
     int64_t coded() const { return (int64_t) coded_ * kPage; }
     /// The positions rewind(pos) brings back from the archive.
     int64_t rewind_cost(int64_t pos) const;
+    /// How many of `positions` a session backs in `kv` now, when the pool holds `exact` cells (exact_positions): a long
+    /// prompt a chunk at a time from the floor on, the cells the magnifier's islands may take under the floor left to them.
+    /// 0 while the run is gone (a trim into the released front took it): the read's rewind or reset maps its cells.
+    int64_t backable(int64_t positions, int64_t exact, const core::PooledKv& kv) const;
+    /// A write at `pos` needs rewind() first: it lies below what is coded, or the cells before it are gone.
+    bool behind(int64_t pos, const core::PooledKv& kv) const { return on_ && (pos < coded() || (coded_ > 0 && kv.backed() < pos)); }
 
     /// After a window or a chunk that left `end` positions (the stream has finished): codes the pages that fell behind
     /// the exact cells and gives their cells back to `kv`'s pool.
     bool advance(int64_t end, core::PooledKv& kv, core::SharedKvPool& pool, cudaStream_t s, std::string& err);
-    /// A rewind to `pos`: the magnified pages let go, the pages from pos's on dropped, and the cells from pos's page on
-    /// (the magnifier's pages under it without the probe) back exact from the archive.
-    bool rewind(int64_t pos, core::PooledKv& kv, core::SharedKvPool& pool, cudaStream_t s, std::string& err);
+    /// A rewind to `pos`: the magnified pages let go, the cells from pos on given back, and the window behind pos (the
+    /// magnifier's pages under it without the probe) back exact from the archive. No more is mapped than that window: when
+    /// pos lies in the released front the run starts again under it. False with `refused` when the pool or the card has no
+    /// room: nothing coded is lost, and the same rewind can be asked again.
+    bool rewind(int64_t pos, core::PooledKv& kv, core::SharedKvPool& pool, cudaStream_t s, bool& refused, std::string& err);
     /// A new conversation: nothing coded, no cell kept (the caller backs the ones it writes).
     bool reset(core::PooledKv& kv, core::SharedKvPool& pool, cudaStream_t s, std::string& err);
     /// The magnified pages let go (their islands unmapped, the pages read as Kitty again).
@@ -93,6 +101,7 @@ public:
 
 private:
     int rewind_page(int64_t pos) const;
+    static int page_end(int64_t pos) { return (int) ((pos + kPage - 1) / kPage); }   // the pages with a cell before pos
     bool probes() const { return on_ && slots_ > 0 && far_ > 0; }
     // the hottest units by heat brought back exact, the others let go
     bool select(core::PooledKv& kv, core::SharedKvPool& pool, std::string& err);
@@ -105,7 +114,8 @@ private:
     // the residency map and the Kitty list from far_ and the magnified pages, both to the card; the probe's list too
     bool rebuild(std::string& err);
     bool read_page(int page, std::string& err);   // archive page -> its cells on the card
-    bool restore_pages(int from, int to, core::PooledKv& kv, core::SharedKvPool& pool, cudaStream_t s, std::string& err);
+    // archive pages from..to-1 (and those below that the run now maps whole) to their cells, the stream finished first
+    bool restore_pages(int from, int to, const core::PooledKv& kv, cudaStream_t s, std::string& err);
     int front_page(const core::PooledKv& kv) const;   // pages from it on have every cell mapped in the pooled run
     void drop_held(core::PooledKv& kv, core::SharedKvPool& pool);
 

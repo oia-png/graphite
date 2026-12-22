@@ -105,15 +105,18 @@ Done for the decoder family (llama, qwen2, qwen3 GGUFs) with the pooled fp16 cac
   Kitty list; a held unit keeps its place against a new one within 25%. A unit is the fewest pages that are whole VMM
   granules (1 page for Qwen3-8B and Llama-3.2-1B, 4 for Qwen2.5-1.5B); beyond 8 pages the magnifier keeps the newest
   coded pages exact instead. The probe scores the held pages too (its own list), so they do not flicker.
-- Rewinds: a write below the window brings its pages back from the archive (`FarTier::rewind`, the window exact again,
-  the magnifier chosen again from the heat); a new prompt goes on from where it parts from the held conversation when
+- Rewinds: a write below the window brings its pages back from the archive (`FarTier::rewind`: the window behind the new
+  position exact again and nothing before it mapped, so it takes no more room than a read does; the magnifier chosen
+  again from the heat); a new prompt goes on from where it parts from the held conversation when
   that brings back no more than twice the positions it saves (`FarTier::rewind_cost`, `ModelSession::rewinds_to`); a new conversation drops every cell (`PooledKv::drop_cells`) and the next
-  chunk backs what it writes. A trim into a released front keeps no cell nor island (`PooledKv::trim`), and the pool is
+  chunk backs what it writes, also when the new prompt is shorter than the last conversation's coded part. A trim into a released front keeps no cell nor island (`PooledKv::trim`), and the pool is
   credited with the mapped bytes only.
 - A conversation whose front is coded is not captured by the conversation cache (it is read again when it comes back);
   a cached conversation longer than the exact cells is read again rather than restored. A regenerated answer may differ
   from the first: the re-read tail of the prompt probes again.
-- One conversation at a time (`--max-running` 1); the batched windows read no pages.
+- One conversation at a time: `--kv-window` with `--max-running` 2 or more is refused at start, as the batched windows read
+  no pages. A draft model (`--draft-model`) runs beside it with a whole cache of its own.
+- With a KV floor held (`--kv-pool N`) the run's pages, those a rewind brings back included, come from the floor.
 
 Measured on the RTX 5070 Laptop (8 GB). Needles: three codes at 10%, 45% and 80% of a haystack, then follow-up turns.
 

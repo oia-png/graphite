@@ -97,7 +97,7 @@ Result Session::kv_back(int64_t positions) {
     if (st_.pooled.empty()) return {};
     const core::OnDevice on(m_.dev);
     // the far tier holds exact cells from its floor on only: a long prompt is backed a chunk at a time as it is read
-    if (st_.far) positions = std::min<int64_t>(positions, std::max<int64_t>(st_.pooled.backed(), st_.far->floor() + exact_positions(m_.o)));
+    if (st_.far) positions = st_.far->backable(positions, exact_positions(m_.o), st_.pooled);
     bool refused = false;
     std::string err;
     // new pages are cleared on the model's clear stream (the greatest priority, nothing queued on it)
@@ -115,6 +115,7 @@ void Session::kv_trim(int64_t positions) {
     if (positions <= 0 && !st_.pooled.empty()) {
         if (!join_commit() || !sync_chain(st_)) return;
         drop_graphs(st_);
+        if (std::string err; st_.far) (void) st_.far->reset(st_.pooled, m_.kv_pool, st_.stream, err);   // its conversation went
     }
     st_.pooled.trim(positions, m_.kv_pool);
 }
@@ -299,9 +300,10 @@ Result Session::set_history(const int32_t* tokens, int64_t n) {
 Result Session::far_rewind(int64_t pos) {
     if (!st_.far) return {};
     std::string err;
+    bool refused = false;
     const bool ok = pos == 0 ? st_.far->reset(st_.pooled, m_.kv_pool, st_.stream, err)
-                             : pos < st_.far->coded() ? st_.far->rewind(pos, st_.pooled, m_.kv_pool, st_.stream, err) : true;
-    return ok ? Result{} : fail(m_.o.arch + ": " + err);
+                             : !st_.far->behind(pos, st_.pooled) || st_.far->rewind(pos, st_.pooled, m_.kv_pool, st_.stream, refused, err);
+    return ok ? Result{} : Result{refused ? Status::Refused : Status::Error, m_.o.arch + ": " + err};
 }
 
 }  // namespace basalt::dense

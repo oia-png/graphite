@@ -573,6 +573,11 @@ int64_t exact_positions(const Options& o) {
     return std::min<int64_t>(o.max_context, o.far_window + mag + kChunk + 2 * page);
 }
 
+int64_t pool_positions(const Options& o) {
+    // the run's front lies on an allocation step, up to a page before the far tier's floor its exact cells count from
+    return o.far_window <= 0 ? o.max_context : std::min<int64_t>(o.max_context, exact_positions(o) + FarTier::kPage);
+}
+
 uint64_t far_bytes(const Geometry& g, const Options& o) {
     if (o.far_window <= 0 || g.attn_layers() == 0) return 0;
     const kernels::kitty::Layout L = kernels::kitty::layout(g.head_dim, kernels::kitty::boost(g.head_dim));
@@ -627,7 +632,7 @@ bool room_for_session(Model& m, uint64_t reserve) {
     const core::OnDevice on(m.dev);
     // one conversation (its exact cells, the far tier's pages beside the pool), once one more session is made: with two or
     // more, the batch windows' graphs too
-    return pool_room(m, reserve, m.sessions_made + 1) >= pool_conv_bytes(m, exact_positions(m.o)) + far_bytes(m.g, m.o);
+    return pool_room(m, reserve, m.sessions_made + 1) >= pool_conv_bytes(m, pool_positions(m.o)) + far_bytes(m.g, m.o);
 }
 
 bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
@@ -635,7 +640,7 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
     const core::OnDevice on(m.dev);
     const uint64_t pos_bytes = pool_position_bytes(m);
     // one conversation: its exact cells (all of them without the far tier) and the far tier's pages beside the pool
-    const int64_t exact = exact_positions(m.o);
+    const int64_t exact = pool_positions(m.o);
     const uint64_t far = far_bytes(m.g, m.o);
     const uint64_t full = pool_conv_bytes(m, exact) + far;
     const int sessions = std::max(1, m.sessions_made);

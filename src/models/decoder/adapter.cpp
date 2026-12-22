@@ -482,7 +482,7 @@ private:
         o.host_embedding_bytes = embd_bf16;
         o.gpu_weight_bytes = used_;
         const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
-                                dense::session_bytes(g, dense::exact_positions(o), false, o.kv_format(), o.kv_resident, 0, 0) +
+                                dense::session_bytes(g, dense::pool_positions(o), false, o.kv_format(), o.kv_resident, 0, 0) +
                                 dense::far_bytes(g, o);
         // the load's own check: what the session and its scratch take, the reserve, and one spare of 256 MiB (not the
         // scratch's kSharedSpare as well: the prompt chunk shrinks to the room it finds, and on a small card the two spares

@@ -7,10 +7,11 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.n_tokens == 0) return {};
     note_tokens(r.tokens, r.n_tokens, r.pos);
     const core::OnDevice on(m_.dev);   // the read may run on a worker thread (beside other sessions' windows)
+    // the far tier first: what is backed below counts from the floor this read has, not the last conversation's
+    if (Result f = far_rewind(r.pos); !f.ok()) return f;
     if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (r.n_tokens < 0 || r.pos < 0 || r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the prompt passes the context");
     if (Result s = settle(r.pos); !s.ok()) return s;
-    if (Result f = far_rewind(r.pos); !f.ok()) return f;
     if (m_.split && !drafter_) {   // the layer split: the chunks pipelined over the two cards
         std::string err;
         if (!split_read(m_, st_, r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) return fail(err);

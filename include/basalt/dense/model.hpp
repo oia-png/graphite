@@ -217,6 +217,9 @@ using ModelPtr = std::unique_ptr<Model, ModelDeleter>;
 /// The positions whose exact cells one conversation holds at most: the whole context, or with the far tier its window, the
 /// magnifier's cells, a prompt chunk and two pages.
 int64_t exact_positions(const Options& o);
+/// The cells the KV pool must hold for one conversation: exact_positions, with the far tier a page more (its run starts on
+/// a whole allocation).
+int64_t pool_positions(const Options& o);
 /// The device bytes of the far tier's pages and tables for one conversation of the whole context (0 without it).
 uint64_t far_bytes(const Geometry& g, const Options& o);
 /// The model's shared state: geometry, weights, and what its sessions use one at a time (scratch, the image encoder).

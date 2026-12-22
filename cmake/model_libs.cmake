@@ -452,6 +452,14 @@ add_library(dense STATIC src/dense/model.cpp src/dense/model_planes.cpp src/dens
   src/dense/stage.cpp src/dense/stage_chain.cpp src/dense/stage_prompt_split.cpp src/dense/far_tier.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(dense PUBLIC model session_core kernels window_gemm mmq prefill_fp4 prefill_fp8 spec spec_gru kv_kitty core warnings ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  # the far tier's cells after long prompts, rewinds and new conversations, in a pool of one conversation's exact cells
+  add_executable(far_tier_test tests/dense/far_tier_test.cpp)
+  target_include_directories(far_tier_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(far_tier_test PRIVATE dense ${_gpu_runtime_target})
+  basalt_gpu_test(NAME far_tier_test COMMAND far_tier_test)
+  set_tests_properties(far_tier_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
 endif()
 
 if(BASALT_MODEL_LLAMA OR BASALT_MODEL_QWEN2 OR BASALT_MODEL_QWEN3)
