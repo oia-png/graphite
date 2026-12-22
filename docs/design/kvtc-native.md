@@ -13,6 +13,9 @@ PCA basis `[kept][dims]`, each component quantized uniformly with its own bit wi
 symbols packed LSB first. A record holds a block's 4 positions; at 1 bit a value it is 5120 bytes for every layer
 (exact NVFP4: 23040). Coding the layers together is what compresses: one head's 256 dims alone keep most of their energy
 in 140 to 216 components.
+Every reader takes a symbol back with one rounding, `fma(s, step, lo + step / 2)`: the codec's unpacking (one thread a
+component, from a table of each group of eight components' first bit and widths), the decode attention's loaders and
+the calibrator's held-out check.
 
 ## (a) The calibrator
 

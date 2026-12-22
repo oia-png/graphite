@@ -445,7 +445,8 @@ bool evaluate(const Calibration& c, const Moments& m, int64_t first, int64_t str
                     const float levels = std::ldexp(1.0f, tb.bits[(size_t) k]);
                     float q = std::floor((v - tb.lo[(size_t) k]) / tb.step[(size_t) k]);
                     q = std::fmin(std::fmax(q, 0.0f), levels - 1.0f);
-                    y[(size_t) k] = tb.lo[(size_t) k] + (q + 0.5f) * tb.step[(size_t) k];
+                    // the readers' rounding (kernels/kvtc.hpp, kvtc_unpack): fma(s, step, lo + step / 2)
+                    y[(size_t) k] = std::fma(q, tb.step[(size_t) k], tb.lo[(size_t) k] + 0.5f * tb.step[(size_t) k]);
                 }
                 std::fill(xh.begin(), xh.end(), 0.0f);
                 for (int64_t k = 0; k < K; ++k) {

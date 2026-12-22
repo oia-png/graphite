@@ -68,6 +68,8 @@ basalt::kernels::KvtcQuant Codec::Table::quant() const {
     q.step = step;
     q.kept = kept;
     q.payload_bits = payload;
+    q.grp = grp;
+    q.ls = ls;
     return q;
 }
 
@@ -154,6 +156,22 @@ bool Codec::load(const std::string& path, int layers, std::string& err) {
         err = "KVTC: " + path + " is short or the card has no room for it";
         return false;
     }
+    // the reader's form of both tables (kvtc_unpack and the decode attention read it: one rounding of the levels)
+    for (int i = 0; i < 2 && ok; ++i) {
+        Table& t = t_[i];
+        std::vector<uint2> grp;
+        std::vector<float2> ls;
+        basalt::kernels::kvtc_reading_groups(t.h_bits.data(), t.h_lo.data(), t.h_step.data(), t.kept,
+                                             i == 0 ? 0u : (uint32_t) t_[0].payload, grp, ls);
+        ok = upload((void**) &t.grp, grp.data(), grp.size() * sizeof(uint2)) &&
+             upload((void**) &t.ls, ls.data(), ls.size() * sizeof(float2));
+    }
+    if (!ok) {
+        (void) cudaGetLastError();
+        release();
+        err = "KVTC: the card has no room for " + path;
+        return false;
+    }
     rec_ = ((int64_t) payload * kCells + 7) / 8;
     const int64_t rows = kBatch * kCells, dims = t_[0].dims;
     ok = cudaMalloc((void**) &X_, (size_t) (rows * dims) * 4) == cudaSuccess &&
@@ -186,28 +204,9 @@ bool Codec::prepare_reading(std::string& err) {
     T.dims = t_[0].dims;
     T.payload_bits = t_[0].payload + t_[1].payload;
     bool ok = true;
-    for (int i = 0; i < 2 && ok; ++i) {
-        // groups of eight components: the first one's bit within a position (K's components, then V's) and the eight
-        // widths; past `kept` widths 0 and levels 0
-        const Table& t = t_[i];
-        const int pad = (t.kept + 31) / 32 * 32;
-        std::vector<uint2> grp((size_t) pad / 8);
-        std::vector<float2> ls((size_t) pad, float2{0.0f, 0.0f});
-        uint32_t at = i == 0 ? 0u : (uint32_t) t_[0].payload;
-        for (int g = 0; g < pad / 8; ++g) {
-            grp[(size_t) g] = uint2{at, 0u};
-            for (int j = 0; j < 8; ++j) {
-                const int c = 8 * g + j;
-                if (c >= t.kept) continue;
-                grp[(size_t) g].y |= (uint32_t) t.h_bits[(size_t) c] << (4 * j);
-                at += t.h_bits[(size_t) c];
-                ls[(size_t) c] = float2{t.h_lo[(size_t) c] + 0.5f * t.h_step[(size_t) c], t.h_step[(size_t) c]};
-            }
-        }
-        ok = upload((void**) &t_[i].grp, grp.data(), grp.size() * sizeof(uint2)) &&
-             upload((void**) &t_[i].ls, ls.data(), ls.size() * sizeof(float2));
-        T.kept[i] = t.kept;
-        T.kept_pad[i] = pad;
+    for (int i = 0; i < 2; ++i) {   // the reader's form, made by load()
+        T.kept[i] = t_[i].kept;
+        T.kept_pad[i] = (t_[i].kept + 31) / 32 * 32;
         T.grp[i] = t_[i].grp;
         T.ls[i] = t_[i].ls;
     }
@@ -328,8 +327,11 @@ bool Codec::decode(const basalt::kernels::KvtcPools& kp, const basalt::kernels::
                             cs);
             k::kvtc_scatter(t == 0 ? kp : vp, layer, d_blocks_, d_phys_, m, t == 0, cos_tab, sin_tab, Xl_, cs);
         }
-        if (cudaStreamSynchronize(cs) != cudaSuccess) break;
+        // the host staging is used again by the next batch; records on the card and the lists (copied in stream
+        // order) are not, so those batches run back to back
+        if (!on_device && cudaStreamSynchronize(cs) != cudaSuccess) break;
     }
+    if (on_device) (void) cudaStreamSynchronize(cs);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
         err = std::string("KVTC: decompressing failed: ") + cudaGetErrorString(e);
         return false;
