@@ -102,6 +102,7 @@ void ExpertTier::land_all() {
 }
 
 void ExpertTier::settle() {
+    for (int l = 0; l < (int) late_.size(); ++l) start_late(l);   // no window is in flight: the promised reads go out
     std::string err;
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
     land_all();
@@ -641,6 +642,14 @@ void ExpertTier::issue(int layer, int pieces) {
 }
 
 void ExpertTier::issue_after(int layer, cudaEvent_t ev) {
+    if (!late_.empty() && !late_[(size_t) layer].empty()) {   // the window in flight is done with the layer's places first
+        if (const cudaError_t ce = cudaEventSynchronize(ev); ce != cudaSuccess) {
+            basalt::log::error(s_.area.c_str(), "tier late reads layer %d sync: %s", layer, cudaGetErrorString(ce));
+            tier_failed_ = true;
+            return;
+        }
+        start_late(layer);
+    }
     bool main = false, far = false;
     for (const Queued& q : queue_) main = main || q.p.layer == layer;
     for (const PeerMove& m : peer_moves_) far = far || (m.layer == layer && m.in_off < m.in_bytes);
