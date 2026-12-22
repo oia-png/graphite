@@ -106,8 +106,16 @@ bool Vocab::load_pack(const std::string& pack, std::string& err) {
     } else {
         tok_.set_pretokenize(program::tokenizer::pretok_qwen2);
     }
-    return tok_.load(std::string_view((const char*) vj.data(), vj.size()), std::string_view((const char*) mj.data(), mj.size()),
-                     std::string_view((const char*) tj.data(), tj.size()), err);
+    if (!tok_.load(std::string_view((const char*) vj.data(), vj.size()), std::string_view((const char*) mj.data(), mj.size()),
+                   std::string_view((const char*) tj.data(), tj.size()), err))
+        return false;
+    controls_.clear();
+    for (int32_t id = 0; valid(id); ++id) {
+        std::vector<int32_t> ids;
+        if (special(id) && !bytes(id).empty() && (!encode(bytes(id), false, ids, err) || ids != std::vector<int32_t>{id})) controls_.push_back(bytes(id));
+    }
+    err.clear();
+    return true;
 }
 
 bool Vocab::encode(std::string_view text, bool parse_special, std::vector<int32_t>& out, std::string& err) {

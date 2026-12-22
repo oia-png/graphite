@@ -8,6 +8,7 @@
 #include "basalt/front/http.hpp"
 #include "basalt/front/jinja.hpp"
 #include "basalt/front/json.hpp"
+#include "basalt/front/literals.hpp"
 #include "basalt/front/tokens.hpp"
 #include "basalt/front/vision.hpp"
 
@@ -181,6 +182,7 @@ private:
     FrontConfig cfg_;
     Engine engine_;
     Vocab vocab_;
+    Literals literals_;   // what of the messages' text spells a special token (the template path)
     jinja::Template tmpl_;
     std::string bos_text_, eos_text_;
     std::vector<int32_t> eos_ids_;

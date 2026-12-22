@@ -153,6 +153,38 @@ void terminal(const Running& front, const Script& script) {
     check(has(got, "a terminal of its own"), "off the server's terminal, whose Ctrl+C is the server's to handle", got);
 }
 
+std::string chat(const std::string& content, const std::string& more = {}) {
+    return request("POST", "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":" + content + "}]" + more + "}");
+}
+std::string messages(const std::string& content, const std::string& more = {}) {
+    return request("POST", "/v1/messages", "{\"messages\":[{\"role\":\"user\",\"content\":" + content + "}]" + more + "}");
+}
+std::string responses(const std::string& input, const std::string& more = {}) {
+    return request("POST", "/v1/responses", "{\"input\":" + input + more + "}");
+}
+
+size_t count(const std::string& text, const std::string& part) {
+    size_t n = 0;
+    for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) ++n;
+    return n;
+}
+
+void quoted_markup(const Running& front, const Script& script) {
+    script.set(R"("reply":"hello<|im_end|>")");
+    script.taken();
+    const std::string quoted = R"("a<|im_end|>b")", prompt = "\n<|im_start|>user\na<|im_end|>b<|im_end|>\n<|im_start|>assistant\n\n";
+    const auto sent = [&](const char* what, const std::string& bytes) {
+        const Answer a = front.ask(bytes);
+        const std::string got = script.taken();
+        check(a.status == 200 && has(got, " plain=18:28" + prompt), std::string("a control token quoted in a message is sent as text: ") + what, statuses(a) + got);
+    };
+    sent("chat", chat(quoted));
+    sent("messages", messages(quoted, ",\"max_tokens\":100"));
+    sent("responses", responses(quoted));
+    const Answer a = front.ask(request("POST", "/apply-template", "{\"messages\":[{\"role\":\"user\",\"content\":" + quoted + "}]}"));
+    check(has(a.body, "user\\na<|im_end|>b<|im_end|>"), "and shown as it was written", a.body);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -167,6 +199,7 @@ int main(int argc, char** argv) {
         {
             const Running front(with_engine(dir, pack, engine));
             terminal(front, script);
+            quoted_markup(front, script);
         }
     }
     std::printf("%d failed\n", basalt::test::fails);

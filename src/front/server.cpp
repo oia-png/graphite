@@ -1328,6 +1328,7 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
     for (size_t i = 0; i + 1 < cfg.engine_args.size(); ++i)   // the main card: --gpu N, or the first of a list
         if (cfg.engine_args[i] == "--gpu") gpu_index_ = std::max(0, std::atoi(cfg.engine_args[i + 1].c_str()));
     if (!vocab_.load_pack(cfg.pack, err)) return false;
+    literals_ = Literals(vocab_.controls());
     core::ModelFile m;
     std::vector<uint8_t> tbytes;
     if (!m.open(cfg.pack, err, true)) return false;   // a pack in parts: each section is read from its own part
@@ -2123,14 +2124,21 @@ bool Front::render_messages(const Json& messages, const Json& tools, Json kwargs
         if (plain) *plain = std::move(r.plain);
         return true;
     }
+    // what the messages and tools quote of the special tokens stays text (Qwen4's encoder marks its own)
+    Json marked = messages, marked_tools = tools;
+    const bool any = literals_.mark(marked, marked_tools);
     Json vars = Json::object();
-    vars["messages"] = messages;
-    vars["tools"] = tools;
+    vars["messages"] = std::move(marked);
+    vars["tools"] = std::move(marked_tools);
     vars["add_generation_prompt"] = true;
     vars["bos_token"] = bos_text_;
     vars["eos_token"] = eos_text_;
     for (const auto& [k, v] : kwargs.members()) vars[k] = v;
-    return tmpl_.render(vars, prompt, err);
+    if (!tmpl_.render(vars, prompt, err)) return false;
+    std::vector<std::pair<size_t, size_t>> spans;
+    if (any) literals_.unmark(prompt, spans);
+    if (plain) *plain = std::move(spans);
+    return true;
 }
 
 void Front::apply_template(http::Response& res, const Json& body) {
