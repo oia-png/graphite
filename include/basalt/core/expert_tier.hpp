@@ -97,12 +97,15 @@ struct ExpertTierSpec {
     // workers rather than each holding half of them idle. Default null: every other model starts its own pool, unchanged.
     std::shared_ptr<kernels::cpu::ExpertPool> shared_pool;
     std::string expert_profile;   ///< the routing order of the experts (empty: the file's own)
-    /// When this tier covers only a slice of the model's layers (a `--gpu-mode split` card): the model's total MoE
-    /// layer count and this tier's first layer in it. Used both to slice a full-model expert profile in `load_rank`
-    /// (`core::build_expert_rank`) and to share the machine's RAM room proportionally across split tiers when
-    /// computing `plan_homes`'s `ram_cap` (`core::policy::split_ram_share`). 0/0: the tier owns every MoE layer.
+    /// The profile's MoE layers and this tier's first layer in them, when the tier covers a slice of the layers the
+    /// profile ranks (a `--gpu-mode split` card, or a model that leaves a ranked layer out): `load_rank` takes the
+    /// tier's slice of the ranking (`core::build_expert_rank`). 0/0: the tier owns every layer the profile ranks.
     int profile_layers = 0;
     int profile_layer_lo = 0;
+    /// The tier is one card's stage of a `--gpu-mode split`: it shares the machine's RAM room with the other stages in
+    /// proportion to its layers (`core::policy::split_ram_share` of `profile_layers`), and with no budget given its
+    /// file refills go around the file cache.
+    bool split_stage = false;
     /// CPU uses that earn a slot (policy::count_use) for every placement; 0: the repeat-miss rule with RAM holding all
     /// experts and kPromoteUses with the file's, the way the first model ran them.
     int admit_uses = 0;
@@ -518,7 +521,7 @@ private:
     void apply(const Pending& p);
     void apply(const PeerMove& m);
     /// A layer split's stage: each stage opens a tier of its own on the card that runs its layers.
-    bool split_stage() const { return s_.profile_layers > 0 && peers_.empty(); }
+    bool split_stage() const { return s_.split_stage && peers_.empty(); }
     bool load_ram(core::LoadPlan& reads, std::string& err);
     bool land_ram(std::string& err);
     bool open_share(size_t card, std::string& err);
