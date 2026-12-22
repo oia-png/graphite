@@ -5,6 +5,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/kv_tiers/kvtc_codec.hpp"
 #include "basalt/core/kv_tiers/tiers.hpp"
+#include "basalt/kernels/kv_blocks.cuh"
 
 #include <cuda_runtime.h>
 
@@ -93,6 +94,11 @@ int main(int argc, char** argv) {
     }
     cudaMemcpy(d_cos, cs.data(), cs.size() * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(d_sin, sn.data(), sn.size() * 4, cudaMemcpyHostToDevice);
+    // the card's table as the tiers expect to find it: block b in slot b, those past the ring hidden
+    std::vector<int32_t> first((size_t) kBlocks);
+    for (int64_t b = 0; b < kBlocks; ++b) first[(size_t) b] = b < ring ? (int32_t) b : basalt::kernels::kKvBlockHidden;
+    for (int l = 0; l < n_layers; ++l)
+        cudaMemcpy(table[(size_t) l], first.data(), (size_t) kBlocks * 4, cudaMemcpyHostToDevice);
     std::vector<int> layers;
     std::string err;
     for (int l = 0; l < n_layers; ++l) {
@@ -135,16 +141,33 @@ int main(int argc, char** argv) {
                 }
                 for (int a = 0; a < 2; ++a) {
                     page_of(l, a, b, want);
-                    cudaMemcpy((a == 0 ? K[l] : V[l]) + slot * kSlotBytes, want.data(), (size_t) kSlotBytes, cudaMemcpyHostToDevice);
+                    CHECK(cudaMemcpy((a == 0 ? K[l] : V[l]) + slot * kSlotBytes, want.data(), (size_t) kSlotBytes,
+                                     cudaMemcpyHostToDevice) == cudaSuccess);
                 }
             }
         }
         cudaDeviceSynchronize();
     }
     const int64_t arch = t.archived();
+    // the blocks that never left the ring still hold what was written to them
+    int64_t kept = 0, whole = 0;
+    for (int l = 0; l < n_layers; ++l) {
+        std::vector<uint8_t> got((size_t) kSlotBytes);
+        entry(l, 0);
+        for (int64_t b = arch; b < end / kPage; b += 7)
+            for (int a = 0; a < 2 && tab[(size_t) b] >= 0; ++a) {
+                CHECK(cudaMemcpy(got.data(), (a == 0 ? K[l] : V[l]) + (int64_t) tab[(size_t) b] * kSlotBytes,
+                                 (size_t) kSlotBytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+                page_of(l, a, b, want);
+                ++kept;
+                whole += got == want;
+            }
+    }
+    std::printf("the window: %lld of %lld pages hold their bytes\n", (long long) whole, (long long) kept);
+    CHECK(kept > 0 && whole == kept);
     CHECK(arch > 0);
     // the magnifier asks for hidden blocks strewn over the archive: they come back with the bytes they had
-    int64_t asked = 0, same = 0, hidden = 0;
+    int64_t asked = 0, same = 0, hidden = 0, shown = 0;
     for (int l = 0; l < n_layers; ++l) {
         std::vector<int32_t> ids;
         entry(l, 0);
@@ -162,10 +185,20 @@ int main(int argc, char** argv) {
             CHECK(slot >= 0);
             if (slot < 0) continue;
             for (int a = 0; a < 2; ++a) {
-                cudaMemcpy(got.data(), (a == 0 ? K[l] : V[l]) + slot * kSlotBytes, (size_t) kSlotBytes, cudaMemcpyDeviceToHost);
+                CHECK(cudaMemcpy(got.data(), (a == 0 ? K[l] : V[l]) + slot * kSlotBytes, (size_t) kSlotBytes,
+                                 cudaMemcpyDeviceToHost) == cudaSuccess);
                 ++asked;
                 page_of(l, a, b, want);
                 same += got == want;
+                if (beside && got != want && shown < 4) {   // where the first pages that differ part from their bytes
+                    ++shown;
+                    size_t at = 0, n = 0;
+                    for (size_t x = 0; x < want.size(); ++x)
+                        if (got[x] != want[x] && n++ == 0) at = x;
+                    std::printf("layer %d array %d block %lld slot %lld: %lld of %lld bytes differ, the first at %lld: "
+                                "%02x for %02x\n", l, a, (long long) b, (long long) slot, (long long) n,
+                                (long long) want.size(), (long long) at, got[at], want[at]);
+                }
             }
         }
     }
