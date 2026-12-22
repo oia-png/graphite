@@ -343,15 +343,21 @@ __global__ void __launch_bounds__(128) pass_gemm(KvtcAttnArgs a) {
     block_gemm<64, 16, 4, 1, false, false>(kp, la, ma, lb, Same{}, st);
 }
 
-// ---- 7. each row and KV head: the scores (pass part, q_pass . mu_pass, the rotated part at the cell's position), the
-// maximum and the sum of the log2-domain softmax; probabilities to pr, m and l to the merge's chunk
-__global__ void __launch_bounds__(256) softmax_kernel(KvtcAttnArgs a) {
-    const int r = blockIdx.x, kvh = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const int n = a.s.n_list[r];
+// ---- 7. the softmax in two passes, so the rotated part (a dot a cell, turned at its position) runs over every cell at
+// once: (a) per row, KV head and 256 cells, the scores (pass part, q_pass . mu_pass, the rotated part) as log2-domain
+// logits in sp and the tile's maximum; (b) per row and KV head, the maximum of the tiles, the probabilities to pr, their
+// sum, and m and l to the merge's chunk
+__global__ void __launch_bounds__(256) logits_kernel(KvtcAttnArgs a) {
+    const int r = blockIdx.x, kvh = blockIdx.y, tile = blockIdx.z, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int n = a.s.n_list[r], tiles = (a.cap + 255) / 256;
+    float* tm = a.s.tmax + (((size_t) r * NKV + kvh) * tiles + tile) * G;
+    if (tile * 256 >= n) {
+        if (t < G) tm[t] = neg_inf();
+        return;
+    }
     __shared__ float qr[G][NROT];
     __shared__ float qm[G];
     __shared__ float red[G][8];
-    __shared__ float res[G];
     for (int i = t; i < G * NROT; i += 256) qr[i / NROT][i % NROT] = a.s.qrot[((size_t) r * NH + kvh * G) * NROT + i];
     if (t < G) qm[t] = a.s.qmean[(size_t) r * NH + kvh * G + t];
     __syncthreads();
@@ -359,31 +365,32 @@ __global__ void __launch_bounds__(256) softmax_kernel(KvtcAttnArgs a) {
     float mx[G];
 #pragma unroll
     for (int h = 0; h < G; ++h) mx[h] = neg_inf();
-    for (int j = t; j < n; j += 256) {
+    const int j = tile * 256 + t;
+    if (j < n) {
         float* x = a.s.sp + ((size_t) r * a.cap + j) * NH + kvh * G;
         const int u = a.s.upos[(size_t) r * a.cap + j];
         if (u < 0) {
 #pragma unroll
             for (int h = 0; h < G; ++h) x[h] = neg_inf();
-            continue;
-        }
-        const int64_t pos = a.s.cells[(size_t) r * a.cap + j];
-        const float* kr = a.s.kr + (size_t) u * (NKV * NROT) + kvh * NROT;
-        float dot[G];
+        } else {
+            const int64_t pos = a.s.cells[(size_t) r * a.cap + j];
+            const float* kr = a.s.kr + (size_t) u * (NKV * NROT) + kvh * NROT;
+            float dot[G];
 #pragma unroll
-        for (int h = 0; h < G; ++h) dot[h] = 0.0f;
-        for (int i = 0; i < HALF_ROT; ++i) {
-            const float c = a.cos_tab[pos * HALF_ROT + i], s = a.sin_tab[pos * HALF_ROT + i];
-            const float k0 = kr[i] + mu[i], k1 = kr[i + HALF_ROT] + mu[i + HALF_ROT];
-            const float r0 = k0 * c - k1 * s, r1 = k0 * s + k1 * c;
+            for (int h = 0; h < G; ++h) dot[h] = 0.0f;
+            for (int i = 0; i < HALF_ROT; ++i) {
+                const float c = a.cos_tab[pos * HALF_ROT + i], sn = a.sin_tab[pos * HALF_ROT + i];
+                const float k0 = kr[i] + mu[i], k1 = kr[i + HALF_ROT] + mu[i + HALF_ROT];
+                const float r0 = k0 * c - k1 * sn, r1 = k0 * sn + k1 * c;
 #pragma unroll
-            for (int h = 0; h < G; ++h) dot[h] += qr[h][i] * r0 + qr[h][i + HALF_ROT] * r1;
-        }
+                for (int h = 0; h < G; ++h) dot[h] += qr[h][i] * r0 + qr[h][i + HALF_ROT] * r1;
+            }
 #pragma unroll
-        for (int h = 0; h < G; ++h) {
-            const float v = (x[h] + qm[h] + dot[h]) * SL2;
-            x[h] = v;
-            mx[h] = fmaxf(mx[h], v);
+            for (int h = 0; h < G; ++h) {
+                const float v = (x[h] + qm[h] + dot[h]) * SL2;
+                x[h] = v;
+                mx[h] = v;
+            }
         }
     }
 #pragma unroll
@@ -397,6 +404,19 @@ __global__ void __launch_bounds__(256) softmax_kernel(KvtcAttnArgs a) {
     if (t < G) {
         float v = red[t][0];
         for (int w = 1; w < 8; ++w) v = fmaxf(v, red[t][w]);
+        tm[t] = v;
+    }
+}
+
+__global__ void __launch_bounds__(256) probs_kernel(KvtcAttnArgs a) {
+    const int r = blockIdx.x, kvh = blockIdx.y, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int n = a.s.n_list[r], tiles = (a.cap + 255) / 256;
+    __shared__ float red[G][8];
+    __shared__ float res[G];
+    if (t < G) {
+        const float* tm = a.s.tmax + ((size_t) r * NKV + kvh) * tiles * G;
+        float v = neg_inf();
+        for (int k = 0; k < tiles && k * 256 < n; ++k) v = fmaxf(v, tm[(size_t) k * G + t]);
         res[t] = v;
     }
     __syncthreads();
@@ -406,7 +426,6 @@ __global__ void __launch_bounds__(256) softmax_kernel(KvtcAttnArgs a) {
         M[h] = res[h];
         sum[h] = 0.0f;
     }
-    __syncthreads();
     for (int j = t; j < n; j += 256) {
         const float* x = a.s.sp + ((size_t) r * a.cap + j) * NH + kvh * G;
         uint16_t* p = a.s.pr + ((size_t) r * a.cap + j) * NH + kvh * G;
@@ -536,7 +555,8 @@ size_t kvtc_attn_scratch_bytes(int rows, int cap, int64_t blocks, const KvtcTabl
     return align256(R * 4) + 2 * align256(R * C * 4) + align256((size_t) blocks * 4) + align256(U / 4 * 4) +
            align256(4 * 4) + align256(R * C * 4) + align256(U * NKV * NROT * 4) + align256(R * NH * kk * 2) +
            align256(R * NH * PASS * 4) + align256(R * NH * NROT * 4) + align256(R * NH * 4) + align256(R * C * NH * 4) +
-           align256(R * C * NH * 2) + align256(R * NH * 4) + align256(R * NH * kv * 4) + align256(R * C * 8);
+           align256(R * C * NH * 2) + align256(R * NH * 4) + align256(R * NH * kv * 4) + align256(R * C * 8) +
+           align256(R * NKV * ((C + 255) / 256) * G * 4);
 }
 
 bool kvtc_attn_scratch_init(void* base, int rows, int cap, int64_t blocks, const KvtcTables& t, KvtcAttnScratch& s,
@@ -570,6 +590,7 @@ bool kvtc_attn_scratch_init(void* base, int rows, int cap, int64_t blocks, const
     s.lsum = (float*) take(R * NH * 4);
     s.z = (float*) take(R * NH * kv * 4);
     s.pbit = (uint64_t*) take(R * C * 8);
+    s.tmax = (float*) take(R * NKV * ((C + 255) / 256) * G * 4);
     const cudaStream_t cs = (cudaStream_t) stream;
     return cudaMemsetAsync(s.mark, 0xff, (size_t) blocks * 4, cs) == cudaSuccess &&
            cudaMemsetAsync(s.counts, 0, 16, cs) == cudaSuccess && cudaMemsetAsync(s.n_list, 0, R * 4, cs) == cudaSuccess;
@@ -595,7 +616,8 @@ void launch_stages(const KvtcAttnArgs& a, cudaStream_t cs, cudaEvent_t* ev) {
     mark(5);
     pass_gemm<<<dim3((unsigned) ((a.cap + 63) / 64), R), 128, 0, cs>>>(a);
     mark(6);
-    softmax_kernel<<<dim3(R, NKV), 256, 0, cs>>>(a);
+    logits_kernel<<<dim3(R, NKV, (unsigned) ((a.cap + 255) / 256)), 256, 0, cs>>>(a);
+    probs_kernel<<<dim3(R, NKV), 256, 0, cs>>>(a);
     mark(7);
     zv_gemm<<<dim3((unsigned) ((a.t.kept_pad[1] + 63) / 64), R), 128, 0, cs>>>(a);
     mark(8);

@@ -196,8 +196,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                 m.steps_host.data(), m.sel_scores, m.sel_batch, m.max_blocks, m.cap, s, m.cs, err))
         return false;
     tick(3);
-    for (int64_t t0 = 0; t0 < T; t0 += sel_win) {
-        const int64_t nb = std::min(sel_win, T - t0);
+    // the selection of rows [r0, r1) (made again for a row group whose packed blocks the MEMORY mode had to hide)
+    const auto select_rows = [&](int64_t r0, int64_t r1) -> bool {
+    for (int64_t t0 = r0; t0 < r1; t0 += sel_win) {
+        const int64_t nb = std::min(sel_win, r1 - t0);
         const int32_t* steps0 = m.steps_dev + t0 * basalt::kernels::kStepCount;
         // the grid reaches the batch's last query's n_bid (they rise with the position)
         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * basalt::kernels::kStepCount +
@@ -270,6 +272,9 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             }
         }
     }
+    return true;
+    };
+    if (!select_rows(0, T)) return false;
     // debugging aid: BASALT_QSA_DUMP=path appends each chunk's selection (qsa layer, p0, T, cap, then T x cap ids) for a
     // comparison against another implementation's selected cells
     if (const char* dump = std::getenv("BASALT_QSA_DUMP")) {
@@ -288,6 +293,16 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     basalt::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                  : core::qsa_attn_pools(st);
     pools.kv_fp4 = st.kv_fp4;
+    void* plane = !g.native_dense ? m.gemm.i8_plane() : nullptr;
+    float* const plane_sc = plane != nullptr ? i8::plane_scales(plane, T, ZV) : nullptr;
+    // the attention of rows [r0, r0 + n) (all of them at once, or a row group at a time under the MEMORY mode); every
+    // call of a chunk takes the same kernels, so rows_i8 is the chunk's
+    bool rows_i8 = false;
+    const auto attend = [&](int64_t r0, int64_t nr) -> bool {
+    const int32_t* sel = m.sel_ids + r0 * m.cap;
+    const int32_t* stp = m.steps_dev + r0 * basalt::kernels::kStepCount;
+    int8_t* pl = plane != nullptr ? (int8_t*) plane + r0 * ZV : nullptr;
+    float* pls = plane_sc != nullptr ? plane_sc + r0 : nullptr;
     // the whole chunk on tensor cores, one block per (query, KV head), FP32-level
     // accuracy but not bitwise (qsa_prompt_attn.hpp). For a shape it does not take: the
     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
@@ -296,37 +311,79 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // attention kernel's epilogue
     // 16 query heads (Qwen4-35B-A3B, Qwen4-MoE): the block-union kernel, its unions in m.attn (free on the gated path)
     // the union path's epilogue also writes the o-projection's int8 activations into the bound plane
-    void* plane = !g.native_dense ? m.gemm.i8_plane() : nullptr;
+    float* const q = m.q + r0 * ZV;
+    const float* const qf = m.Qf + r0 * 2 * ZV;
+    uint16_t* const ah = m.attn_h + r0 * ZV;
     if (m.qsa_bf16 && (!basalt::kernels::qsa_prompt_attn_union_bf16(
-                                               m.qb, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qfb, m.attn_h, T, m.attn,
-                                               tp_bytes, m.cs, (int8_t*) plane,
-                                               plane != nullptr ? i8::plane_scales(plane, T, ZV) : nullptr))) {
+                                               m.qb + r0 * ZV, pools, sel, stp, m.cap, s, m.Qfb + r0 * 2 * ZV, ah, nr,
+                                               m.attn, tp_bytes, m.cs, pl, pls))) {
         err = "prefill: " + v.name("attn_output.weight") + ": the union attention did not run on the BF16 rows";
         return false;
     }
-    const bool rows_i8 = (m.qsa_bf16 && plane != nullptr) || (!m.qsa_bf16 && !st.kv_rot && !st.kv_hybrid && plane != nullptr &&
-                         basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
-                                                                m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs,
-                                                                (int8_t*) plane, i8::plane_scales(plane, T, ZV)));
+    const bool i8_rows = (m.qsa_bf16 && plane != nullptr) || (!m.qsa_bf16 && !st.kv_rot && !st.kv_hybrid && plane != nullptr &&
+                         basalt::kernels::qsa_prompt_attn_union(q, pools, sel, stp, m.cap, s, nullptr, qf, ah, nr, m.attn,
+                                                                tp_bytes, m.cs, pl, pls));
+    if (r0 > 0 && i8_rows != rows_i8) {
+        err = "prefill: the row groups of a chunk took different attention kernels";
+        return false;
+    }
+    rows_i8 = i8_rows;
     const bool gated = m.qsa_bf16 || rows_i8 ||
-                       (fused && basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                        m.Qf, m.attn_h, T, m.cs)) ||
+                       (fused && basalt::kernels::qsa_prompt_attn_gated(q, pools, sel, stp, m.cap, s, qf, ah, nr, m.cs)) ||
                        (!st.kv_rot && !st.kv_hybrid &&
-                        (basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
-                                                                m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs) ||
-                         basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
-                                                               m.attn_h, T, m.cs)));
+                        (basalt::kernels::qsa_prompt_attn_union(q, pools, sel, stp, m.cap, s, nullptr, qf, ah, nr, m.attn,
+                                                                tp_bytes, m.cs) ||
+                         basalt::kernels::qsa_prompt_attn_gated(q, pools, sel, stp, m.cap, s, qf, ah, nr, m.cs)));
     if (!gated) {
-        if (fused) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);   // the fallback kernels take rotated q
-        if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs))
-            for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
-                const int64_t nb = std::min(m.attn_batch, T - t0);
-                basalt::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
-                                                       m.steps_dev + t0 * basalt::kernels::kStepCount, m.cap,
-                                                       s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
+        float* const at = m.attn + r0 * ZV;
+        if (fused) basalt::kernels::fwht256_inplace_cuda(q, nr * NH, m.cs);   // the fallback kernels take rotated q
+        if (!basalt::kernels::qsa_prompt_attn_batch(q, pools, sel, stp, m.cap, s, at, nr, m.cs))
+            for (int64_t t0 = 0; t0 < nr; t0 += m.attn_batch) {
+                const int64_t nb = std::min(m.attn_batch, nr - t0);
+                basalt::kernels::qsa_decode_attn_batch(q + t0 * ZV, pools, sel + t0 * m.cap,
+                                                       stp + t0 * basalt::kernels::kStepCount, m.cap,
+                                                       s, m.attn_scratch, at + t0 * ZV, nb, m.cs);
             }
-        if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
-        gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
+        if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(at, nr * NH, m.cs);
+        gate_attn(at, qf, ah, nr, m.cs);
+    }
+    return true;
+    };
+    // the MEMORY mode: the packed blocks a row group chose are decoded into the layer's reserved slots and their
+    // entries point there for the group's attention, so the prompt kernels never meet a packed entry; a group whose
+    // blocks do not fit is halved, and one of eight rows that still does not fit decodes the most chosen, hides the
+    // rest and selects again (the entries go back after each group, and on every way out)
+    struct UnionEnd {
+        const core::QsaState* st = nullptr;
+        void* cs = nullptr;
+        ~UnionEnd() {
+            if (st != nullptr) core::qsa_tiers::prompt_union_end(*st, cs);
+        }
+    };
+    if (st.tier_layer < 0 || !core::qsa_tiers::prompt_reads_packed()) {
+        if (!attend(0, T)) return false;
+    } else {
+        constexpr int64_t kMinGroup = 8;   // a tile of the union kernels: a query's bits depend on its tile only
+        int64_t groups = 0;
+        for (int64_t g0 = 0, gn = T; g0 < T;) {
+            gn = std::min(gn, T - g0);
+            UnionEnd union_end{&st, (void*) m.cs};
+            bool fits = false, reselect = false;
+            const bool last = gn <= kMinGroup;
+            if (!core::qsa_tiers::prompt_union(st, m.sel_ids + g0 * m.cap, m.steps_dev + g0 * basalt::kernels::kStepCount,
+                                               gn, m.cap, m.cs, last, fits, reselect, err))
+                return false;
+            if (!fits) {
+                union_end.st = nullptr;   // nothing was changed
+                gn = std::max(kMinGroup, (gn / 2 + kMinGroup - 1) / kMinGroup * kMinGroup);
+                continue;
+            }
+            if (reselect && !select_rows(g0, g0 + gn)) return false;
+            if (!attend(g0, gn)) return false;
+            ++groups;
+            g0 += gn;
+        }
+        core::qsa_tiers::prompt_union_chunk(groups);
     }
     tick(5);
     // the o-projection: from the plane the attention filled (rows_i8), else from its FP16 rows

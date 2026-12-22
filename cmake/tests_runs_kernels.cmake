@@ -687,6 +687,13 @@ target_include_directories(kv_tiers_group_test PRIVATE ${_gpu_include_directorie
 target_link_libraries(kv_tiers_group_test PRIVATE kv_tiers ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_tiers_group_test COMMAND kv_tiers_group_test)
 set_tests_properties(kv_tiers_group_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+# the MEMORY mode's prompt path: a chunk's packed blocks decoded into the reserved slots as Codec::decompress decodes
+# them, every entry back after; over the slots the rest hidden (a calibration file: -DBASALT_KVTC_CALIBRATION=FILE)
+add_executable(kv_tiers_union_test tests/core/kv_tiers/tiers_union_test.cpp)
+target_include_directories(kv_tiers_union_test PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_tiers_union_test PRIVATE kv_tiers ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_tiers_union_test COMMAND kv_tiers_union_test "${BASALT_KVTC_CALIBRATION}")
+set_tests_properties(kv_tiers_union_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # decode attention over packed cells (KVTC records read in place) against fp64 on the CPU, with a calibration file
 # (-DBASALT_KVTC_CALIBRATION=FILE; skipped without one)
 add_executable(kvtc_attn_parity tests/kernels/kvtc_attn_parity.cpp)

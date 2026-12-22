@@ -27,8 +27,16 @@ kv_tiers::Tiers& tiers();
 void configure(int64_t window_cells, int64_t magnifier_cells, int64_t page_cells, const std::string& dir,
                const std::string& codec, int64_t memory_cells);
 bool on();
-/// The VRAM slots of a layer's ring.
+/// The VRAM slots of a layer's ring, and those blocks may hold (the rest are the MEMORY mode's prompt slots).
 int64_t ring_pages();
+int64_t ring_blocks();
+/// The prompt path decodes the packed blocks it selects (the MEMORY mode; kv_tiers::Tiers::prompt_union): after a
+/// chunk's selection of a layer, before its attention; prompt_union_end after the attention.
+bool prompt_reads_packed();
+bool prompt_union(const QsaState& st, const int32_t* ids, const int32_t* steps, int64_t rows, int64_t cap, void* stream,
+                  bool or_hide, bool& fits, bool& reselect, std::string& err);
+void prompt_union_end(const QsaState& st, void* stream);
+void prompt_union_chunk(int64_t groups);
 
 /// qsa_state_init, for a layer whose pools live in the ring (the pool arrays: base, bytes a page): the layer joins the
 /// tiers and the selection reads its block table (st.tier_blocks).
