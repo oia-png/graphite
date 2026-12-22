@@ -97,7 +97,10 @@ struct TierExperts::Impl {
     // read the file experts themselves)
     std::mutex tier_mu;
     std::unique_ptr<std::mutex[]> layer_mu;
-    bool race_lock = true;                  // --exp race-lock=0: no layer lock, no redirect (the A/B that shows the race)
+    // the layer locks and the redirect of lost places, for lookups that read file experts into places a window in flight
+    // may read; off with visit reads (only the visits take places, on this thread) and with --exp race-lock=0 (the A/B
+    // that shows the race)
+    bool race_lock = true;
     std::vector<uint8_t> in_ram;            // [layer * n_expert + e] off the card in a RAM place of the tier
     std::vector<uint8_t> registered;        // [layer * n_expert + e] ... and that place is registered with the card
     std::vector<int32_t> ram_before;        // [n_expert] a layer's RAM places before learn's lookup
@@ -861,7 +864,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.blob.assign(tab_n, nullptr);
     p.in_ram.assign(tab_n, 0);
     p.layer_mu = std::make_unique<std::mutex[]>((size_t) n_layers);
-    p.race_lock = core::exp_flag("race-lock", 1) > 0;
+    p.race_lock = core::exp_flag("race-lock", 1) > 0 && !tier.visit_reads();
     p.ram_before.assign((size_t) g.n_expert, -1);
     p.registered.assign(tab_n, 0);
     p.learn_uniq.assign((size_t) p.pairs, 0);
