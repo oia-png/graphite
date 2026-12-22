@@ -89,7 +89,7 @@ In C++ now:
 | Part | State |
 | --- | --- |
 | HTTP, JSON, Jinja2 | done; `/apply-template` byte-equal to the Python front on Qwen3-8B (9/9), the plain routes equal (33/33) |
-| Lifecycle | the model loads in the background; `POST /unload` (QUIT: the engine writes what it holds), `/load`, auto-load on the next request; `/health`, `/v1/models` (status, n_ctx, modalities), `/slots`, `/props`, `/v1/status` (what ink.ps1 and the agent page read) |
+| Lifecycle | the model loads in the background; `POST /unload` (QUIT: the engine writes what it holds), `/load`, auto-load on the next request; `/health`, `/v1/models` (status, n_ctx, modalities), `/slots`, `/props`, `/v1/status` (the engine's state and counters) |
 | Config | model options, engine words, sampling defaults (the model's general.sampling.* under the config's), the conversation folder, GGUF companion packs made natively (byte-equal to the Python tool's) |
 | Prompts | the decoder family's templates, Qwen4's encoder; what every request goes through: tool results in call order, late system messages as user, tools in their first-seen order, tool and call checks |
 | Chat run | one run for every API: passes over one reply, the thinking budget and its wrap-up, a thinking loop ended, an end inside the thinking closed, forced calls (`tool_choice`), the grammar (tools, JSON formats), stop strings, logprobs by channel, `logit_bias`, images (the engine's encoder), the reply started once the prompt is counted |

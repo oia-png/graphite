@@ -21,7 +21,8 @@ Two steps, so the model runs once and a calibration of any rate is made from its
 (`Tiers::State::archive_to`, exact records or KVTC) is gathered exactly as the codec's encoder sees it
 (`kvtc_gather`: NVFP4 decoded in fp32, Hadamard undone, keys turned back by RoPE) into `kvtc::Tap`:
 
-- a sixteenth of the blocks (by a hash of the conversation and the block) are held out: a reservoir of 1024 blocks
+- a pseudo-random sixteenth of the blocks (a generator with a fixed seed, so a passage read twice can fall on both
+  sides) is held out: a reservoir of 1024 blocks
   (algorithm R over the run) kept as rows on the host, never in the sums;
 - the rest go into the sums: around a shift (the first batch's mean) on the card, `sum x` in fp64 and `X^T X` in fp32
   over the upper 64 x 64 tiles (`kvtc_gram`), added into fp64 tiles on the host every 16 batches;

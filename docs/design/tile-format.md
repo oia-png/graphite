@@ -146,8 +146,11 @@ session:
 
 Plain decode is single rows, where MMVQ is a few percent faster: so the tiles are on by default only with a draft
 model, whose verify windows are where they win. Answers with tiles are not bit for bit those of MMVQ (another order of
-the sums), so greedy answers can differ in a few places between the two paths; within the tile path a token's output
-is the same bits alone and in any window, so drafted answers equal plain ones.
+the sums), so most long greedy answers part from MMVQ's at some point: 39 of the 40 on Qwen3-8B (half of them within the
+first 189 characters) and 36 of 40 on Llama-3.2-3B. The KL divergence and top-1 agreement between the two paths have not
+been measured. Within the tile path a token's output is the same bits alone and in any window, so drafted answers equal
+plain ones where the prompt was read in the same chunks: checked on Qwen3-8B (40 of 40). The saved Llama-3.2-3B runs had
+different slot counts, so they do not show it for that model.
 
 ## What is left
 

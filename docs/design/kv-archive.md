@@ -54,7 +54,7 @@ per model instance (not a global), and a small interface each model family imple
 ### Settings (flags only, no environment variables)
 
 `--kv-window N` (cells in VRAM), `--kv-archive-dir DIR`, `--kv-archive-codec FILE` (or `none`: lossless copy),
-`--kv-magnifier-cells N`, `--kv-parts on|off`, `--kv-parts-gib N` (disk budget). Without `--kv-archive-dir` parts are off.
+`--kv-magnifier-cells N`. Without `--kv-archive-dir` parts are off.
 
 ## Known problems to fix on the way (from the reviews of 2026-12-09)
 
@@ -149,6 +149,5 @@ or without the magnifier.
 Open:
 
 1. KL and top-1 agreement against the full cache on long prompts (teacher-forced), per model, in `docs/precision/`.
-2. Coding the pages on the card (the CPU codec is the prompt's bottleneck on small models).
-3. The conversation cache through the archive: capture the coded front from the archive file rather than refusing.
-4. The quantized caches (q8, k8v5) and width 256.
+2. The conversation cache through the archive: capture the coded front from the archive file rather than refusing.
+3. The quantized caches (q8, k8v5) and width 256.

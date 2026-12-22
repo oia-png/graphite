@@ -1,9 +1,16 @@
-# How the engine uses the GPU and memory (map, 2026-12-11)
+# How the engine uses the GPU and memory (historical map, 2026-12-11)
 
-A map of the fork as it stands, written before finishing it for an 8 GB laptop card (RTX 5070 Laptop: sm_120, about
+**History, not the current state.** This is how the fork stood before its native front and before MMVQ in the dense stack.
+Since then `basalt serve` runs the server in C++ with no Python ([native-front.md](native-front.md)), and the dense stack
+reads windows of up to 8 rows with MMVQ or the tile kernels ([tile-format.md](tile-format.md)). The passages this changed
+are marked below; the rest was not re-checked against the present code.
+
+Written before finishing the fork for an 8 GB laptop card (RTX 5070 Laptop: sm_120, about
 384 GB/s, 36 SMs class) with 32 GB of single-channel DDR5. Line numbers drift; the file names hold.
 
 ## Processes
+
+(Now only `basalt serve --python`: the native front does all of this in C++.)
 
 - `basalt serve` starts `python -m serve.server` (src/program/cli/serve.cpp), which starts the engine as a child
   (`basalt --serve`) and talks to it in text lines over stdin/stdout (serve/engine/process.py header, dispatch in
@@ -45,7 +52,7 @@ A map of the fork as it stands, written before finishing it for an 8 GB laptop c
   decode attention plus merge, quantize, o product, residual add, then the FFN the same way: about 26-29 kernels a
   layer, about 700 for Qwen2.5-0.5B. MMQ, quantize and the norms launch without PDL.
 - The engine has MMVQ (native_mmvq: llama.cpp's matrix-vector kernels, 1-8 columns, PDL, an exact mode where every
-  column equals a one-column call) but the dense stack never calls it. Small models are launch-bound: Qwen2.5-0.5B
+  column equals a one-column call) but the dense stack never called it then (it does now: `src/dense/forward_ops.hpp`). Small models are launch-bound: Qwen2.5-0.5B
   uses 46% of the bandwidth (334 tok/s), llama.cpp 56% (408 tok/s).
 - WindowScratch is sized for 128 rows whatever the sessions; the attention part was sized for 256-wide heads.
 - Prompt chunks: 4096 rows (halving to 512 when short of memory) on their own stream, MMQ with tiles by T, fp32
