@@ -5,6 +5,7 @@
 #include "diagnostics.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/decode/kv_tiers.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/core/on_device.hpp"
@@ -179,6 +180,7 @@ Verifier::~Verifier() {
     if (ev_opt_) cudaEventDestroy(ev_opt_);
     if (fence_ev_) cudaEventDestroy(fence_ev_);
     if (prof_) cudaFree(prof_);
+    if (packed_mem_) cudaFree(packed_mem_);
     if (link_st_) cudaFree(link_st_);
     if (skip_) cudaFree(skip_);
     if (slot_off_d_) cudaFree(slot_off_d_);
@@ -451,6 +453,18 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
     }
     carve((uint8_t*) arena_, g, ss.k, max_t);
+    if (const auto pk = qsa_tiers::tiers().packed(); pk.pool != nullptr && packed_mem_ == nullptr) {
+        // --memory: the window's attention over packed cells (one scratch for every layer: they run in turn)
+        const size_t bytes = basalt::kernels::kvtc_attn_scratch_bytes(max_t, (int) cap_, pk.blocks, pk.tables);
+        if (cudaMalloc(&packed_mem_, bytes) != cudaSuccess ||
+            !basalt::kernels::kvtc_attn_scratch_init(packed_mem_, max_t, (int) cap_, pk.blocks, pk.tables, packed_s_,
+                                                     nullptr) ||
+            cudaDeviceSynchronize() != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "verify: no room for the packed cells' attention (" + std::to_string(bytes >> 20) + " MiB)";
+            return false;
+        }
+    }
     if (v8_descs_ != nullptr) {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         std::vector<basalt::kernels::Exl3ExpertDesc> hd((size_t) g.n_layers * (size_t) g.n_expert);

@@ -80,6 +80,8 @@ void Codec::release() {
         cudaFree(t.bits);
         cudaFree(t.lo);
         cudaFree(t.step);
+        cudaFree(t.grp);
+        cudaFree(t.ls);
         t = Table{};
     }
     cudaFree(X_);
@@ -90,6 +92,11 @@ void Codec::release() {
     cudaFree(d_rec_);
     cudaFree(d_blocks_);
     cudaFree(d_phys_);
+    cudaFree(basis_vh_);
+    cudaFree(mean_vh_);
+    basis_vh_ = nullptr;
+    mean_vh_ = nullptr;
+    tables_ = basalt::kernels::KvtcTables{};
     if (h_rec_) cudaFreeHost(h_rec_);
     X_ = Yk_ = Yv_ = Xl_ = Xr_ = nullptr;
     d_rec_ = h_rec_ = nullptr;
@@ -129,6 +136,9 @@ bool Codec::load(const std::string& path, int layers, std::string& err) {
         t.dims = (int) dk[0];
         t.kept = (int) dk[1];
         for (uint8_t b : bits) t.payload += b;
+        t.h_bits = bits;
+        t.h_lo = lo;
+        t.h_step = step;
         payload += t.payload;
         std::vector<uint16_t> half(basis.size());
         for (size_t i = 0; i < basis.size(); ++i) half[i] = basalt::kernels::f16_from_f32(basis[i]);
@@ -162,6 +172,62 @@ bool Codec::load(const std::string& path, int layers, std::string& err) {
         return false;
     }
     ready_ = true;
+    return true;
+}
+
+bool Codec::prepare_reading(std::string& err) {
+    if (!ready_) {
+        err = "KVTC: no calibration loaded";
+        return false;
+    }
+    if (tables_.basis_vh != nullptr) return true;
+    namespace k = basalt::kernels;
+    k::KvtcTables& T = tables_;
+    T.dims = t_[0].dims;
+    T.payload_bits = t_[0].payload + t_[1].payload;
+    bool ok = true;
+    for (int i = 0; i < 2 && ok; ++i) {
+        // groups of eight components: the first one's bit within a position (K's components, then V's) and the eight
+        // widths; past `kept` widths 0 and levels 0
+        const Table& t = t_[i];
+        const int pad = (t.kept + 31) / 32 * 32;
+        std::vector<uint2> grp((size_t) pad / 8);
+        std::vector<float2> ls((size_t) pad, float2{0.0f, 0.0f});
+        uint32_t at = i == 0 ? 0u : (uint32_t) t_[0].payload;
+        for (int g = 0; g < pad / 8; ++g) {
+            grp[(size_t) g] = uint2{at, 0u};
+            for (int j = 0; j < 8; ++j) {
+                const int c = 8 * g + j;
+                if (c >= t.kept) continue;
+                grp[(size_t) g].y |= (uint32_t) t.h_bits[(size_t) c] << (4 * j);
+                at += t.h_bits[(size_t) c];
+                ls[(size_t) c] = float2{t.h_lo[(size_t) c] + 0.5f * t.h_step[(size_t) c], t.h_step[(size_t) c]};
+            }
+        }
+        ok = upload((void**) &t_[i].grp, grp.data(), grp.size() * sizeof(uint2)) &&
+             upload((void**) &t_[i].ls, ls.data(), ls.size() * sizeof(float2));
+        T.kept[i] = t.kept;
+        T.kept_pad[i] = pad;
+        T.grp[i] = t_[i].grp;
+        T.ls[i] = t_[i].ls;
+    }
+    const int64_t dv = t_[1].dims, kv = t_[1].kept;
+    ok = ok && cudaMalloc((void**) &basis_vh_, (size_t) (kv * dv) * 2) == cudaSuccess &&
+         cudaMalloc((void**) &mean_vh_, (size_t) dv * 4) == cudaSuccess;
+    if (ok) {
+        k::kvtc_hadamard_rows(t_[1].basis, basis_vh_, kv, dv, nullptr);
+        k::kvtc_hadamard_rows_f32(t_[1].mean, mean_vh_, 1, dv, nullptr);
+        ok = cudaDeviceSynchronize() == cudaSuccess;
+    }
+    if (!ok) {
+        (void) cudaGetLastError();
+        err = "KVTC: no room on the card for the tables that read records in place";
+        return false;
+    }
+    T.basis_k = t_[0].basis;
+    T.mean_k = t_[0].mean;
+    T.basis_vh = basis_vh_;
+    T.mean_vh = mean_vh_;
     return true;
 }
 

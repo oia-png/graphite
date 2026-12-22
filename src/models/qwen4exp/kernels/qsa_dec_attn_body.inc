@@ -43,13 +43,17 @@ bool qsa_dec_attn_supported(const QsaAttnPools& pools, const QsaShapes& s) {
 
 void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                   const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream, const float* q_full,
-                  float* attn_gated, void* xq, void* merge_after, bool rotate_out) {
+                  float* attn_gated, void* xq, void* merge_after, bool rotate_out, bool packed) {
     if (n_q <= 0) return;
     if (!Q4_NS::qsa_dec_attn_supported(pools, s) || cap <= 0 || !scratch || !ids || !steps || n_q > 65535) {
         basalt::log::error("basalt", "qsa_dec_attn: unsupported geometry, pools or buffers");
         std::exit(1);
     }
     const int mode = kv_mode_of(pools);
+    if (packed && !(mode == 6 && G == 8)) {
+        basalt::log::error("basalt", "qsa_dec_attn: packed cells are read with NVFP4 pools of 8-head KV groups only");
+        std::exit(1);
+    }
     AttnArgs a;
     a.q = q; a.p = pools; a.ids = ids; a.steps = steps;
     a.n_kv_heads = (int) s.n_head_kv; a.page_size = (int) s.page_size;
@@ -65,6 +69,7 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     if (mode == 6 && G == 8) {   // NVFP4 stores rotated keys, q arrives rotated; the merge un-turns when asked (rotate_out)
         a.n_rows = (int) n_q;
+        a.packed = packed;
         verify_attn_launch<false, true>(a, (int) n_q, st, merge_after);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {

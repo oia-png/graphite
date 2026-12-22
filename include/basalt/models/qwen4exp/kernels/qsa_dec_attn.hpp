@@ -31,9 +31,14 @@ bool qsa_dec_attn_supported(const QsaAttnPools& pools, const QsaShapes& s);
 /// merge_after non-null: a cudaEvent_t the merge also waits for (the gate half of q_full written on another stream).
 /// rotate_out: the pools hold rotated K/V (nvfp4), so the merge turns each head's output back by the
 /// normalized 256-point Hadamard before the gate (the gate is a function of the un-rotated value).
+/// packed: the scratch also holds each row's partial over the selection's packed cells (kernels/kvtc_attn.hpp, written
+/// before this call at chunk qsa_dec_attn_packed_chunk(cap) of qsa_dec_attn_packed_chunk(cap) + 1); the merge folds it
+/// in after the exact cells' chunks. NVFP4 pools of 8-head KV groups only.
 void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                   const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
                   const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr,
-                  void* merge_after = nullptr, bool rotate_out = false);
+                  void* merge_after = nullptr, bool rotate_out = false, bool packed = false);
+/// The packed cells' chunk among qsa_dec_attn's partials (the chunks are this plus one).
+int qsa_dec_attn_packed_chunk(int64_t cap);
 
 }  // namespace basalt::kernels

@@ -100,6 +100,18 @@ public:
     /// Blocks [0, archived()) are in the archive.
     int64_t archived() const;
 
+    /// The MEMORY mode's pool that decode attention reads (pool null: the mode is off): the records, their size, the
+    /// codec's tables and the blocks of a layer's table.
+    struct Packed {
+        const uint8_t* pool = nullptr;
+        int64_t rec_bytes = 0;
+        int64_t blocks = 0;
+        basalt::kernels::KvtcTables tables;
+    };
+    Packed packed() const;
+    /// A layer's place in the codec's layer order (-1: none).
+    int layer_index(int layer) const;
+
     /// The magnifier of a prompt chunk [p0, p0 + T) of a read [pos0, end): what to choose now (the zone and the own
     /// archive), by core's schedule.
     ProbeSchedule::Due probe_due(int layer, int64_t pos0, int64_t end, int64_t p0, int64_t T);

@@ -110,6 +110,7 @@ bool attach(QsaState& st, const std::vector<std::pair<uint8_t*, uint64_t>>& arra
     spec.sin_tab = st.sin_tab;
     spec.n_rot = (int) s.n_rot;
     spec.rope_base = rs.freq_base;
+    spec.packed = true;   // the verify window's attention reads packed cells (decode/verify/record_qsa.cpp)
     // generous: an indexer query row is at most 4096 floats, a selection at most 8192 cells
     if (!probe_alloc(kProbeRows, 4096, 8192)) {
         err = "K/V archive: no room for the magnifier's buffers";

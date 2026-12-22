@@ -674,6 +674,21 @@ int64_t Tiers::ring_slots() const { return s_->ring; }
 int64_t Tiers::magnifier_blocks() const { return s_->magnifier; }
 int64_t Tiers::archived() const { return s_->arch_hi; }
 
+Tiers::Packed Tiers::packed() const {
+    Packed p;
+    if (s_->d_pool == nullptr) return p;
+    p.pool = s_->d_pool;
+    p.rec_bytes = s_->codec.record_bytes();
+    p.blocks = s_->packed.blocks();
+    p.tables = s_->codec.tables();
+    return p;
+}
+
+int Tiers::layer_index(int layer) const {
+    const Layer* L = s_->at(layer);
+    return L != nullptr ? L->index : -1;
+}
+
 int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
     State& a = *s_;
     if (spec.arrays.empty() || (int) spec.arrays.size() > basalt::kernels::KvPages::kMax || spec.table == nullptr) {
@@ -696,7 +711,7 @@ int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
             // the MEMORY mode's pool: a record for each block of up to --memory cells, on the card
             const int64_t slots = std::min((a.memory_cells + a.page - 1) / a.page, spec.blocks);
             const uint64_t bytes = (uint64_t) slots * (uint64_t) a.codec.record_bytes();
-            if (cudaMalloc((void**) &a.d_pool, (size_t) bytes) != cudaSuccess) {
+            if (cudaMalloc((void**) &a.d_pool, (size_t) bytes + basalt::kernels::kKvtcPoolTail) != cudaSuccess) {
                 (void) cudaGetLastError();
                 a.d_pool = nullptr;
                 err = "K/V memory: no room on the card for " + std::to_string(bytes >> 20) + " MiB of records (" +
@@ -704,6 +719,7 @@ int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
                 return -1;
             }
             a.packed.init(spec.blocks, slots);
+            if (!a.codec.prepare_reading(err)) return -1;
             basalt::log::info("basalt", "K/V memory: %lld cells past the window coded on the card, %lld records of %lld "
                               "bytes (%.0f MiB)", (long long) (slots * a.page), (long long) slots,
                               (long long) a.codec.record_bytes(), (double) bytes / 1048576.0);

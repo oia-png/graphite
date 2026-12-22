@@ -10,6 +10,7 @@
 #pragma once
 
 #include "basalt/kernels/kvtc.hpp"
+#include "basalt/kernels/kvtc_attn.hpp"
 
 #include <cstdint>
 #include <string>
@@ -47,6 +48,11 @@ public:
                     const int32_t* blocks, const int32_t* phys, int64_t n, const float* cos_tab, const float* sin_tab,
                     const uint8_t* in, void* stream, std::string& err);
 
+    /// The tables decode attention reads records in place with (kernels/kvtc_attn.hpp): each component's bit offset and
+    /// the value basis and mean through each head's Hadamard, made on the card once (while the layers are built).
+    bool prepare_reading(std::string& err);
+    const basalt::kernels::KvtcTables& tables() const { return tables_; }
+
     /// The code's error on what compress() saw (measure(true) before): squared errors and energies of K and V, each
     /// value against its exact page's (a diagnostic: every compressed batch is decoded again on the card).
     void measure(bool on) { measure_ = on; }
@@ -64,6 +70,10 @@ private:
         uint8_t* bits = nullptr;    // device
         float* lo = nullptr;
         float* step = nullptr;
+        std::vector<uint8_t> h_bits;   // host copies
+        std::vector<float> h_lo, h_step;
+        uint2* grp = nullptr;          // device, prepare_reading() (kernels/kvtc_attn.hpp)
+        float2* ls = nullptr;
         basalt::kernels::KvtcQuant quant() const;
     };
     void release();
@@ -86,6 +96,9 @@ private:
     int32_t* d_blocks_ = nullptr;
     int32_t* d_phys_ = nullptr;  // [kBatch][layers]
     std::vector<float> h_x_, h_r_;
+    uint16_t* basis_vh_ = nullptr;   // prepare_reading()
+    float* mean_vh_ = nullptr;
+    basalt::kernels::KvtcTables tables_;
 };
 
 }  // namespace basalt::core::kv_tiers::kvtc

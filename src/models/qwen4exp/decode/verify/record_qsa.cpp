@@ -4,6 +4,8 @@
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/decode/kv_tiers.hpp"
+#include "basalt/kernels/kvtc_attn.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
@@ -338,12 +340,40 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     gated_merge = !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
     chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_supported(pools, s));
     attn_q8 = gated_merge;
+    // --memory: the selection's packed cells (KVTC records on the card) as one more chunk of the merge
+    const bool packed = chunk_attn && st.kv_fp4 && st.tier_layer >= 0 && v_.packed_mem_ != nullptr;
+    if (packed) {
+        const kv_tiers::Tiers::Packed pk = qsa_tiers::tiers().packed();
+        KvtcAttnArgs ka;
+        ka.t = pk.tables;
+        ka.pool = pk.pool;
+        ka.rec_bytes = pk.rec_bytes;
+        ka.layer = qsa_tiers::tiers().layer_index(st.tier_layer);
+        ka.table = st.page_table;
+        ka.page = (int) s.page_size;
+        ka.q = v_.qcur_;
+        ka.ids = v_.sel_;
+        ka.steps = v_.step_;
+        ka.step_stride = kStepCount;
+        ka.width_at = kStepWidth;
+        ka.nkv_at = kStepNKv;
+        ka.rows = n;
+        ka.cap = (int) v_.cap_;
+        ka.cos_tab = st.cos_tab;
+        ka.sin_tab = st.sin_tab;
+        ka.part = v_.attn_scratch_;
+        ka.stride = v_.attn_scratch_floats_;
+        ka.chunk = qsa_dec_attn_packed_chunk(v_.cap_);
+        ka.n_chunks = ka.chunk + 1;
+        ka.s = v_.packed_s_;
+        kvtc_packed_attn(ka, cs);
+    }
     PdlScope pa(pdl);   // the chunks after the top-k, the merge after them
     if (chunk_attn)
         qsa_dec_attn(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_, s,
                      v_.attn_scratch_, v_.attn_, n, cs,
                      gated_merge ? v_.qfull_ : nullptr, gated_merge ? v_.attn32_ : nullptr,
-                     attn_q8 ? v_.xq_ : nullptr, qhalf ? (void*) v_.qev_[1] : nullptr, st.kv_rot);
+                     attn_q8 ? v_.xq_ : nullptr, qhalf ? (void*) v_.qev_[1] : nullptr, st.kv_rot, packed);
     else
     qsa_decode_attn_batch(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_,
                           s, v_.attn_scratch_, v_.attn_, n, cs);
