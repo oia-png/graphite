@@ -61,6 +61,14 @@ Result Engine::archive_ensure(int b, int64_t positions) {
     return {};
 }
 
+Result Engine::archive_rewind(int b, int64_t lo, int64_t hi) {
+    std::string ae;
+    if (basalt::core::qsa_tiers::on() &&
+        !basalt::core::qsa_tiers::rewind_window(slot_state(b), lo, hi, [this](std::string& e) { return kv_drain(e); }, ae))
+        return {Status::Error, ae};
+    return {};
+}
+
 int64_t Engine::archive_begin(int b, int64_t cells, std::string& e) {
     return basalt::core::qsa_tiers::begin_conversation(slot_state(b), cells,
                                                          [this](std::string& de) { return kv_drain(de); }, e);
@@ -677,7 +685,9 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
             for (int k = 0; k < r.n_images; ++k) {
                 const basalt::model::PrefillImageSpan& spn = r.images[k];
                 if (spn.n_rows <= 0) continue;
-                if (spn.pos < r.pos || spn.pos + spn.n_rows > r.pos + r.n_tokens || spn.pos + spn.n_rows > o.max_context) {
+                // engine positions (the memory zone first): the slot's cells bound them, as slot_embeddings does
+                if (spn.pos < r.pos || spn.pos + spn.n_rows > r.pos + r.n_tokens ||
+                    spn.pos + spn.n_rows > (cells_cap_ > 0 ? cells_cap_ : o.max_context)) {
                     e = "qwen4exp: the picture passes the context";
                     return 1;
                 }

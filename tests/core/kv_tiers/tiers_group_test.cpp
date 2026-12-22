@@ -2,7 +2,8 @@
 // them (prefill/run.cpp): the K/V tiers must never archive a block of the group. Exact records, a small window, one
 // layer of plain byte slots: a read chunk by chunk archives only what it has written; a group that fits
 // (read_group_fits) is prepared whole with nothing of it archived; a group too long is refused before any of it is
-// archived (never archived with whatever its slots held). And the ring hands a follow-up its pages from the lowest up.
+// archived (never archived with whatever its slots held). A decode window that goes back into the archive brings the
+// window below it back.
 //   kv_tiers_group_test
 #include "basalt/core/kv_tiers/tiers.hpp"
 
@@ -91,6 +92,22 @@ int main() {
     std::printf("group of 6 x %lld cells over a window of %lld (ring %lld cells): %s\n", (long long) kChunk,
                 (long long) kWindow, (long long) (ring * kPage), err.c_str());
     t.close();
+    {   // a decode window that goes back into what the archive holds (a short read folded into the windows): the stale
+        // records go and the window below it comes back, as a prompt chunk from there would have it
+        Tiers u;
+        u.configure(c);
+        const int ul = u.add_layer(spec, err);
+        CHECK(ul >= 0);
+        const std::vector<int> ls = {ul};
+        for (int64_t p = 0; p < 10 * kChunk; p += kChunk) CHECK(u.prepare(ls, p, p + kChunk, drain, err));
+        const int64_t back = u.archived() * kPage - 2048;
+        CHECK(back > 0);
+        CHECK(u.rewind_window(ls, back, back + 8, drain, err));
+        CHECK(u.archived() * kPage <= back);
+        const int64_t a0 = u.archived();   // the next window, after that one: nothing moves
+        CHECK(u.rewind_window(ls, back + 8, back + 16, drain, err) && u.archived() == a0);
+        u.close();
+    }
     cudaFree(arr);
     cudaFree(table);
     std::filesystem::remove_all(dir, ec);

@@ -142,6 +142,10 @@ bool prepare(SessionState& s, int64_t lo, int64_t hi, const kv_tiers::Drain& dra
 int64_t read_chunk_max() { return tiers().read_chunk_max(); }
 bool read_group_fits(int64_t chunk, int64_t group) { return tiers().read_group_fits(chunk, group); }
 
+bool rewind_window(SessionState& s, int64_t lo, int64_t hi, const kv_tiers::Drain& drain, std::string& err) {
+    return tiers().rewind_window(layers_of(s), lo, hi, drain, err);
+}
+
 bool ensure(SessionState& s, int64_t hi, const kv_tiers::Drain& drain, std::string& err) {
     return tiers().ensure(layers_of(s), hi, drain, err);
 }

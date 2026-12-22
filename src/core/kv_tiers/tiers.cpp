@@ -902,6 +902,14 @@ bool Tiers::prepare(const std::vector<int>& layers, int64_t lo, int64_t hi, cons
     return true;
 }
 
+bool Tiers::rewind_window(const std::vector<int>& layers, int64_t lo, int64_t hi, const Drain& drain,
+                          std::string& err) {
+    State& a = *s_;
+    if (!on() || lo <= 0 || lo >= a.end || lo / a.page >= a.disk_hi) return true;
+    if (!prepare(layers, lo, std::max(hi, lo + 1), drain, err)) return false;
+    return a.show_packed(true, drain, err);   // prepare() hid them for a prompt; decode reads them
+}
+
 bool Tiers::ensure(const std::vector<int>& layers, int64_t hi, const Drain& drain, std::string& err) {
     State& a = *s_;
     if (!on() || hi > a.end + 4096) return true;
