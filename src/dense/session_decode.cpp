@@ -188,6 +188,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         err = "a decode window of " + std::to_string(r.n_tokens) + " rows";
         return false;
     }
+    note_tokens(r.tokens, r.n_tokens, r.pos);   // as a window of its own: the table, GRU and draft-model drafts read them
     if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) {
         err = b.message;
         return false;
