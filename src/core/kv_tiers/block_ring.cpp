@@ -2,8 +2,22 @@
 #include "basalt/core/kv_tiers/block_ring.hpp"
 
 #include <algorithm>
+#include <functional>
 
 namespace basalt::core::kv_tiers {
+namespace {
+// the free pages are a min-heap: the lowest free page is handed out first
+void push_free(std::vector<int32_t>& h, int32_t p) {
+    h.push_back(p);
+    std::push_heap(h.begin(), h.end(), std::greater<int32_t>());
+}
+int32_t pop_lowest(std::vector<int32_t>& h) {
+    std::pop_heap(h.begin(), h.end(), std::greater<int32_t>());
+    const int32_t p = h.back();
+    h.pop_back();
+    return p;
+}
+}  // namespace
 
 void BlockRing::init(int64_t blocks, int64_t pages) {
     page_of_.assign((size_t) std::max<int64_t>(blocks, 0), -1);
@@ -21,7 +35,7 @@ void BlockRing::reset() {
         page_of_[(size_t) i] = (int32_t) i;
         block_on_[(size_t) i] = (int32_t) i;
     }
-    for (int64_t p = pages() - 1; p >= n; --p) free_.push_back((int32_t) p);   // page n is taken first
+    for (int64_t p = n; p < pages(); ++p) push_free(free_, (int32_t) p);   // page n is taken first
     dirty_lo_ = 0;
     dirty_hi_ = blocks() - 1;
 }
@@ -32,8 +46,7 @@ void BlockRing::touch(int64_t b) {
 }
 
 int32_t BlockRing::take(int64_t b) {
-    const int32_t p = free_.back();
-    free_.pop_back();
+    const int32_t p = pop_lowest(free_);
     assign(b, p);
     return p;
 }
@@ -43,17 +56,14 @@ void BlockRing::give_up(int64_t b) {
     if (p < 0) return;
     page_of_[(size_t) b] = -1;
     block_on_[(size_t) p] = -1;
-    free_.push_back(p);
+    push_free(free_, p);
     touch(b);
 }
 
 std::vector<int32_t> BlockRing::pop_free(size_t n) {
     n = std::min(n, free_.size());
     std::vector<int32_t> out(n);
-    for (size_t i = 0; i < n; ++i) {
-        out[i] = free_.back();
-        free_.pop_back();
-    }
+    for (size_t i = 0; i < n; ++i) out[i] = pop_lowest(free_);
     return out;
 }
 
@@ -64,7 +74,7 @@ void BlockRing::assign(int64_t b, int32_t page) {
 }
 
 void BlockRing::put_back(const std::vector<int32_t>& pages) {
-    for (auto it = pages.rbegin(); it != pages.rend(); ++it) free_.push_back(*it);   // the same order pop_free took
+    for (int32_t p : pages) push_free(free_, p);
 }
 
 int64_t BlockRing::missing(int64_t lo, int64_t hi) const {
