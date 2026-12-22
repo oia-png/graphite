@@ -546,7 +546,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // (kv_blocks.cuh)
     if (p.mode == 0 && qsa_tiers::on()) {
         std::vector<int32_t> tab((size_t) pages);
-        const int64_t ring = arch_arrays.empty() ? pages : qsa_tiers::ring_pages();
+        const int64_t ring = arch_arrays.empty() ? pages : qsa_tiers::ring_blocks();
         for (int64_t i = 0; i < pages; ++i)
             tab[(size_t) i] = i < ring ? (int32_t) (i * st.page_mul) : basalt::kernels::kKvBlockHidden;
         if (!g_kv_lazy) basalt::core::device_copy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);

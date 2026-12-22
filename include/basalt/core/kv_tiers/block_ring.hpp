@@ -13,12 +13,15 @@ namespace basalt::core::kv_tiers {
 
 class BlockRing {
 public:
-    /// `blocks` blocks of the conversation at most, `pages` VRAM pages; starts as reset() leaves it, nothing dirty.
-    void init(int64_t blocks, int64_t pages);
+    /// `blocks` blocks of the conversation at most, `pages` VRAM pages of which the last `reserved` are the caller's
+    /// own (never a block's, never free); starts as reset() leaves it, nothing dirty.
+    void init(int64_t blocks, int64_t pages, int64_t reserved = 0);
 
-    /// A new conversation: blocks [0, min(pages, blocks)) on the pages of the same number, the other pages free, every
-    /// block's entry dirty.
+    /// A new conversation: blocks [0, min(usable(), blocks)) on the pages of the same number, the other usable pages
+    /// free, every block's entry dirty.
     void reset();
+    /// The pages blocks may hold: [0, usable()); the reserved ones follow.
+    int64_t usable() const { return pages() - reserved_; }
 
     int64_t blocks() const { return (int64_t) page_of_.size(); }
     int64_t pages() const { return (int64_t) block_on_.size(); }
@@ -68,6 +71,7 @@ private:
     std::vector<int32_t> block_on_;   // page -> block, -1: free
     std::vector<int32_t> free_;       // a min-heap: the next page taken is the lowest free one
     int64_t dirty_lo_ = INT64_MAX, dirty_hi_ = -1;
+    int64_t reserved_ = 0;
 };
 
 }  // namespace basalt::core::kv_tiers

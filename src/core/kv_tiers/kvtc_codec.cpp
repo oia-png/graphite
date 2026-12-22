@@ -293,17 +293,36 @@ bool Codec::compress(const basalt::kernels::KvtcPools& kp, const basalt::kernels
 bool Codec::decompress(const basalt::kernels::KvtcPools& kp, const basalt::kernels::KvtcPools& vp, int layer,
                        const int32_t* blocks, const int32_t* phys, int64_t n, const float* cos_tab, const float* sin_tab,
                        const uint8_t* in, void* stream, std::string& err) {
+    return decode(kp, vp, layer, blocks, phys, n, cos_tab, sin_tab, in, false, stream, err);
+}
+
+bool Codec::decompress_device(const basalt::kernels::KvtcPools& kp, const basalt::kernels::KvtcPools& vp, int layer,
+                              const int32_t* blocks, const int32_t* phys, int64_t n, const float* cos_tab,
+                              const float* sin_tab, const uint8_t* in, void* stream, std::string& err) {
+    return decode(kp, vp, layer, blocks, phys, n, cos_tab, sin_tab, in, true, stream, err);
+}
+
+// layer `layer`'s pages phys[i] <- the records of blocks[i], from the host (copied through the page-locked buffer)
+// or from the card
+bool Codec::decode(const basalt::kernels::KvtcPools& kp, const basalt::kernels::KvtcPools& vp, int layer,
+                   const int32_t* blocks, const int32_t* phys, int64_t n, const float* cos_tab, const float* sin_tab,
+                   const uint8_t* in, bool on_device, void* stream, std::string& err) {
     namespace k = basalt::kernels;
     const cudaStream_t cs = (cudaStream_t) stream;
     const int64_t cols = kHeads * kHeadDim, col0 = (int64_t) layer * cols;
     for (int64_t at = 0; at < n; at += kBatch) {
         const int64_t m = std::min(kBatch, n - at), rows = m * kCells;
-        std::memcpy(h_rec_, in + at * rec_, (size_t) (m * rec_));
-        if (cudaMemcpyAsync(d_rec_, h_rec_, (size_t) (m * rec_), cudaMemcpyHostToDevice, cs) != cudaSuccess ||
-            cudaMemcpyAsync(d_blocks_, blocks + at, (size_t) m * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
+        const uint8_t* recs = d_rec_;
+        if (on_device) {
+            recs = in + at * rec_;
+        } else {
+            std::memcpy(h_rec_, in + at * rec_, (size_t) (m * rec_));
+            if (cudaMemcpyAsync(d_rec_, h_rec_, (size_t) (m * rec_), cudaMemcpyHostToDevice, cs) != cudaSuccess) break;
+        }
+        if (cudaMemcpyAsync(d_blocks_, blocks + at, (size_t) m * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
             cudaMemcpyAsync(d_phys_, phys + at, (size_t) m * 4, cudaMemcpyHostToDevice, cs) != cudaSuccess)
             break;
-        k::kvtc_unpack(d_rec_, t_[0].quant(), t_[1].quant(), m, rec_, Yk_, Yv_, cs);
+        k::kvtc_unpack(recs, t_[0].quant(), t_[1].quant(), m, rec_, Yk_, Yv_, cs);
         for (int t = 0; t < 2; ++t) {
             k::kvtc_gemm_nn(t == 0 ? Yk_ : Yv_, t_[t].basis, t_[t].dims, col0, t_[t].mean, Xl_, rows, cols, t_[t].kept,
                             cs);

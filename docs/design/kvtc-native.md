@@ -85,13 +85,15 @@ row:
 - the bound at a whole selection of packed cells (2048, 1 bit, about 2400 components kept): about 2.5 MiB read and
   2 GFLOP per layer per token (exact NVFP4: 1.1 MiB). Only packed cells pay it.
 
-**Prompt** (next step; today a prompt chunk reads packed blocks as hidden, so packed cells serve decode only: a prompt
-sees the window, the blocks the magnifier restored and the zone) (`qsa_prompt_attn*`, the union kernels): a chunk's
-rows share their blocks, so rebuilding is cheaper than
-projecting each row: the union of packed blocks a chunk's selections name is decoded once per chunk and layer into
-scratch slots (the codec's decode path: GEMM, RoPE at the block's position, Hadamard, NVFP4), their table entries point
-there for the chunk, and the prompt kernels run unchanged. A union past the scratch reads its coldest blocks as hidden.
-A fused form (the tile rebuilt in shared memory) only if the profile asks for it.
+**Prompt** (built: `Tiers::prompt_union`, prefill/qsa.cpp): packed blocks are shown to the prompt path's selection
+too. A chunk's rows share their blocks, so rebuilding a block is cheaper than projecting each row: after a layer's
+selection the packed blocks the rows chose are counted on the card (`kernels/kvtc_union.hpp`), their records copied
+out of the pool and decoded exactly as the magnifier restores a block (`Codec::decompress_device`: GEMM, RoPE at the
+block's position, Hadamard, NVFP4) into slots the ring reserves at its end (2048 a layer), and their table entries point
+there until the chunk's attention of that layer is done; then every entry goes back. The prompt kernels run unchanged
+and never meet a packed entry. More chosen blocks than the slots: the most chosen are decoded, every other packed block
+is hidden for the chunk and the selection runs again. The reserved slots are used once the whole ring is backed (else
+the chunk hides its packed blocks).
 
 **GQA kernels** (step 3 of kv-tiers.md): the dense family's packed form stays Kitty (no calibration needed); KVTC on a
 GQA layer needs that model's calibration, and the tap and the fit are format-free once a page decoder exists.
