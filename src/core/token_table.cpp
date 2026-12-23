@@ -66,6 +66,7 @@ void TokenTable::close() {
     }
     std::fill(ev_call_, ev_call_ + kCalls, uint64_t{0});
     reads_.reset();
+    cached_ = false;
     pin_ = nullptr;
     dev_ = host_ = nullptr;
     at_ = nullptr;
@@ -125,7 +126,8 @@ bool TokenTable::open_reads(std::string& err) {
     if (reads_) return true;
     reads_.emplace();
     const uint32_t piece = (uint32_t) (((uint64_t) width_ * 2 + 2 * 4096 - 1) / 4096 * 4096);   // a row and its ends in one read
-    if (!reads_->open(path_, -1, err, /*mapped_elsewhere=*/false, FileReads::kMaxDepth, piece, 0, /*driven=*/true)) {
+    // (through the file cache a read may block the thread that issues it: the stream's own thread does)
+    if (!reads_->open(path_, -1, err, /*mapped_elsewhere=*/cached_, FileReads::kMaxDepth, piece, 0, /*driven=*/!cached_)) {
         reads_.reset();
         return false;
     }

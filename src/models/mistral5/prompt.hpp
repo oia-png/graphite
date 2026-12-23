@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -87,6 +88,13 @@ public:
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
     bool began() const { return began_; }
+    /// A swept pass asks `stop` (null: nobody) once a layer; after a yes the rest of the pass reads no expert and its rows
+    /// are worth nothing (stopped()).
+    void stop_on(const std::function<bool()>* stop) {
+        stop_ = stop;
+        stopped_ = false;
+    }
+    bool stopped() const { return stopped_; }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
     Work& work() { return *w_; }
@@ -175,6 +183,8 @@ private:
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
     // a swept read: the layer's bounds on the host once its rows are routed, its experts' addresses
     core::ExpertSweep sweep_;
+    const std::function<bool()>* stop_ = nullptr;
+    bool stopped_ = false;
     int32_t* bounds_h_ = nullptr;                    // pinned [n_expert + 1]
     cudaEvent_t routed_ = nullptr;
     std::vector<const uint8_t*> addr_;               // [n_expert]

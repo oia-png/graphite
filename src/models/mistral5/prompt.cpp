@@ -7,6 +7,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/memcpy_batch.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -242,7 +243,7 @@ bool PromptPath::begin_swept(cudaStream_t st, int rows, bool& windows, std::stri
     };
     for (rows_ = rows; !room(work_bytes(rows_) + kMargin + staging); rows_ -= kMinChunk)
         if (rows_ <= kMinChunk) return no_room();
-    fit_ = rows_;
+    fit_ = rows_ < rows ? rows_ : kMaxChunk;   // (narrower only when the card was short: a longer piece opens the path wider)
     tier->settle();
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     cudaError_t status = alloc_all();
@@ -542,6 +543,7 @@ void PromptPath::issue(int l) {
         flush_copies(cudaMemcpyHostToDevice, copy_);
     }
     cudaEventRecord(copied_[b], copy_);
+    core::progress_beat();   // the serve watchdog: experts of a mapped file were read from the drive just now
 }
 
 // The listed copies on `st` as one batched call: one call for a layer's hundreds of experts costs the host far less than a call
@@ -705,6 +707,11 @@ void PromptPath::sweep(int l, const int32_t* ids, int rows, float* out, cudaStre
     const auto need = [&](bool ok) {
         if (!ok) throw std::runtime_error("mistral5 prompt: " + err);
     };
+    stopped_ = stopped_ || (stop_ && *stop_ && (*stop_)());
+    if (stopped_) {
+        cudaMemsetAsync(out, 0, (size_t) rows * g.n_used * g.n_latent * sizeof(float), st);
+        return;
+    }
     bk::moe_sort(ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, eb_.exp, st);
     cudaMemcpyAsync(bounds_h_, eb_.bounds, (size_t) (NE + 1) * 4, cudaMemcpyDeviceToHost, st);
     cudaEventRecord(routed_, st);
@@ -727,6 +734,7 @@ void PromptPath::sweep(int l, const int32_t* ids, int rows, float* out, cudaStre
         for (int e = e0; e < e1; ++e) blocks += mx::max_blocks(bounds_h_[e + 1] - bounds_h_[e], 0);
         range_products(g, eb_, reinterpret_cast<const unsigned long long*>(up), reinterpret_cast<const unsigned long long*>(dn), xq_lat_,
                        rows, (int64_t) rows * g.n_used, e0, e1, blocks, out, st);
+        core::progress_beat();   // the serve watchdog: a group is in, the drive is slow and not stuck
     }, err));
 }
 

@@ -124,6 +124,13 @@ The same way serves a card that cannot stage two whole layers while the pack is 
 - **Host code in a captured window.** From the third window of a shape on, a window is a launched graph: what the host
   did while it was recorded does not happen again. The near misses' rows were set there, and a measurement compared
   a feature with itself. A feature's log line must say how often it ran.
+- **Reads ahead that kept the buffers from an earlier expert.** Places go back to the system between two layers of a sweep,
+  so an expert of a layer's first group may be in the file by the time the buffers hold only later ones, and the group
+  would wait for ever. A layer keeps the reads ahead that are among its first file experts and gives up the others.
+- **A slow drive taken for a hang.** The server ends an engine that shows no progress for a minute (`--stall-seconds`). A
+  sweep shows it with every group that lands, not once a chunk.
+- **An open read path beside decode windows.** Windows give card slots to other experts, and a path opened before them
+  read an evicted expert's rows with the weights that took its slot. Windows close it now, a chunk after them opens it.
 - **A failed read** is reported by the visit that waits for it, also when another call heard of it first.
 
 `--exp nan-check=1` checks every visit's rows; `--exp tier-verify=1` compares every place and slot with the pack at the

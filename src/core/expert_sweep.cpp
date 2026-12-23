@@ -146,14 +146,17 @@ void ExpertSweep::plan(int layer, const int32_t* bounds, const uint8_t** addr) {
         loads_.push_back(l);
     }
     groups_.push_back({lo, ne, k});
-    // what was read ahead goes to its load; an expert no row chose gives its buffer back
+    // What was read ahead goes to its load; an expert no row chose gives its buffer back. So does one with as many of the
+    // layer's file experts before it as there are buffers: places may have gone back to the system since it was read
+    // (follow_ram), their experts come first now, and buffers full of later groups' would leave none to read them into.
+    const auto soon = of_file_.begin() + (std::ptrdiff_t) std::min(of_file_.size(), (size_t) kFileBuffers);
     for (int i = 0; i < kFileBuffers; ++i) {
         Buffer& b = file_[(size_t) i];
         if (b.load != kAhead || (b.state != Buffer::filling && b.state != Buffer::full)) continue;
-        const auto it = b.layer != layer ? of_file_.end() : std::find_if(of_file_.begin(), of_file_.end(), [&](int32_t j) {
+        const auto it = b.layer != layer ? soon : std::find_if(of_file_.begin(), soon, [&](int32_t j) {
             return loads_[(size_t) j].expert == b.expert;
         });
-        if (it == of_file_.end()) {
+        if (it == soon) {
             drop(b);
             continue;
         }

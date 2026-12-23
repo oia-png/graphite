@@ -37,6 +37,9 @@ public:
     /// Its rows stay at `off` of the file `path`, `keep` of them in memory at once: at least as many as one place() names.
     bool on_demand(const std::string& path, uint64_t off, int64_t rows, int64_t width, int keep, std::string& err);
     void close();
+    /// The pack is mapped, or read through a cached descriptor, while rows are read: they are then read through the file cache,
+    /// side by side (platform::DirectFile::open says why). After on_demand(), before the first place().
+    void beside_cached_reads(bool on) { cached_ = on; }
 
     bool partial() const { return pin_ != nullptr; }
     int places() const { return (int) owner_.size(); }
@@ -71,6 +74,7 @@ private:
     uint16_t* pin_ = nullptr;            ///< [places][width] page-locked and mapped
     std::string path_;
     uint64_t off_ = 0;
+    bool cached_ = false;
     std::optional<FileReads> reads_;     ///< opened by the first row it reads: the load is over by then
     std::vector<FileReads::Blob> blobs_;
     int32_t* at_ = nullptr;              ///< [row] its place, -1 none: page-locked, the card reads it as map_

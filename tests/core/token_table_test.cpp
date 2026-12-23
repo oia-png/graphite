@@ -122,6 +122,14 @@ int main() {
         CHECK(t.row(id, one.data(), err));
         CHECK(std::memcmp(one.data(), &want[(size_t) id * kWidth], kWidth * 2) == 0);
     }
+    // its rows through the file cache, as beside a mapped pack
+    {
+        TokenTable c;
+        CHECK(c.on_demand(path, kOff, kRows, kWidth, kKeep, err));
+        c.beside_cached_reads(true);
+        windows(c, want, st, 100, true, 5);
+        CHECK(c.rows_read() > 0);
+    }
     // the whole table in the caller's memory: the numbers are the tokens
     t.whole(want.data(), want.data(), kRows, kWidth);
     CHECK(!t.partial() && t.map() == nullptr);

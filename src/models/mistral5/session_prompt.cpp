@@ -5,6 +5,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/progress.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -25,6 +26,9 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     const bool tail = rows <= chunk_from();
     if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
     if (windows || tail) {
+        // windows run with the tier's room back: they move copies between the card's slots and reads into its places, and an
+        // open path takes the experts from where they were when it opened. A chunk after them opens it again.
+        if (prompt_->began() && !prompt_->end(stream_, err)) return false;
         rows = std::min(kRows, rows);
         if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "cannot copy the picture's rows";
@@ -53,8 +57,9 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             }
         }
         prompt_->start(stream_);
+        prompt_->stop_on(stop_);
         if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false);
-        bool stopped = false;
+        bool stopped = prompt_->stopped();   // (a swept pass is one chunk)
         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
             // The host runs well ahead of the card, so a stop is looked for every few blocks after the card has caught up
             // (it is idle for the time the next launches take). A stopped pass leaves the session stale, as a stop between
@@ -117,7 +122,7 @@ bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); 
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
     constexpr int kCopiedFrom = 320;
-    return m_.experts()->off_card() ? (int) core::exp_flag("chunk-from", kCopiedFrom) : 2 * kRows;   // (A/B)
+    return m_.experts()->off_card() ? std::max(kRows, (int) core::exp_flag("chunk-from", kCopiedFrom)) : 2 * kRows;   // (A/B)
 }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
@@ -165,6 +170,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
+        core::progress_beat();   // the serve watchdog: the reports below come after many windows
         if (n == 0) break;   // a stop inside the pass: its rows are not in
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
@@ -247,6 +253,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(nullptr, rows + (size_t) t0 * E, n, pos + t0, windows, err))
             return {model::Status::Error, "mistral5: " + err};
+        core::progress_beat();
         hist_.insert(hist_.end(), (size_t) n, g_.img_token);
         t0 += n;
     }

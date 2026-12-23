@@ -11,12 +11,16 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace basalt;
@@ -59,6 +63,21 @@ struct Pack {
         return fd >= 0;
     }
     const uint8_t* expected(int l, int e) const { return data.data() + ((size_t) l * kExperts + (size_t) e) * blob; }
+};
+
+/// Ends the test when what it guards does not come back.
+struct Guard {
+    std::atomic<bool> done{false};
+    std::thread t{[this] {
+        for (int i = 0; i < 300 && !done; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (done) return;
+        std::fprintf(stderr, "FAIL: a sweep that never ends\n");
+        std::_Exit(1);
+    }};
+    ~Guard() {
+        done = true;
+        t.join();
+    }
 };
 }  // namespace
 
@@ -181,6 +200,35 @@ int main() {
         CHECK(cudaEventRecord(routed, st) == cudaSuccess);
         CHECK(sweep.wait(routed, err));
         sweep.close();
+        // Places go back to the system between two layers: experts of the next layer's first groups are in the file now, while
+        // the buffers hold later ones, read ahead.
+        if (visits && pageable_from > 0) {
+            const Guard guard;
+            const int l = pageable_from;
+            CHECK(sweep.open(tier, staging, group, slot, err));
+            std::fill(bounds.begin(), bounds.end(), 0);
+            CHECK(cudaEventRecord(routed, st) == cudaSuccess && sweep.wait(routed, err));
+            sweep.plan(l - 1, bounds.data(), addr.data());
+            CHECK(sweep.run(st, l, [](int, int) {}, err));   // (no row chose any: it only reads ahead)
+            CHECK(cudaEventRecord(routed, st) == cudaSuccess && sweep.wait(routed, err));
+            const std::vector<int32_t> had = tier.ram_table();
+            tier.follow_ram(1, (uint64_t) 1 << 30, 1);
+            int first = 0, early = 0;   // the first expert the file had before, the ones it has now in front of that
+            while (first < kExperts && (had[(size_t) (l * kExperts + first)] >= 0 || tier.locate(l, first).dev)) ++first;
+            for (int e = 0; e < first; ++e) early += !tier.locate(l, e).dev && !tier.host_blob(l, e);
+            CHECK(tier.places_shut() > 0 && early > 0);
+            for (int e = 0; e < kExperts; ++e) bounds[(size_t) e + 1] = bounds[(size_t) e] + 1;
+            sweep.plan(l, bounds.data(), addr.data());
+            CHECK(sweep.run(st, -1, [&](int e0, int e1) {
+                for (int e = e0; e < e1; ++e) cudaMemcpyAsync(got + (size_t) e * blob, addr[(size_t) e], blob, cudaMemcpyDeviceToDevice, st);
+            }, err));
+            CHECK(cudaMemcpyAsync(back.data(), got, back.size(), cudaMemcpyDeviceToHost, st) == cudaSuccess);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+            for (int e = 0; e < kExperts; ++e) CHECK(std::memcmp(back.data() + (size_t) e * blob, pack.expected(l, e), blob) == 0);
+            std::printf("expert_sweep_test: group %d: %lld places given back between two layers, %d experts in front of the reads ahead\n",
+                        group, (long long) tier.places_shut(), early);
+            sweep.close();
+        }
         std::vector<uint8_t> one(blob);   // the tier still reads by itself
         if (visits) {
             int32_t w = -1;

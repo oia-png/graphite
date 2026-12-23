@@ -581,6 +581,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     std::string err;
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
         return {model::Status::Error, "mistral5: " + err};
+    embd_.beside_cached_reads(!tier_->visit_reads());   // (the visits' reads leave the pack neither mapped nor cached)
     // With homes on the card nothing can be lent, so the KV growth keeps the prompt's room free beside them. Copies-only,
     // a prompt borrows the copies (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts
     // the card holds no copy of now: copies beside the homes that a shrink drops free far more than their staging takes
