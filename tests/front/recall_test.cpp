@@ -77,7 +77,7 @@ int main() {
     {   // bytes that are no text, one endless word, an empty text
         TextIndex x;
         x.add(std::string("\xFF\xC3 copper \xE2\x82", 12));
-        CHECK(x.find("copper", x.text().size(), 256).empty());   // so few words tell nothing
+        CHECK(has(joined(x, x.find("copper", x.text().size(), 256)), "copper"));   // a word that stands once tells, however few there are
         x.add("");
         x.add(filler(300, 40) + std::string(100000, 'q') + " zinc.");
         CHECK(has(joined(x, x.find("copper", x.text().size(), 64)), "copper"));

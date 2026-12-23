@@ -235,7 +235,8 @@ void TextIndex::add(std::string_view text) {
 double TextIndex::worth(int32_t key) const {
     if (key < 0) return 0;
     const int32_t n = keys_[(size_t) key].count;
-    return (size_t) n * kCommon > words_.size() ? 0 : std::log(1.0 + (double) words_.size() / 48.0 / n);
+    if (n > 1 && (size_t) n * kCommon > words_.size()) return 0;   // (one that stands once tells, however short the talk)
+    return std::log(1.0 + (double) words_.size() / 48.0 / n);
 }
 
 int32_t TextIndex::places(const Word& w) const {

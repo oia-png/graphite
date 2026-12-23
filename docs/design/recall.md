@@ -29,8 +29,8 @@ the chat template sees them. It needs no model and no card.
 4. The passages are widened to whole sentences and written in front of the message's text, in the conversation's order,
    under one line that says where they come from.
 
-A word counts by how rare it is in this conversation (`log(1 + words / 48 / places)`), nothing when it stands at more
-than one place in 200. A word a chosen passage has already covered counts a quarter for the next ones, so every
+A word counts by how rare it is in this conversation (`log(1 + words / 48 / places)`), nothing when it stands more than
+once and at more than one place in 200. A word a chosen passage has already covered counts a quarter for the next ones, so every
 telling word gets its place. Case is folded, the Russian yo is read as ye, a word of five letters and more is also
 known by its first five so an inflected form finds the others, and scripts without spaces are indexed by pairs of
 characters.

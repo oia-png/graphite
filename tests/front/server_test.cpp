@@ -852,8 +852,8 @@ void ended_servers(const basalt::test::Scratch& dir) {
 void recalled(const basalt::test::Scratch& dir, const std::string& pack, const std::string& engine, const Script& script) {
     FrontConfig cfg = with_engine(dir, pack, engine);
     cfg.engine_args = {"--kv-window", "256"};
+    script.set(R"("context":4096,"reply":"hello<|im_end|>")");   // (the engine reads its context as it starts)
     const Running front(cfg);
-    script.set(R"("reply":"hello<|im_end|>")");
     script.taken();
     std::string talk = "The harbour code for Lindqvist is 5521. ";
     for (int i = 0; i < 40; ++i) talk += "Line " + std::to_string(i) + " says nothing. ";
