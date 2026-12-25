@@ -58,9 +58,28 @@ void PromptFileReader::start(int fd_, uint64_t base_off_, size_t blob_bytes_, si
     cv_work.notify_all();
 }
 
+void PromptFileReader::start(core::FileReads& reads, uint64_t base_off_, size_t blob_bytes_, size_t stride_, uint8_t* dst_,
+           const Job* job_list, int count) {
+    if (count <= 0) return;
+    tier_reads = &reads;
+    n_jobs = count;
+    for (int i = 0; i < count; ++i) {
+        const Job& j = jobs[i] = job_list[i];
+        ticket[i] = reads.submit({base_off_ + (uint64_t) j.e * (uint64_t) blob_bytes_, blob_bytes_,
+                                  dst_ + (size_t) j.q * stride_}, /*urgent=*/true);
+    }
+    reads.drive();   // the first pieces go out now, the others as wait() takes those in
+}
+
 bool PromptFileReader::wait(std::string& err) {
     int fe = -1;
-    {
+    if (tier_reads) {
+        std::string why;
+        for (int i = 0; i < n_jobs; ++i)
+            if (!tier_reads->wait_for(ticket[i], why) && fe < 0) fe = jobs[i].e;
+        tier_reads = nullptr;
+        n_jobs = 0;
+    } else {
         std::unique_lock<std::mutex> lk(mu);
         cv_done.wait(lk, [&]() { return active_workers == 0; });
         if (n_jobs == 0) return true;
@@ -386,21 +405,25 @@ bool ErnieSession::open_prompt_card(int total, std::string& err) {
             uint64_t share;   ///< optional split PeerShare headroom beside the chunk
         };
         std::vector<Try> tries;
+        // Where the tier's lookups read the file's experts there is no ring, and a halved chunk would read every
+        // layer's of them once more: the whole width goes to lend_all() at once.
+        const bool reads = tier->visit_reads();
+        const bool ringed = !reads && !split_ && total >= kRingRows && want >= kRingRows;
+        const int half = reads ? 0 : want / 2;
         uint64_t want_need = 0;
-        if (!split_ && total >= kRingRows && want >= kRingRows) {
+        if (ringed) {
             PromptBufs probe;
             std::string pe;
             make_prompt_bufs(probe, want, pe, &want_need);
         }
-        const int rcap =
-            (!split_ && total >= kRingRows && want >= kRingRows) ? ring_target_cap(want_need + kMmqHeadroom) : 0;
+        const int rcap = ringed ? ring_target_cap(want_need + kMmqHeadroom) : 0;
         const uint64_t ring_need = rcap > 0 ? expert_ring_bytes(rcap) : 0;
         const uint64_t share_room = (split_ && !same_dev_ && total >= kMinSplitShareTokens) ? kSplitShareRoom : 0;
         if (share_room > 0) {
             // Prefer full `want` with PeerShare, then full `want` without PeerShare before ever halving `want`.
             tries.push_back({want, 0, share_room});
             tries.push_back({want, 0, 0});
-            for (int R = want / 2; R >= kMaxDecodeWindow * 2; R /= 2) {
+            for (int R = half; R >= kMaxDecodeWindow * 2; R /= 2) {
                 tries.push_back({R, 0, share_room});
                 tries.push_back({R, 0, 0});
             }
@@ -408,7 +431,7 @@ bool ErnieSession::open_prompt_card(int total, std::string& err) {
             tries.push_back({want, ring_need, 0});
             if (ring_need > 0) tries.push_back({want, 0, 0});   // the ring is what a long chunk pays for, R is not
             else
-                for (int R = want / 2; R >= kMaxDecodeWindow * 2; R /= 2) tries.push_back({R, 0, 0});
+                for (int R = half; R >= kMaxDecodeWindow * 2; R /= 2) tries.push_back({R, 0, 0});
         }
         for (const Try& t : tries) {
             PromptBufs probe;
@@ -463,9 +486,11 @@ bool ErnieSession::open_prompt_card(int total, std::string& err) {
 }
 
 // The packed prefill expert ring beside the chunk's own buffers (long chunks only). Non-fatal: with no room for
-// it every layer's experts keep staging through stage_[2] as before.
+// it every layer's experts keep staging through stage_[2] as before. Where the tier's lookups read the file's experts
+// there is none: it takes RAM experts alone, and the file's come through the staging whatever it holds.
 void ErnieSession::open_prompt_ring(int total, int R) {
-    if (split_ || ring_ || total < kRingRows || R < kRingRows || !m_.shared_tier(card_).tier) return;
+    const core::ExpertTier* tier = m_.shared_tier(card_).tier.get();
+    if (split_ || ring_ || total < kRingRows || R < kRingRows || !tier || tier->visit_reads()) return;
     const int cap = ring_target_cap();
     if (cap <= 0) return;
     if (!ring_open(cap, /*allow_shrink=*/true)) cudaGetLastError();

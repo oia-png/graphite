@@ -10,9 +10,11 @@
 
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -126,6 +128,7 @@ protected:
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
     bool batch_forward(const model::BatchView& v, std::string&) override;
     void batch_take(const model::BatchView& v, int i) override;
+    bool batch_end(std::optional<cudaError_t> synced) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
         return draw(v.reqs[i], 0, v.head[i], err, v.stream);
     }
@@ -143,6 +146,7 @@ public:
     std::string info_words() const override;
     bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     model::Result set_low_memory(bool, int64_t&) override;
+    int64_t follow_ram() override { return m_.experts() ? m_.experts()->follow_ram() : -1; }
     model::Result copy_logits(int row, float* out) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
 
@@ -173,8 +177,11 @@ public:
     std::string kv_pool_line() const override;
     int prefill_window_rows() const override { return pooled_.empty() ? 0 : kChunk; }
     // with experts off the card a chunk's prompt path takes the tier's copies for its staging (PromptPath::begin shrinks
-    // it): its chunks read between the windows, which run on the whole tier
-    int prefill_beside_rows() const override { return m_.experts_off() ? std::numeric_limits<int>::max() : 1; }
+    // it): its chunks read between the windows, which run on the whole tier; one thread at a time names the rows of an
+    // embedding that is not whole
+    int prefill_beside_rows() const override {
+        return m_.experts_off() || m_.embedding().partial() ? std::numeric_limits<int>::max() : 1;
+    }
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
     size_t cells_bytes_layer(int l) const { return (g_.shape(l).one ? 1 : 2) * (size_t) m_.context() * cell_bytes(l); }
@@ -188,9 +195,9 @@ private:
     // session_forward.cpp
     void* alloc(size_t bytes, bool& ok);
     static int64_t full_keys_of(int64_t last);
-    int64_t stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions);
+    bool stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions, int64_t& keys, std::string& err);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err);
-    bool launch_window(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err);
+    bool launch_window(int rows, int head, int64_t keys, std::string& err);
     bool check(std::string& err);
     KvSegs kv_segs(int l) const;
     void attn_rows(const Attn& a, int64_t qd, int rows);
@@ -200,6 +207,10 @@ private:
     void draft_chain(int n);
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st);
+    void settle_experts(int64_t pos);
+    bool finish_window(std::string& err);
+    // session_prompt.cpp
+    int chunk_from() const;
 
     Gemma4Model& m_;
     const Geometry& g_;
@@ -218,6 +229,7 @@ private:
     float* tap_ = nullptr;                   // the last window's rows' final normed states (with a drafter)
     int64_t win_pos_ = 0;                    // the last window's first position and rows
     int win_rows_ = 0;
+    int win_row0_ = -1;                      // its first row in the window it shared with other sessions, until settle_experts
     Drafts ds_;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     cudaEvent_t stage_ev_[kStage] = {};

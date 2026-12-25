@@ -265,6 +265,21 @@ void glue_checks(std::mt19937& rng) {
             err = std::max(err, std::fabs((double) f * 53.0 - got[r * E + i]));
         }
     expect(err == 0, "embed_rows", err);
+    // a table that keeps some rows, in another order: token t's row is the one the map names, below 0 none (zeros)
+    std::vector<int32_t> map{4, -1, -1, 1, 2, -1, 0, -1, 9, -1};
+    int32_t* dmap = dev(map);
+    embed_rows(dt, dtok, 3, E, 53.f, de2, nullptr, dmap);
+    got = host(de2, (size_t) 3 * E);
+    err = 0;
+    for (int r = 0; r < 3; ++r)
+        for (int i = 0; i < E; ++i) {
+            const int at = map[(size_t) tok[r]];
+            const uint32_t b = at < 0 ? 0 : (uint32_t) tab[(size_t) at * E + i] << 16;
+            float f;
+            std::memcpy(&f, &b, 4);
+            err = std::max(err, std::fabs((double) f * 53.0 - got[r * E + i]));
+        }
+    expect(err == 0, "embed_rows over some of the rows", err);
 }
 
 // Two conversations of one layer in one call against each alone: bitwise.

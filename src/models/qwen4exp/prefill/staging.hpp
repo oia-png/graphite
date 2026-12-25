@@ -3,6 +3,7 @@
 #include "common.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/core/file_places.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -37,9 +38,20 @@ struct Stager {
     int kRing = 32;
     // how many jobs ahead of the one being copied the OS is asked to read from the file
     static constexpr size_t kAhead = 64;
-    // a job whose bytes are only in the model file (fd >= 0) is read into the buffer with pread at `off`; the others
-    // are copied from `src`
-    struct Job { const uint8_t* src; size_t bytes; int fd = -1; uint64_t off = 0; };
+    // a job whose bytes are only in the model file (fd >= 0) is read into the buffer with pread at `off`, or by the pool
+    // the source reads such experts with (`places`; as deep in its first page as in the file's, so that it lands there
+    // directly); the others are copied from `src`
+    struct Job {
+        const uint8_t* src;
+        size_t bytes;
+        int fd = -1;
+        uint64_t off = 0;
+        core::FilePlaces* places = nullptr;
+        int32_t layer = 0, expert = 0;
+        size_t skip() const { return places != nullptr ? (size_t) (off % kPage) : 0; }
+        bool from_file() const { return fd >= 0 || places != nullptr; }
+    };
+    static constexpr size_t kPage = 4096;
     // reader threads for the file-backed jobs: each blocks in its read, so the threads are the reads in flight
     static constexpr int kIoThreads = 16;
     std::vector<uint8_t*> buf;
@@ -53,7 +65,7 @@ struct Stager {
     // previous layer can never take a job of this one)
     std::atomic<uint64_t> head{0};
     std::atomic<int> issued{0}, active{0};
-    std::atomic<bool> abort{false};
+    std::atomic<bool> abort{false}, failed{false};
     uint32_t gen = 0;
     bool quit = false;
     std::mutex mu;
@@ -63,6 +75,7 @@ struct Stager {
 
     bool init(size_t blob_bytes, int nthreads) {
         cudaGetDevice(&device);
+        blob_bytes += 2 * kPage;   // (the pages a read of the pool's writes around the expert)
         buf.assign((size_t) kRing, nullptr);
         pinned.assign((size_t) kRing, 0);
         dma_done.assign((size_t) kRing, nullptr);
@@ -117,11 +130,17 @@ struct Stager {
                 // was a ring entry the routing skipped (an event never recorded returns at once)
                 cudaEventSynchronize(dma_done[b]);
                 const Job& jb = jobs[(size_t) j];
-                if (jb.fd >= 0) {
+                if (jb.places != nullptr) {
+                    std::string err;
+                    if (!jb.places->copy(jb.layer, jb.expert, buf[b] + jb.skip(), /*around=*/true, err)) {
+                        basalt::log::error("basalt prefill", "%s", err.c_str());
+                        failed.store(true, std::memory_order_release);
+                    }
+                } else if (jb.fd >= 0) {
                     if (!read_file(jb, buf[b])) std::memcpy(buf[b], jb.src, jb.bytes);   // the mapping as the fallback
                 } else {
                     const size_t a = (size_t) j + kAhead;
-                    if (a < jobs.size() && jobs[a].fd < 0) basalt::platform::advise_willneed(jobs[a].src, jobs[a].bytes);
+                    if (a < jobs.size() && !jobs[a].from_file()) basalt::platform::advise_willneed(jobs[a].src, jobs[a].bytes);
                     std::memcpy(buf[b], jb.src, jb.bytes);
                 }
                 ready[(size_t) j].store(1, std::memory_order_release);
@@ -162,20 +181,21 @@ struct Stager {
         for (size_t i = 0; i < jobs.size(); ++i) ready[i].store(0, std::memory_order_relaxed);
         bool any_file = false;
         for (size_t i = 0; i < jobs.size(); ++i) {
-            if (jobs[i].fd >= 0) any_file = true;
+            if (jobs[i].from_file()) any_file = true;
             else if (i < kAhead) basalt::platform::advise_willneed(jobs[i].src, jobs[i].bytes);
         }
         while (any_file && (int) threads.size() < kIoThreads) threads.emplace_back([this] { work(); });
         abort.store(false, std::memory_order_relaxed);
+        failed.store(false, std::memory_order_relaxed);
         issued.store(0);
         ++gen;
         head.store((uint64_t) gen << 32 | (uint64_t) jobs.size() << 16, std::memory_order_release);
         cv.notify_all();
     }
-    /// Job j's bytes, in a pinned buffer (waits for the copy).
+    /// Job j's bytes, in a pinned buffer (waits for the copy); null when they could not be read.
     const uint8_t* wait(int j) {
         while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
-        return buf[j % kRing];
+        return failed.load(std::memory_order_acquire) ? nullptr : buf[j % kRing] + jobs[(size_t) j].skip();
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
     void issued_one(int j, cudaStream_t copy) {
@@ -189,13 +209,22 @@ struct Stager {
         while (active.load(std::memory_order_acquire) != 0) std::this_thread::yield();
     }
 };
-// A stager job for the expert's blob `b`: read from the model file when that is where it lives.
-inline Stager::Job make_job(core::ExpertSource& src, int64_t l, int32_t e, const uint8_t* b, size_t bytes) {
-    Stager::Job j{b, bytes};
+// A stager job for an expert the source has not pinned: read from the model file when that is where it lives. False: the
+// source has no such expert.
+inline bool make_job(core::ExpertSource& src, int64_t l, int32_t e, size_t bytes, Stager::Job& j) {
+    j = Stager::Job{nullptr, bytes};
+    if (src.file_only(l, e)) {
+        j.places = src.file_places();
+        j.layer = (int32_t) l;
+        j.expert = e;
+        j.off = j.places->offset((int) l, e);
+        return true;
+    }
     int fd = -1;
     uint64_t off = 0;
+    j.src = src.blob(l, e);
     if (src.file_extent(l, e, fd, off)) { j.fd = fd; j.off = off; }
-    return j;
+    return j.src != nullptr;
 }
 
 

@@ -43,6 +43,7 @@ struct ExpertLayout;
 namespace basalt::core {
 
 class PeerExperts;   // multi-GPU: the second GPU's expert tier (peer_experts.hpp)
+class FilePlaces;    // the experts only the file holds, read by the engine itself (file_places.hpp)
 class LoadPlan;
 
 namespace detail {
@@ -193,6 +194,18 @@ public:
         (void) layer; (void) expert; (void) fd; (void) offset; return false;
     }
 
+    /// The pool the experts only the file holds are read into (FileExpertSource::open_places), or null: a layer's visit asks
+    /// it for the ones it computes, and who needs the bytes of one elsewhere copies them from it, on any thread.
+    virtual FilePlaces* file_places() const { return nullptr; }
+    /// Whether `(layer, expert)` is one of those. blob() still serves it, at the price of a whole copy or read a call.
+    virtual bool file_only(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return false; }
+
+    /// Queues on `stream` (null: the default stream) the copy of the expert's bytes to `dst` on the card. One only the file
+    /// holds is read first, beside the others asked for: its copy is queued by a later call, or by flush_card_copies(),
+    /// after which the stream holds them all.
+    virtual bool queue_card_copy(int64_t layer, int64_t expert, void* dst, void* stream, std::string& err);
+    virtual bool flush_card_copies(std::string& err) { (void) err; return true; }
+
     /// The blob's bytes into `dst` (blob_bytes(layer) of them).
     virtual bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst);
     /// Asks the OS for these pairs' bytes ahead of the `blob` calls that read them.  False (nothing asked) by default.
@@ -207,6 +220,10 @@ public:
 /// nothing, so a card's copies of them are counted here.  The cache counts the slots as filled.
 bool plan_cache_slots(LoadPlan& reads, ExpertSource& src, ExpertCache& cache, int device, const std::pair<int32_t, int32_t>* pairs,
                       const int32_t* slots, int64_t n, std::string& err);
+
+/// ExpertCache::fill_slot_queued and sync_queued for an expert the source holds anywhere (ExpertSource::queue_card_copy).
+bool fill_slot_queued(ExpertCache& cache, int32_t slot, ExpertSource& src, int64_t layer, int64_t expert, std::string& err);
+bool sync_queued(ExpertCache& cache, ExpertSource& src, std::string& err);
 
 /// What the GPU computes in a verify window's layer, written by the pool (mapped host memory) right after the ring
 /// and published before the CPU starts its own share.  Groups of entries that share a blob; the blob is a VRAM slot or
@@ -412,18 +429,44 @@ public:
     void set_homes_reserve(uint64_t bytes) { homes_reserve_ = bytes; }
     /// The shape of the file cache the experts left in the file read through: the top-up leaves its floor free.
     void set_file_cache(const FileCache& c) { file_cache_ = c; }
+    // ---- the experts neither a card nor the copy holds, read by the engine itself instead of through the mapping.
+    /// Takes up to `room` bytes of RAM as places for them (core::FilePlaces) and fills the places in `rank` order. The
+    /// mapping and the descriptor are given up for that, so that the drive serves several reads at once, around the file
+    /// cache: who still reads the file through the mapping (file_extent, advise_cpu) finds nothing there. `on_card(l, e)`
+    /// names the experts a card holds. False (with `err`) when it cannot be: the mapping serves them on.
+    bool open_places(uint64_t room, const std::vector<std::pair<int32_t, int32_t>>& rank,
+                     const std::function<bool(int32_t, int32_t)>& on_card, std::string& err);
+    /// The start's word that it will, once everything else has its memory. `most`: the RAM the copy and the places may take
+    /// together (--resident-budget-gib), 0: no limit.
+    void plan_places(uint64_t most = 0) {
+        places_planned_ = true;
+        places_most_ = most;
+    }
+    bool places_planned() const { return places_planned_; }
+    FilePlaces* file_places() const override { return places_.get(); }
+    bool file_only(int64_t layer, int64_t expert) const override;
+    bool queue_card_copy(int64_t layer, int64_t expert, void* dst, void* stream, std::string& err) override;
+    bool flush_card_copies(std::string& err) override;
+    /// The expert is in a slot of the card now: its place is free for another.
+    uint64_t release(int64_t layer, int64_t expert) override;
+    /// An expert of open_places()'s leaves its slot on the card for another: its bytes go to a RAM place if it is worth one
+    /// (FilePlaces::take_for), beside the caller, which never waits for them. The copy out of the slot is queued on `stream`:
+    /// whatever overwrites the slot is queued there after it, or once the stream is done. False when no buffer is free: the
+    /// caller may ask again while the slot holds the expert, else the file has it.
+    bool bring_home(int64_t layer, int64_t expert, const void* slot, void* stream);
     /// Whether host VMM allocations for the cache complement map into every host-mappable GPU (true for cross-card
     /// readers such as layer split; false when only the allocating main card reads it).
     void set_complement_all_devices(bool all_devices) { complement_all_devices_ = all_devices; }
     /// Debug: whether `bytes` equal the expert's bytes in the model files.
     bool equals_file(int64_t layer, int64_t expert, const uint8_t* bytes) const;
     /// With the compact copy ready: blobs read from the mapped file since (what the plain mmap mode may read from
-    /// the SSD).  0 in a steady resident mode; lend-region experts that did not fit the RAM count here.
-    int64_t file_reads() const { return file_reads_.load(std::memory_order_relaxed); }
-    /// CS-T per-tier counters: blobs served from the RAM copy, and the bytes read from the mapped files (the blobs
+    /// the SSD).  0 in a steady resident mode; lend-region experts that did not fit the RAM count here.  With the places
+    /// open: what the visits read from the drive.
+    int64_t file_reads() const;
+    /// CS-T per-tier counters: blobs served from the RAM copy (or a place), and the bytes read from the files (the blobs
     /// `file_reads` counts, plus the prompt path's copies of them).
-    int64_t ram_reads() const { return ram_reads_.load(std::memory_order_relaxed); }
-    uint64_t file_read_bytes() const { return file_read_bytes_.load(std::memory_order_relaxed); }
+    int64_t ram_reads() const;
+    uint64_t file_read_bytes() const;
     /// Every expert's bytes (n_layers x n_expert blobs).
     uint64_t expert_bytes() const;
     /// Asks the OS for these pairs' blobs ahead (platform::advise_willneed).  False when read-ahead is off, or before
@@ -446,6 +489,23 @@ private:
     struct AdviseWorker;
     mutable std::unique_ptr<AdviseWorker> advise_worker_;
     mutable std::mutex advise_mu_;
+    /// The mapping of `path_` and its descriptor, and the end of both and of the thread that reads ahead through them
+    /// (under advise_mu_).
+    bool map(std::string& err);
+    void end_view();
+    /// Whether the RAM copy, or a staged exchange, holds the expert.
+    bool in_copy(size_t index) const {
+        return complement_ready_ &&
+               (complement_offsets_[index] != kNoComplement || (!override_.empty() && override_[index] != nullptr));
+    }
+    std::unique_ptr<FilePlaces> places_;
+    bool places_planned_ = false;
+    uint64_t places_most_ = 0;                  ///< plan_places()
+    struct CardRing;
+    std::shared_ptr<CardRing> ring_;            ///< queue_card_copy()'s page-locked buffers (shared: its type is open_places()'s own)
+    struct HomeRing;
+    std::shared_ptr<HomeRing> home_;            ///< bring_home()'s buffers and thread; null: nothing comes back from the card
+    std::vector<uint8_t> own_blob_;             ///< blob()'s, for an expert only the file holds
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
     /// The blob's exact bytes, and its offset in the mapped section: per expert for a v8 layer, else the slot stride.
     uint64_t blob_bytes_at(int64_t layer, int64_t expert) const {

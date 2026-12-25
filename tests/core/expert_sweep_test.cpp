@@ -97,10 +97,11 @@ int main() {
         int pageable_from;   // the layers from here on have places the card does not know
         bool units;          // gateless experts, their down matrices by hidden unit in the RAM places
         int group;
+        bool card;           // ... which the card puts back to rows, else the pool's workers
     };
-    for (const auto [visits, own, pageable_from, units, group] :
-         {Arm{true, false, -1, false, 8}, Arm{true, true, 2, false, 1}, Arm{true, true, 2, true, 7}, Arm{true, true, -1, true, 200},
-          Arm{false, false, 2, false, 5}}) {
+    for (const auto [visits, own, pageable_from, units, group, card] :
+         {Arm{true, false, -1, false, 8, false}, Arm{true, true, 2, false, 1, false}, Arm{true, true, 2, true, 7, true},
+          Arm{true, true, -1, true, 200, true}, Arm{true, true, -1, true, 3, false}, Arm{false, false, 2, false, 5, false}}) {
         const Pack& pack = units ? gateless : gated;
         const uint64_t blob = pack.blob, slot = (blob + 255) / 256 * 256;
         core::ExpertTierSpec spec;
@@ -147,11 +148,14 @@ int main() {
         uint8_t *staging = nullptr, *got = nullptr;
         CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess);
         CHECK(cudaEventCreateWithFlags(&routed, cudaEventDisableTiming) == cudaSuccess);
-        CHECK(cudaMalloc((void**) &staging, 2 * (size_t) group * slot) == cudaSuccess);
+        const uint64_t turn = card ? core::ExpertSweep::turn_bytes(tier) : 0;
+        const bool turns = card && tier.by_units();   // (not every CPU computes experts by hidden unit)
+        CHECK((turn > 0) == turns);
+        CHECK(cudaMalloc((void**) &staging, (size_t) core::ExpertSweep::staging_bytes(group, slot, turn)) == cudaSuccess);
         CHECK(cudaMalloc((void**) &got, (size_t) kExperts * blob) == cudaSuccess);
         core::ExpertSweep sweep;
         CHECK(core::ExpertSweep::fits(tier));
-        CHECK(sweep.open(tier, staging, group, slot, err));
+        CHECK(sweep.open(tier, staging, group, slot, err, 0, turn));
         std::mt19937 rng(7);
         std::vector<int32_t> bounds((size_t) kExperts + 1);
         std::vector<const uint8_t*> addr((size_t) kExperts);
@@ -190,13 +194,14 @@ int main() {
         CHECK(sweep.totals().file_experts == from_file && sweep.totals().ram_experts == from_ram);
         CHECK(visits ? from_file > 0 : from_file == 0);   // (a mapped pack is memory)
         CHECK(from_ram > 0);
+        CHECK((sweep.totals().turned > 0) == turns);
         std::printf("expert_sweep_test: group %d: %lld experts from the file, %lld from RAM, %lld read ahead for nothing\n", group,
                     (long long) from_file, (long long) from_ram, (long long) sweep.totals().unused);
         sweep.close();
         CHECK(!sweep.is_open());
         CHECK(tier.ram_table() == before);
         // closed with reads out, and opened again
-        CHECK(sweep.open(tier, staging, group, slot, err));
+        CHECK(sweep.open(tier, staging, group, slot, err, 0, turn));
         CHECK(cudaEventRecord(routed, st) == cudaSuccess);
         CHECK(sweep.wait(routed, err));
         sweep.close();
@@ -205,7 +210,7 @@ int main() {
         if (visits && pageable_from > 0) {
             const Guard guard;
             const int l = pageable_from;
-            CHECK(sweep.open(tier, staging, group, slot, err));
+            CHECK(sweep.open(tier, staging, group, slot, err, 0, turn));
             std::fill(bounds.begin(), bounds.end(), 0);
             CHECK(cudaEventRecord(routed, st) == cudaSuccess && sweep.wait(routed, err));
             sweep.plan(l - 1, bounds.data(), addr.data());

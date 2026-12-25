@@ -156,10 +156,13 @@ void Session::moe_head(int l, int R, bool prompt) {
         ra.prior = lossy_->route_prior();
     }
     const DevTensor* gate = T(l, "ffn_gate_inp.weight");
+    // a window's logits stay until its end, where they count (core::NearMisses)
+    float* const near = prompt ? nullptr : m_.shared_tier(card_).near.logits(l - tier_lo_c_, R);
+    float* const logits = near ? near : rlog_;
     if (gate->type == 30)
-        bk::router_bf16(xn_, (const uint16_t*) gate->ptr, F(l, "exp_probs_b.bias"), R, ra, rlog_, ids_, rw_, stream_);
+        bk::router_bf16(xn_, (const uint16_t*) gate->ptr, F(l, "exp_probs_b.bias"), R, ra, logits, ids_, rw_, stream_);
     else
-        bk::router(xn_, (const float*) gate->ptr, F(l, "exp_probs_b.bias"), R, ra, rlog_, ids_, rw_, stream_);
+        bk::router(xn_, (const float*) gate->ptr, F(l, "exp_probs_b.bias"), R, ra, logits, ids_, rw_, stream_);
     if (lossy && lossy_->route_tail_skip() > 0)   // each group of rows the tier places together
         for (int g0 = 0; g0 < R; g0 += kMaxWindow)
             bk::route_tail_skip(ids_ + (size_t) g0 * K, rw_ + (size_t) g0 * K, ra.held, std::min(kMaxWindow, R - g0) * K, K,

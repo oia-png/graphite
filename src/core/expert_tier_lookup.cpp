@@ -128,13 +128,13 @@ void ExpertTier::land_all() {
 }
 
 void ExpertTier::settle() {
-    for (int l = 0; l < (int) late_.size(); ++l) start_late(l);   // no window is in flight: the promised reads go out
     std::string err;
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
     // the reads ahead land too: no window reads the places now and the tables take them next (the visits took the unused
     // ones back, so at most a blob or two is still coming)
     for (const int32_t o : landing_list_) end_read(o, /*wait=*/true);
     landing_list_.clear();
+    if (lookups_read_) forget_visit();   // (a visit counts on its tickets still: a prompt's next window begins beside it)
     land_all();
     for (const auto& [name, st] : std::array<std::pair<const char*, cudaStream_t>, 3>{
              {{"copy", copy_stream_}, {"out", out_stream_}, {"fetch", fetch_stream_}}}) {
@@ -189,6 +189,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         }
         const size_t idx = (size_t) layer * n_expert_ + e;
         stamp_[idx] = now;
+        if (lookups_read_) worth_.use(idx, now);
         map_.note(layer, e);
         if (!looks_.empty()) core::policy::count_look(looks_[idx]);
         const int32_t s = res_[idx];
@@ -211,17 +212,60 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             ++cpu_;
         }
     }
+    return !lookups_read_ || read_picks(layer, ids, k, lk, err);
+}
+
+bool ExpertTier::read_picks(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
+    if (cpu_batch_active_) finish_cpu();   // (an earlier layer's: its experts may give their places up now)
+    // an earlier lookup's reads land first, if its layer was not computed to the end. A read that failed was that window's
+    // to report (await_reads): here its place is taken back (mark_kept) and these picks start afresh
+    if (std::string late; !await_reads(late)) basalt::log::warn(s_.area.c_str(), "%s, for an earlier window", late.c_str());
+    forget_visit();
+    picks_.assign((size_t) k, -1);
+    bool any = false;
+    for (int i = 0; i < k; ++i) {
+        if (lk.dev[i] || lk.peer[i] || lk.dropped[i]) continue;
+        picks_[(size_t) i] = ids[i];
+        any = true;
+    }
+    if (!any) return true;
+    const auto placed = [&] {
+        (void) read_into(layer, picks_.data(), k, layer, ids, k, lk.host, /*urgent=*/true);
+        for (int i = 0; i < k; ++i)
+            if (picks_[(size_t) i] >= 0 && !lk.host[i]) return false;
+        return true;
+    };
+    if (!placed()) {   // the copies under way hold the places they read: they land first
+        if (!await_reads(err)) return false;
+        land_all();
+        if (!placed()) {
+            err = s_.name + ": no RAM place left for the experts of a window";
+            return false;
+        }
+    }
+    for (int i = 0; i < k; ++i) {
+        const uint64_t t = visit_tickets_[(size_t) i];
+        lk.reading[i] = lk.host[i] != nullptr && t != 0 && t != core::FileReads::kNone;
+    }
+    reads_.drive();
     return true;
 }
 
-void ExpertTier::stamps_of(int layer, const int32_t* experts, int n, uint64_t* out) const {
-    for (int i = 0; i < n; ++i) out[i] = stamp_[(size_t) layer * n_expert_ + (size_t) experts[i]];
+void ExpertTier::stamps_of(int layer, const int32_t* experts, int n, Recency* out) const {
+    for (int i = 0; i < n; ++i) {
+        const size_t o = (size_t) layer * n_expert_ + (size_t) experts[i];
+        out[i] = Recency{stamp_[o], worth_.mark(o)};
+    }
 }
 
 void ExpertTier::stamp_rows(int layer, const int32_t* ids, int rows, int k, const uint8_t* keep, const int32_t* seen, int n_seen,
-                            const uint64_t* before) {
+                            const Recency* before) {
     const size_t base = (size_t) layer * n_expert_;
-    for (int i = 0; i < n_seen; ++i) stamp_[base + (size_t) seen[i]] = before[i];
+    for (int i = 0; i < n_seen; ++i) {
+        const size_t o = base + (size_t) seen[i];
+        stamp_[o] = before[i].last;
+        worth_.restore(o, before[i].uses);
+    }
     uint64_t at = tick_ - 1;   // (the first kept row has the lookup's own tick: a token stays n_layers_ of them)
     for (int r = 0; r < rows; ++r) {
         if (!keep[r]) continue;
@@ -231,22 +275,10 @@ void ExpertTier::stamp_rows(int layer, const int32_t* ids, int rows, int k, cons
             if (e < 0 || e >= n_expert_) continue;
             const size_t o = base + (size_t) e;
             stamp_[o] = at;
-            if (often_.empty()) continue;
-            often_[o] = std::log2(std::exp2(often_now(o, at)) + 1.0f);
-            often_at_[o] = at;
-            near_[o] = at + use_worth(o, at);
+            worth_.use(o, at);
         }
     }
     tick_ = std::max(tick_, at);   // a stamp is never ahead of the tick
-}
-
-float ExpertTier::often_now(size_t o, uint64_t at) const {
-    return often_[o] - (float) (at - std::min(at, often_at_[o])) / (float) (core::policy::kKeepHalfLife * n_layers_);
-}
-
-uint64_t ExpertTier::use_worth(size_t o, uint64_t at) const {
-    const float doublings = often_.empty() ? 0.0f : often_now(o, at);
-    return doublings > 0.0f ? (uint64_t) (doublings * (float) (s_.keep_use * n_layers_)) : 0;
 }
 
 std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
@@ -569,6 +601,12 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
 
 int32_t ExpertTier::place_back(int layer, int out) {
     if (!visit_ || (!ram_compact_.empty() && ram_compact_[(size_t) layer])) return -1;
+    for (int32_t p = layer * span_places_, end = p + span_places_; p < end && cuda_pinned(layer); ++p) {   // a free one of the layer
+        if (place_owner_[(size_t) p] != -1) continue;
+        place_owner_[(size_t) p] = -2;   // nobody's until the bytes are in it (apply)
+        ++backs_;
+        return p;
+    }
     const size_t base = (size_t) layer * n_expert_;
     int best = -1;
     uint64_t age = age_of(base + (size_t) out);
@@ -793,14 +831,6 @@ void ExpertTier::issue(int layer, int pieces) {
 }
 
 void ExpertTier::issue_after(int layer, cudaEvent_t ev) {
-    if (!late_.empty() && !late_[(size_t) layer].empty()) {   // the window in flight is done with the layer's places first
-        if (const cudaError_t ce = cudaEventSynchronize(ev); ce != cudaSuccess) {
-            basalt::log::error(s_.area.c_str(), "tier late reads layer %d sync: %s", layer, cudaGetErrorString(ce));
-            tier_failed_ = true;
-            return;
-        }
-        start_late(layer);
-    }
     bool main = false, far = false;
     for (const Queued& q : queue_) main = main || q.p.layer == layer;
     for (const PeerMove& m : peer_moves_) far = far || (m.layer == layer && m.in_off < m.in_bytes);

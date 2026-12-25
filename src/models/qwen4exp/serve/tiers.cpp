@@ -260,16 +260,16 @@ bool Engine::adapt() {
     for (const Swap& s : swaps) {
         const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
         const int32_t slot = host_res[out];
-        const uint8_t* b = srcp->blob(s.layer, s.in);
         const int stn = multi_gpu ? stage_of(s.layer) : 0;   // the swap stays in the layer's own cache
         GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
         const basalt::core::OnDevice on(gs ? gs->dev : -1);
         const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(s.layer, s.in);
-        if (slot < 0 || b == nullptr ||
-            cudaMemcpyAsync(gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), b, bytes,
-                            cudaMemcpyHostToDevice, gs ? gs->adapt_stream : adapt_stream) != cudaSuccess) {
+        std::string cerr = "no slot";
+        if (slot < 0 || !srcp->queue_card_copy(s.layer, s.in, gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot),
+                                               gs ? gs->adapt_stream : adapt_stream, cerr) ||
+            !srcp->flush_card_copies(cerr)) {
             basalt::log::error("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
-                         (int) s.layer, (int) slot, cudaGetErrorString(cudaGetLastError()));
+                         (int) s.layer, (int) slot, cerr.c_str());
             if (main_live || !pending.empty()) {
                 const basalt::core::OnDevice on0(0);
                 cudaEventRecord(adapt_ev, adapt_stream);
@@ -443,6 +443,15 @@ bool Engine::xq_round() {
     if (!xq.empty()) {
         cudaEventRecord(adapt_ev, adapt_stream);
         xq_stage = 1;
+        // The evicted experts that no spare place takes go to the file experts' RAM places, beside the windows: their copies
+        // are behind the event, so the next step does not wait for them. The most used, which the ranking puts last, come
+        // first; one that finds no buffer asks again just before its slot is overwritten.
+        for (size_t i = xq.size(); i-- > 0;) {
+            XSwap& x = xq[i];
+            if (x.xchg) continue;
+            x.home = src.bring_home(x.lout, x.out, xcache.device_slot(x.slot), adapt_stream);
+            if (!x.home) break;
+        }
     }
     for (float& v : drive.d.usage) v *= fast_decay;
     return true;
@@ -467,6 +476,7 @@ bool Engine::xq_advance(bool wait) {
                              (int) x.lout, (int) x.out);
                 for (size_t j = i; j < xq.size(); ++j)
                     if (xq[j].xchg) src.spare_return(xq[j].lout, xq[j].off);
+                (void) cudaStreamSynchronize(adapt_stream);   // (the copies home still read the slots)
                 res_upload();
                 xq.clear();
                 xq_stage = 0;
@@ -531,13 +541,14 @@ bool Engine::xq_advance(bool wait) {
                 for (size_t k = 0; k < ord.size(); ++k) {
                     const uint32_t idx = ord[k];
                     const XSwap& x = xq[idx];
-                    const uint8_t* b = srcp->blob(x.layer, x.in);
                     const size_t bytes = (size_t) lay2.blob_size(x.layer, x.in);
-                    if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(x.slot), b, bytes,
-                                                        cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
+                    std::string cerr;
+                    if (!x.xchg && !x.home) (void) src.bring_home(x.lout, x.out, xcache.device_slot(x.slot), adapt_stream);
+                    if (!srcp->queue_card_copy(x.layer, x.in, xcache.device_slot(x.slot), adapt_stream, cerr) ||
+                        !srcp->flush_card_copies(cerr)) {   // (each on its own: a failure names its expert)
                         xq_copy_ok[idx] = 0;
                         basalt::log::warn("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
-                                     (int) x.layer, (int) x.slot, cudaGetErrorString(cudaGetLastError()));
+                                     (int) x.layer, (int) x.slot, cerr.c_str());
                     } else if (timing) {
                         copied += bytes;
                     }
@@ -554,9 +565,14 @@ bool Engine::xq_advance(bool wait) {
                 (void) cudaStreamQuery(adapt_stream);
             };
             // a copy from pageable RAM holds the calling thread until the copy runs, and a window launched ahead of it
-            // waits for that thread to serve its rings: such a round's copies are queued here, before the window
-            if (std::all_of(xq.begin(), xq.end(), [&](const XSwap& x) { return x.p2p || srcp->pinned(x.layer, x.in); }))
-                ver.set_post_launch(std::move(copies));
+            // waits for that thread to serve its rings: such a round's copies are queued here, before the window. An expert
+            // only the file holds goes through page-locked buffers, which the batch windows' worker fills beside them
+            // (--exp swap-aside=0: here too)
+            const bool worker = batch_adapt && basalt::core::exp_flag("swap-aside", 1) > 0;
+            const auto beside = [&](const XSwap& x) {
+                return x.p2p || srcp->pinned(x.layer, x.in) || (worker && srcp->file_only(x.layer, x.in));
+            };
+            if (std::all_of(xq.begin(), xq.end(), beside)) ver.set_post_launch(std::move(copies));
             else
                 copies();
         } else {

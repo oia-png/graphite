@@ -300,12 +300,13 @@ bool Session::make_wide(int card, std::string& err) {
             cudaDeviceSynchronize();
             if (lent && tier_) {
                 std::string r;
-                if (!tier_->reclaim(r)) basalt::log::warn("basalt hy4flash", "the batch window's buffers took expert slots: %s", r.c_str());
+                if (!tier_->reclaim(r, /*restore=*/tier_->visit_reads()))
+                    basalt::log::warn("basalt hy4flash", "the batch window's buffers took expert slots: %s", r.c_str());
             }
             return true;
         }
         if (!tier_ || attempt == 2) {
-            if (lent && tier_) { std::string r; tier_->reclaim(r); }
+            if (lent && tier_) { std::string r; tier_->reclaim(r, /*restore=*/tier_->visit_reads()); }
             err = e;
             return false;
         }

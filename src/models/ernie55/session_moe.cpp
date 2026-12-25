@@ -440,6 +440,7 @@ bool ErnieSession::moe_group(int l, int moe_l, int T, const float* lat_norm, std
             uidx[r] = u;
         }
     core::ExpertTier::Lookup& lk = pend_.lk;
+    st.uses.before(*tier, moe_l, h_ids_dec_, T, K, uniq, nu);
     if (!tier->lookup(moe_l, uniq, nu, lk, err)) return false;
     const int n_fetched = tier->fetch(moe_l, lk, use);
     if (peer) {   // the second card's plan first: its rows are the last of the two cards' to land
@@ -514,12 +515,12 @@ bool ErnieSession::moe_group(int l, int moe_l, int T, const float* lat_norm, std
     after_join();   // the sum starts plainly: it follows a wait for another thread's writes
     const float* const* rows = (const float* const*) ((uint8_t*) d_ex_plan_ + offsetof(WindowPut, rows));
     rms_norm_q8_ptrs(rows, lat_norm, T, L, g_.rms_eps, nullptr, d_xq_, stream_, d_exp_w_, K);
-    if (!peer && !pend_.reading) {   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
-        tier->mark_gap(stream_);
-        tier->pump(-1, 2 + T);
-    }
+    const bool gap = !peer && !pend_.reading;   // the promotions' copies start behind the sum, overlapping the next layer
+    if (gap) tier->mark_gap(stream_);
     // the rows land and the word is written on the joiner thread while this one queues the next layer's work; a
-    // layer with experts still being read from the file is joined here, once the next layer's graphs are out
+    // layer with experts still being read from the file is joined here, once the next layer's graphs are out. The joiner
+    // has the layer before the copies go out: they may first be filled from the RAM places on this thread, and the card
+    // waits for the word meanwhile (the join of a layer without reads touches nothing the copies do)
     if (use_joiner_ && pend_.word && !pend_.reading) {
         if (!joiner_.joinable()) joiner_ = std::thread([this] { joiner_loop(); });
         {
@@ -530,6 +531,7 @@ bool ErnieSession::moe_group(int l, int moe_l, int T, const float* lat_norm, std
         pend_.jdispatched = true;
         jcv_.notify_one();
     }
+    if (gap) tier->pump(-1, 2 + T);
     return true;
 }
 
@@ -602,13 +604,8 @@ bool ErnieSession::stage_rows(const int32_t* tokens, int64_t pos0, int T, std::s
     if (!h_stage_pos_ && (!ck(cudaMallocHost(&h_stage_pos_, kMaxDecodeWindow * sizeof(int32_t)), "stage pos", err) ||
                           !ck(cudaMallocHost(&h_stage_emb_, (size_t) kMaxDecodeWindow * H * sizeof(float)), "stage emb", err)))
         return false;
-    for (int t = 0; t < T; ++t) {
-        h_stage_pos_[t] = (int32_t) (pos0 + t);
-        if (!m_.embedding_row(tokens[t], h_stage_emb_ + (size_t) t * H)) {
-            err = "ernie55: token id out of vocabulary range";
-            return false;
-        }
-    }
+    for (int t = 0; t < T; ++t) h_stage_pos_[t] = (int32_t) (pos0 + t);
+    if (!m_.embedding_rows(tokens, T, h_stage_emb_, err)) return false;
     cudaMemcpyAsync(d_pos_, h_stage_pos_, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(d_x_in_, h_stage_emb_, (size_t) T * H * sizeof(float), cudaMemcpyHostToDevice, stream_);
     if (split_) {   // the head card's layers read the same positions; its rows cross on hand_off

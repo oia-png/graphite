@@ -109,7 +109,8 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 The experts take 46.6 GiB. When RAM cannot hold them all, it keeps as many as fit, the card holds copies of the ones a
 conversation uses most, and the rest are read from the pack on the SSD as they are needed, with the same bits
 ([how](../design/expert-executor.md)). A laptop with an 8 GB card and one 32 GB memory module answers at 26 to 32 tok/s
-and reads a prompt of 8,000 tokens in 15 seconds.
+and reads a prompt of 8,000 tokens in 15 seconds. With 64 GB in two modules every expert stays in RAM, and it answers at 51 to
+53 tok/s (all without drafts).
 
 - The free RAM at the start sets the speed, so close other programs first. On a machine that runs nothing else,
   `--ram-reserve-mib 1024 --vram-reserve-mib 256` give the experts more room than the defaults (2048 and 512).

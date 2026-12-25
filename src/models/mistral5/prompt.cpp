@@ -228,7 +228,9 @@ bool PromptPath::fall_back(cudaStream_t st, bool& windows, std::string& err) {
 bool PromptPath::begin_swept(cudaStream_t st, int rows, bool& windows, std::string& err) {
     core::ExpertTier* tier = m_.tier();
     const int group = std::max(1, (int) core::exp_flag("sweep-group", kSweepGroup));   // (A/B: the bits do not depend on it)
-    const uint64_t slot = m_.stage_slot(), staging = 2 * (uint64_t) group * slot + 4096;   // (the products read past a blob)
+    uint64_t turn = core::exp_flag("card-turn", 1) != 0 ? core::ExpertSweep::turn_bytes(*tier) : 0;
+    const uint64_t slot = m_.stage_slot();
+    const auto staging = [&] { return core::ExpertSweep::staging_bytes(group, slot, turn); };
     const auto room = [&](uint64_t need) {
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
@@ -241,15 +243,19 @@ bool PromptPath::begin_swept(cudaStream_t st, int rows, bool& windows, std::stri
         basalt::log::warn("basalt mistral5", "no room for prompt buffers and staging, reading in decode windows");
         return fall_back(st, windows, err);
     };
-    for (rows_ = rows; !room(work_bytes(rows_) + kMargin + staging); rows_ -= kMinChunk)
-        if (rows_ <= kMinChunk) return no_room();
+    for (rows_ = rows; !room(work_bytes(rows_) + kMargin + staging()); rows_ -= kMinChunk) {
+        if (rows_ > kMinChunk) continue;
+        if (turn == 0) return no_room();
+        turn = 0;   // a sweep without the card's turning needs less, and is still far faster than windows
+        rows_ = rows + kMinChunk;
+    }
     fit_ = rows_ < rows ? rows_ : kMaxChunk;   // (narrower only when the card was short: a longer piece opens the path wider)
     tier->settle();
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     cudaError_t status = alloc_all();
     stage_n_ = group;
-    if (status == cudaSuccess) status = cudaMalloc((void**) &staging_, (size_t) staging);
-    if (status == cudaSuccess) status = cudaMemsetAsync(staging_, 0, (size_t) staging, copy_);
+    if (status == cudaSuccess) status = cudaMalloc((void**) &staging_, (size_t) staging());
+    if (status == cudaSuccess) status = cudaMemsetAsync(staging_, 0, (size_t) staging(), copy_);
     if (status == cudaSuccess) status = cudaStreamSynchronize(copy_);
     if (status != cudaSuccess) {
         cudaGetLastError();
@@ -258,7 +264,7 @@ bool PromptPath::begin_swept(cudaStream_t st, int rows, bool& windows, std::stri
         err = std::string("cannot prepare the prompt buffers: ") + cudaGetErrorString(status);
         return false;
     }
-    if (std::string why; !sweep_.open(*tier, staging_, group, slot, why)) {
+    if (std::string why; !sweep_.open(*tier, staging_, group, slot, why, /*first=*/0, turn)) {
         basalt::log::warn("basalt mistral5", "prompt path: %s", why.c_str());
         return no_room();
     }

@@ -82,14 +82,16 @@ bool Prefill::Run::Chunk::start_stream() {
                     seq.push_back({(int32_t) l, e, nullptr, -1, rp});
                     continue;
                 }
-                {
+                bool ok = true;
+                if (m.src->pinned(l, e)) {
                     b = m.src->blob(l, e);
-                    if (!b) { err = "prefill: expert source has no blob"; return false; }
-                    if (!m.src->pinned(l, e)) {
-                        job = (int) js.size();
-                        js.push_back(make_job(*m.src, l, e, b, (size_t) lay0.blob_size(l, e)));
-                    }
+                    ok = b != nullptr;
+                } else {
+                    job = (int) js.size();
+                    ok = make_job(*m.src, l, e, (size_t) lay0.blob_size(l, e), js.emplace_back());
+                    b = js.back().src;
                 }
+                if (!ok) { err = "prefill: expert source has no blob"; return false; }
                 seq.push_back({(int32_t) l, e, b, job, nullptr});
             }
         }
@@ -136,7 +138,8 @@ bool Prefill::Run::Chunk::start_stream() {
                         const auto tf = Clock::now();
                         const uint8_t* hb = m.stager->wait(en.job);
                         iss_file_ms += ms_since(tf);
-                        cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
+                        if (hb != nullptr)   // (else the layer that reads the slot ends the prompt: Stager::failed)
+                            cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
                         m.stager->issued_one(en.job, m.copy);
                     }
                 }

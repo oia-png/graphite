@@ -1,5 +1,5 @@
 // src/models/hy4flash/model.cpp - loads a Hy4-flash pack: the dense tensors to the main card, the embedding to host memory,
-// the routed experts to RAM.
+// the routed experts to RAM; what RAM does not hold is read from the pack as it is named.
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -8,8 +8,10 @@
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
@@ -81,6 +83,7 @@ Hy4Model::~Hy4Model() {
     for (int c = 0; c < cards(); ++c) {
         const core::OnDevice dev(card_device(c));
         scratch_[(size_t) c].reset();
+        shared_tier_[(size_t) c].near.close();
         shared_tier_[(size_t) c].tier.reset();
         if (shared_tier_[(size_t) c].h_x) {
             cudaFreeHost(shared_tier_[(size_t) c].h_x);
@@ -106,26 +109,48 @@ const DevTensor* Hy4Model::tensor(const std::string& name) const {
     return it == dev_.end() ? nullptr : &it->second;
 }
 
-bool Hy4Model::embedding_row(int32_t token, float* out) const {
-    const int n_embd = geo().n_embd;
-    if (token < 0 || (int64_t) token >= geo().n_vocab || n_embd <= 0) return false;
-    const uint64_t n = (uint64_t) n_embd;
-    if (embd_type_ == kTypeBF16) {
-        const uint64_t row_bytes = n * 2;
-        if ((uint64_t) token >= embd_.size() / row_bytes) return false;
-        const uint16_t* row = reinterpret_cast<const uint16_t*>(embd_.data()) + (uint64_t) token * n;
-        for (uint64_t i = 0; i < n; ++i) {
-            const uint32_t u = (uint32_t) row[i] << 16;
-            std::memcpy(out + i, &u, 4);
+bool Hy4Model::embedding_rows(const int32_t* tokens, int n, float* out, std::string& err) const {
+    const size_t E = (size_t) geo().n_embd;
+    const bool on_demand = embd_rows_.is_open();
+    for (int i = 0; i < n; ++i)
+        if (tokens[i] < 0 || tokens[i] >= geo().n_vocab || (!on_demand && embd_.empty())) {
+            err = "no embedding row";
+            return false;
         }
-        return true;
+    const auto widen = [&](int i, const uint8_t* bytes) {
+        float* const to = out + (size_t) i * E;
+        if (embd_type_ == kTypeQ8_0) {
+            for (size_t b = 0; b < E / 32; ++b) dequantize_q8_0(bytes + b * 34, to + b * 32);
+            return;
+        }
+        const uint16_t* row = reinterpret_cast<const uint16_t*>(bytes);   // BF16
+        for (size_t j = 0; j < E; ++j) {
+            const uint32_t u = (uint32_t) row[j] << 16;
+            std::memcpy(to + j, &u, 4);
+        }
+    };
+    if (on_demand) {
+        std::string why;
+        if (embd_rows_.read(tokens, n, widen, why)) return true;
+        err = "the token embeddings: " + why;
+        return false;
     }
-    if (embd_type_ != kTypeQ8_0) return false;
-    const uint64_t row_bytes = (n / 32) * 34;
-    if (row_bytes == 0 || (uint64_t) token >= embd_.size() / row_bytes) return false;
-    const uint8_t* row = embd_.data() + (uint64_t) token * row_bytes;
-    for (uint64_t b = 0; b < n / 32; ++b) dequantize_q8_0(row + b * 34, out + b * 32);
+    for (int i = 0; i < n; ++i) widen(i, embd_.data() + (size_t) tokens[i] * embd_row_);
     return true;
+}
+
+bool Hy4Model::reads_experts(const model::LoadRequest& req, uint64_t table) const {
+    const bool peers = cards() == 1 && req.gpus.cards.size() > 1;   // (their homes keep the pack mapped)
+    if (core::exp_flag("file-path", 1) < 1 || req.resident_budget > 0 || peers) return false;
+    const int n = pack_.geo.n_expert;
+    if (req.diag_tier_ram >= 0) return req.diag_tier_ram > 0 && req.diag_tier_ram < n;
+    uint64_t one = 0, held = table;   // an expert of every layer; what the start takes before the tiers
+    for (const ExpertLayer& e : pack_.experts) one += e.blob_bytes;
+    if (req.ple_io == "ram") held += pack_.engram.rows * (uint64_t) pack_.engram.row_bytes;
+    if (req.vision) held += pack_.vision.bytes;
+    bool known = false;
+    const uint64_t ram = platform::ram_budget(&known);   // (above the reserve)
+    return known && core::ram_tier_room(ram > held ? ram - held : 0, 0, true) < one * (uint64_t) (n + 1);
 }
 
 core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
@@ -188,6 +213,8 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    s.read_file_experts(/*lookups=*/true, sessions() > 1 ? batch_rows() : 1);
+    s.lookup_rows = batch_rows();
     if (n == 41 && s.n_expert == 512)
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::end(kLayerSlotWeights));
     else if (s.n_expert == 512 && g.n_layers - g.n_dense == 41 && n > 0 && n < 41)   // a split card: its slice of the weights
@@ -380,6 +407,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "hy4flash: " + err};
+    path_ = path;
     cudaGetDevice(&device_);
     const Geometry& g = pack_.geo;
     tier_lo_ = {g.n_dense, g.n_dense};
@@ -429,6 +457,14 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
                 return {model::Status::Error, "hy4flash: token_embd.weight is not Q8_0 or BF16 [n_embd][vocab]"};
             }
             embd_type_ = t.type;
+            embd_row_ = row_bytes;
+            if (reads_experts(req, t.bytes)) {
+                if (!embd_rows_.open(path, t.offset, g.n_vocab, row_bytes, kTokenRows, err))
+                    return {model::Status::Error, "hy4flash: the token embeddings: " + err};
+                basalt::log::info("basalt hy4flash", "token embeddings: %d of %d rows in RAM, the others in the pack",
+                                  std::min(kTokenRows, g.n_vocab), g.n_vocab);
+                continue;
+            }
             embd_.resize(t.bytes);
             core::LoadItem it;
             it.file = file;
@@ -507,7 +543,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
             if (!engram_ram_.open(path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, reads, err) ||
                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
                 return {model::Status::Error, "hy4flash: " + err};
-        } else if (!engram_->open(path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
+        } else if (!open_engram(/*beside_cached_reads=*/true, err)) {
             return {model::Status::Error, "hy4flash: " + err};
         }
     }
@@ -545,7 +581,6 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     // the sessions first, then the expert tier, sized from what they leave and opened by the first session; its reads are
     // queued in the start's plan
     flags_ = req;
-    path_ = path;
     gpus_ = req.gpus;
     planning_ = &reads;
     model::Result r;
@@ -715,13 +750,54 @@ model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::uniqu
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers
         if (!shared_tier_[c].tier) continue;
         OnDevice here(card_device((int) c));
-        if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, "hy4flash: " + err};
+        if (!shared_tier_[c].tier->attach(err) || !open_near((int) c, err))
+            return {model::Status::Error, "hy4flash: " + err};
     }
+    if (!read_around_cache(err)) return {model::Status::Error, "hy4flash: " + err};
     if (dfly_) {   // the drafts' head screen, made from the head the reads placed
         OnDevice here(card_device(head_card()));
         if (!dfly_->pack_screen(nullptr, err)) return {model::Status::Error, "hy4flash: " + err};
     }
     return {};
+}
+
+bool Hy4Model::open_engram(bool beside_cached_reads, std::string& err) {
+    const EngramInfo& e = pack_.engram;
+    return engram_->open(path_, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes, beside_cached_reads);
+}
+
+// The drive serves reads around the file cache one at a time while a view or a cached descriptor of the pack is open
+// (platform::DirectFile::open). The loader closes its own: the Engram reader's and the tiers' descriptor are the last.
+bool Hy4Model::read_around_cache(std::string& err) {
+    std::vector<core::ExpertTier*> tiers;
+    bool reads = false;
+    for (const SharedTier& s : shared_tier_) {
+        if (!s.tier) continue;
+        tiers.push_back(s.tier.get());
+        reads = reads || s.tier->visit_reads();
+    }
+    const bool direct = reads && engram_ && engram_->ram_bytes() == 0;
+    if (direct) engram_->close();   // ahead of the descriptor: the tiers' reads open the file again as that closes
+    const bool cached = !reads || !core::ExpertTier::release_shared_fd(tiers, fd_);
+    embd_rows_.beside_cached_reads(cached);
+    return !direct || open_engram(cached, err);
+}
+
+bool Hy4Model::open_near(int card, std::string& err) {
+    SharedTier& s = shared_tier_[(size_t) card];
+    if (!s.tier->visit_reads()) return true;
+    const Geometry& g = pack_.geo;
+    core::NearMisses::Gates gates;
+    gates.layers = tier_layers(card);
+    gates.n_expert = g.n_expert;
+    gates.n_embd = g.n_embd;
+    gates.k = g.n_used;
+    gates.gate = kernels::RouterGate::Sigmoid;
+    for (int l = tier_lo(card); l < tier_lo(card) + gates.layers; ++l) {
+        const DevTensor* bias = tensor(l, "exp_probs_b.bias");
+        gates.bias.push_back(bias ? (const float*) bias->ptr : nullptr);
+    }
+    return s.near.open(gates, err);
 }
 
 model::PeerHooks* Hy4Model::peer() const { return cut_ > 0 ? nullptr : shared_tier_[0].tier.get(); }

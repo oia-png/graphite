@@ -369,8 +369,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             Stage& B = stage_[stq_stage_seq_++ & 1];
             staged = &B;
             cudaStreamWaitEvent(copy_, B.done, 0);
+            cudaError_t copied = cudaSuccess;
             if (src.pinned) {
-                cudaMemcpyAsync(B.blobs, src.pinned, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                copied = cudaMemcpyAsync(B.blobs, src.pinned, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
             } else if (src.peer && tier_ && tier_->peer_for(tl)) {
                 int main_dev = 0;
                 cudaGetDevice(&main_dev);
@@ -382,14 +383,17 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                 }
             } else {
                 cudaEventSynchronize(B.copied);
-                const uint64_t off = m_.pack().experts_range.offset + el.blob_offset(e);
-                if (!platform::pread_all(m_.experts_fd(), B.host, (size_t) ebytes, off)) {
+                if (!read_experts({{m_.pack().experts_range.offset + el.blob_offset(e), ebytes, B.host}})) {
                     err = "deepseek41: short read of an STQ expert blob";
                     return false;
                 }
-                cudaMemcpyAsync(B.blobs, B.host, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                copied = cudaMemcpyAsync(B.blobs, B.host, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
             }
             cudaEventRecord(B.copied, copy_);
+            if (copied != cudaSuccess) {
+                err = std::string("deepseek41: staging an STQ expert blob on the GPU failed: ") + cudaGetErrorString(copied);
+                return false;
+            }
             blob_dev = B.blobs;
         }
         // Small-row fast path: run fused exl3_expert_grouped directly on the compressed PAIR1 blob

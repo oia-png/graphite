@@ -87,6 +87,35 @@ int main() {
         around.start(blobs);
         CHECK(around.wait(err));
         for (size_t i = 0; i < dst.size(); ++i) CHECK(std::memcmp(dst[i].data(), data.data() + offs[i], lens[i]) == 0);
+
+        // a caller that owns the page ends around its destination: a blob that lies in its page as it does in the file's
+        // lands in place, ends and all; one that lies elsewhere comes through the staging buffer and nothing beside it is
+        // written; the pages next to either stay as they were
+        for (const size_t shift : {(size_t) 0, (size_t) 100}) {
+            constexpr size_t kPage = 4096;
+            constexpr uint8_t kMark = 0xA5;
+            std::vector<uint8_t*> room;
+            std::vector<size_t> at, size;
+            blobs.clear();
+            for (size_t i = 0; i < dst.size(); ++i) {
+                at.push_back(kPage + (offs[i] + shift) % kPage);
+                size.push_back((at[i] + lens[i] + kPage - 1) / kPage * kPage + kPage);
+                room.push_back((uint8_t*) basalt::platform::alloc_aligned(size[i], kPage));
+                std::memset(room[i], kMark, size[i]);
+                blobs.push_back({offs[i], lens[i], room[i] + at[i], /*around=*/true});
+            }
+            around.start(blobs);
+            CHECK(around.wait(err));
+            for (size_t i = 0; i < room.size(); ++i) {
+                CHECK(std::memcmp(room[i] + at[i], data.data() + offs[i], lens[i]) == 0);
+                const bool in_place = shift == 0 && around.unbuffered();
+                const size_t from = in_place ? kPage : at[i], to = in_place ? size[i] - kPage : at[i] + lens[i];
+                CHECK(std::all_of(room[i], room[i] + from, [](uint8_t b) { return b == kMark; }));
+                CHECK(std::all_of(room[i] + to, room[i] + size[i], [](uint8_t b) { return b == kMark; }));
+                if (in_place) CHECK(std::memcmp(room[i] + kPage, data.data() + (offs[i] - (at[i] - kPage)), at[i] - kPage) == 0);
+                basalt::platform::free_aligned(room[i]);
+            }
+        }
     }
 
     // the direct path: 4096-aligned offsets, lengths and destinations land in place, no staging copy
@@ -185,12 +214,13 @@ int main() {
         int depth;
         uint32_t piece, want;
     };
-    const Case cases[] = {{0, 0, FileReads::kMaxPiece}, {4, 65536, 65536}, {2, 100000, 98304}, {1, 1, 4096}, {32, 1u << 30, FileReads::kMaxPiece}};
+    const Case cases[] = {{0, 0, FileReads::kPiece}, {4, 65536, 65536}, {2, 100000, 98304}, {1, 1, 4096}, {32, 1u << 30, FileReads::kMaxPiece},
+                          {3, FileReads::kMaxPiece, FileReads::kMaxPiece}};
     for (const auto& [depth, piece, want_piece] : cases) for (const bool driven : {false, true}) {
         FileReads r;
         CHECK(r.open(apath, afd, err, /*mapped_elsewhere=*/false, depth, piece, 0, driven));
         CHECK(r.piece() == want_piece);
-        CHECK(r.depth() == (depth > 0 ? depth : FileReads::kMaxDepth));
+        CHECK(r.depth() == std::min<int>(depth > 0 ? depth : FileReads::kMaxDepth, (int) (FileReads::kMaxFlight / want_piece)));
         constexpr int kN = 6;
         constexpr uint64_t kBlob = 816 * 1024;   // no whole number of the larger pieces
         std::vector<uint8_t*> dst;

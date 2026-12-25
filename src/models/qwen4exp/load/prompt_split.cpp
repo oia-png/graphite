@@ -382,6 +382,7 @@ int prompt_split(Context& context) {
     for (auto& step : *context.after)
         if (!step(err)) return fatal_start_error(err);
     context.after->clear();
+    context.loader->close_files();   // (who reads the file from here on opens it for itself)
     drive.d.peer = peer.valid() ? &peer : nullptr;
 
     context.read_cap = read_cap;

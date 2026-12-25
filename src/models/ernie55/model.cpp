@@ -1,5 +1,5 @@
 // src/models/ernie55/model.cpp - loads an ERNIE-5.5-Flash .basalt pack: dense/attention/mHC weights to GPU 0,
-// BF16 token embeddings to host RAM, output head BF16->Q8_0 on GPU 0, and MXFP4 routed experts via core::ExpertTier.
+// BF16 token embeddings on the host, output head BF16->Q8_0 on GPU 0, and MXFP4 routed experts via core::ExpertTier.
 #include "models/ernie55/model.hpp"
 
 #include "basalt/models/vram_reserve.hpp"
@@ -87,11 +87,24 @@ const DevTensor* ErnieModel::tensor(const std::string& name) const {
     return it == dev_.end() ? nullptr : &it->second;
 }
 
-bool ErnieModel::embedding_row(int32_t token, float* out) const {
-    const int64_t n = geo().n_embd;
-    if (token < 0 || (int64_t) token >= geo().n_vocab) return false;
-    const uint16_t* row = embd_ + (size_t) token * (size_t) n;
-    for (int64_t i = 0; i < n; ++i) out[i] = kernels::f32_from_bf16(row[i]);
+bool ErnieModel::embedding_rows(const int32_t* tokens, int n, float* out, std::string& err) const {
+    const size_t H = (size_t) geo().n_embd;
+    for (int i = 0; i < n; ++i)
+        if (tokens[i] < 0 || tokens[i] >= geo().n_vocab) {
+            err = "ernie55: token id out of vocabulary range";
+            return false;
+        }
+    const auto widen = [&](int i, const uint8_t* bytes) {
+        const uint16_t* row = reinterpret_cast<const uint16_t*>(bytes);
+        for (size_t j = 0; j < H; ++j) out[(size_t) i * H + j] = kernels::f32_from_bf16(row[j]);
+    };
+    if (embd_rows_.is_open()) {
+        std::string why;
+        if (embd_rows_.read(tokens, n, widen, why)) return true;
+        err = "ernie55: token embeddings: " + why;
+        return false;
+    }
+    for (int i = 0; i < n; ++i) widen(i, reinterpret_cast<const uint8_t*>(embd_ + (size_t) tokens[i] * H));
     return true;
 }
 
@@ -171,6 +184,8 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    s.read_file_experts(/*lookups=*/true);   // no batch windows: a window's rows are one conversation's
+    s.lookup_rows = core::ExpertTier::kMaxWindow;
     if (n == 42 && s.n_expert == 512)   // the measured per-layer demand spreads the card's expert VRAM (kLayerSlotWeights)
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::end(kLayerSlotWeights));
     else if (s.n_expert == 512 && g.n_layers - g.n_dense == 42 && n > 0 && n < 42)   // a split card: its slice of the weights
@@ -179,9 +194,11 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
     s.share_stride = expert_stride();
     s.lend_segment = kExpertLendSegment;
     s.fetch_scratch = 24;   // non-evicting PCIe fetch scratch (24 x 6.38 MiB = 153 MiB/card): fetches cold RAM misses without thrashing LRU
-    if (dspark_ && card == 0) {   // the drafter's host RAM counts once, on the card whose tier gives it the pool
-        const uint64_t dh = dspark_->host_bytes();
-        s.host.bytes = [dh]() { return dh; };
+    if (card == 0) {   // the model's own host RAM counts once: the drafter's, on the card whose tier gives it the pool, and
+                       // the token rows kept beside lookups that read the file
+        const uint64_t own = (dspark_ ? dspark_->host_bytes() : 0) +
+                             (s.lookup_reads ? (uint64_t) std::min(kEmbdRows, g.n_vocab) * (uint64_t) g.n_embd * 2 : 0);
+        if (own > 0) s.host.bytes = [own]() { return own; };
     }
     return s;
 }
@@ -540,7 +557,32 @@ model::Result ErnieModel::attach(const model::LoadRequest&, std::vector<std::uni
         core::OnDevice here(card_device((int) c));
         if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, "ernie55: " + err};
     }
+    if (!read_around_cache(err)) return {model::Status::Error, "ernie55: " + err};
     return {};
+}
+
+// The drive serves reads around the file cache one at a time while a view or a cached descriptor of the pack is open. The
+// loader's are closed by now; the token table's view and the tiers' descriptor are the last ones, and the view goes first:
+// the tiers' reads open the file again as the descriptor closes.
+bool ErnieModel::read_around_cache(std::string& err) {
+    std::vector<core::ExpertTier*> tiers;
+    bool reads = false;
+    for (const SharedTier& s : shared_tier_) {
+        if (!s.tier) continue;
+        if (s.tier->file_mapped()) return true;   // one tier has to map the pack: it stays as it is for both
+        reads = reads || s.tier->visit_reads();
+        tiers.push_back(s.tier.get());
+    }
+    const TensorRef* t = pack_.find("token_embd.weight");
+    if (!reads || !t) return true;
+    if (!embd_rows_.open(path_, t->offset, (int64_t) t->shape[1], (size_t) t->shape[0] * 2, kEmbdRows, err)) {
+        err = "token embeddings: " + err;
+        return false;
+    }
+    embd_ = nullptr;
+    embd_map_.reset();
+    if (!core::ExpertTier::release_shared_fd(tiers, fd_)) embd_rows_.beside_cached_reads(true);
+    return true;
 }
 
 model::PeerHooks* ErnieModel::peer() const { return cards() == 1 ? shared_tier_[0].tier.get() : nullptr; }

@@ -40,6 +40,8 @@ constexpr int kShortWindow = 1024;
 constexpr int kClaimsPerRow = 128;
 constexpr int kVictimHalfLife = 256;
 constexpr int kAdmitMargin = 2;
+/// The drafts whose picks the drafter's tier finds RAM places for, which the model's tier leaves it.
+constexpr int kDraftsInRam = 4;
 const ExpertLayer kNoExperts{};                // a layer the pack's expert layout does not list
 }  // namespace
 
@@ -354,6 +356,9 @@ core::ExpertTierSpec GlmModel::tier_spec() const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    // A block's lookup reads the experts only the file holds itself, around the file cache; the prompts sweep them.
+    s.read_file_experts(/*lookups=*/true);
+    s.lookup_rows = kExpertRows;
     // A prompt chunk's experts run batched per expert (prompt_moe.hpp), and a second card takes its share of them in
     // buffers of its own, sized for the longest chunk and the widest staged expert.
     if (prompt_moe_usable(pack_)) {
@@ -393,7 +398,12 @@ bool GlmModel::ensure_tier(core::LoadPlan& reads, std::string& err) {
         h_rows_ = nullptr;
         return false;
     }
-    tier_ = std::make_shared<core::ExpertTier>(tier_spec());
+    core::ExpertTierSpec spec = tier_spec();
+    // The drafter's tier opens after this one: without places for its lookup it would map the pack beside this one's reads.
+    // (Beside a second card's homes both map it.)
+    if (spec.lookup_reads && spec.gpus.mode == program::GpuMode::One)
+        spec.leave_ram = (uint64_t) (kDraftsInRam * geo().n_used + 2) * draft_expert_bytes();
+    tier_ = std::make_shared<core::ExpertTier>(std::move(spec));
     const Geometry& g = pack_.geo;
     const int64_t ctx = req_.max_context > 0 ? req_.max_context : (int64_t) g.context_length;
     const int window_full = (int) std::min<int64_t>(prefillp::kMaxChunk, std::max<int64_t>(ctx, 1));
@@ -442,7 +452,16 @@ core::ExpertTierSpec GlmModel::draft_spec() const {
     // the drafter leaves is room the model's tier keeps for the tokens that have to be computed either way.
     s.expert_cache = 2 * g.n_used;
     s.diag_tier_vram = -1;   // the flag that pins expert counts is about the model's layers, not this one
+    // Beside experts in the file the block's experts are looked up for a draft alone (GlmForward::mtp_rows), one row.
+    s.lookup_rows = 1;
     return s;
+}
+
+uint64_t GlmModel::draft_expert_bytes() const {
+    const Geometry& g = pack_.geo;
+    const size_t dl = (size_t) g.n_model_layers();
+    if (g.nextn <= 0 || !drafting_asked() || !g.index_share_mtp || !has_draft_experts()) return 0;
+    return dl < pack_.mtp_experts.size() ? pack_.mtp_experts[dl].blob_bytes : 0;
 }
 
 bool GlmModel::ensure_draft_tier(core::LoadPlan& reads, std::string& err) {
@@ -455,7 +474,9 @@ bool GlmModel::ensure_draft_tier(core::LoadPlan& reads, std::string& err) {
         return false;
     }
     if (!has_draft_experts()) return true;   // check_expert_layouts already said why the card has no rows for them
-    const core::ExpertTierSpec spec = draft_spec();
+    core::ExpertTierSpec spec = draft_spec();
+    // where the model's tier maps the pack so does this one: beside a mapped view its reads would come one at a time
+    if (tier_ && tier_->file_mapped()) spec.lookup_reads = false;
     if (spec.layers.empty() || spec.layers[0].blob_bytes == 0) {
         err = "glm5next: blk." + std::to_string(g.n_layers - g.nextn) +
               " has an expert layout the card can read but no blob behind it: the pack drafts nothing";
@@ -481,6 +502,10 @@ model::Result GlmModel::attach(const model::LoadRequest&, std::vector<std::uniqu
     std::string err;
     if (tier_ && !tier_->attach(err)) return {model::Status::Error, "glm5next: " + err};
     if (draft_tier_ && !draft_tier_->attach(err)) return {model::Status::Error, "glm5next: " + err};
+    std::vector<core::ExpertTier*> tiers;
+    for (const auto& t : {tier_, draft_tier_})
+        if (t) tiers.push_back(t.get());
+    (void) core::ExpertTier::release_shared_fd(tiers, read_fd_);
     return {};
 }
 

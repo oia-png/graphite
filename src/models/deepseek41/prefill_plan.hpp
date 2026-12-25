@@ -54,6 +54,7 @@ struct Dims {
     uint64_t engram_row_bytes = 0;    // one token's raw Engram rows, staged for the card to expand
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
+    bool ring = true;                 // a long chunk stages its groups ahead, out of the ring of a mapped pack's experts
 };
 
 /// Device bytes that grow with the chunk: streams and scratch rows, router outputs, the expert inputs, the experts' rows
@@ -86,8 +87,8 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
 
 inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }
 
-/// Device bytes of the long chunks' staged groups of experts, ahead of their products.
-inline uint64_t ahead_bytes(const Dims& d) { return kAheadSlots * d.expert_blob_bytes * kStageExperts; }
+/// Device bytes of the long chunks' staged groups of experts, ahead of their products: none without the ring.
+inline uint64_t ahead_bytes(const Dims& d) { return d.ring ? kAheadSlots * d.expert_blob_bytes * kStageExperts : 0; }
 
 struct Fit {
     int chunk = 0;       ///< tokens per chunk; 0 when even the least does not fit

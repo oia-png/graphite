@@ -1,13 +1,17 @@
 // src/models/hy4flash/model.hpp - a loaded Hy4-flash pack: the dense tensors on the card that runs their layers, the token
-// embedding in host memory, every routed expert in a RAM tier run by the CPU (its VRAM homes on the card of their layer), and
-// the Engram table read from the file by row. gpu-mode split (model/split_hooks.hpp) divides the layers between two cards:
-// card 0 runs the first layers, card 1 the rest with the output head and the drafter (cards(), card_of()).
+// embedding in host memory (some of its rows where experts stay in the file), every routed expert in a RAM tier run by the
+// CPU (its VRAM homes on the card of their layer), and the Engram table read from the file by row. gpu-mode split
+// (model/split_hooks.hpp) divides the layers between two cards: card 0 runs the first layers, card 1 the rest with the
+// output head and the drafter (cards(), card_of()).
 #pragma once
 
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/near_misses.hpp"
+#include "basalt/core/window_uses.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/ram_table.hpp"
+#include "basalt/core/table_rows.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -51,6 +55,7 @@ constexpr int window_rows(int sessions) { return model::batch_window_rows(sessio
 constexpr int kMaxChunk = 32768;   // rows a prompt chunk may carry (the residual streams and the experts' pairs)
 constexpr int64_t kDefaultContext = 8192;
 constexpr uint64_t kExpertLendSegment = 256ull << 20;
+constexpr int kTokenRows = 8192;   ///< rows of the token table in memory where the others are read from the pack as named
 
 /// The device bytes `name` takes as it loads (the tensor loop's own roundings: the Q8_0 head, the BF16 routers).
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t);
@@ -74,8 +79,9 @@ public:
     /// Device tensor `blk.<layer>.<suffix>` or a global name; null when absent.
     const DevTensor* tensor(const std::string& name) const;
     const DevTensor* tensor(int layer, const char* suffix) const { return tensor("blk." + std::to_string(layer) + "." + suffix); }
-    /// One token-embedding row, dequantised into `out` (n_embd floats).
-    bool embedding_row(int32_t token, float* out) const;
+    /// The token-embedding rows of `tokens`, dequantised into `out` ([n][n_embd] floats). False (with `err`) at a token
+    /// outside the vocabulary or a row that cannot be read.
+    bool embedding_rows(const int32_t* tokens, int n, float* out, std::string& err) const;
     ngram::PleReader& engram_reader() const { return *engram_; }
     /// The tier's descriptor: the MoE layers only (the tier's layer 0 is the first of them), over the 1536-wide latent.
     /// With a layer split, card `card`'s own part of them: its MoE layers, whose first global layer tier_lo() names.
@@ -113,6 +119,9 @@ public:
         std::shared_ptr<core::ExpertTier> tier;
         float* h_x = nullptr;
         float* h_rows = nullptr;
+        core::NearMisses near;   ///< what its layers' routers almost chose, where its lookups read the file (else off)
+        core::WindowUses uses;   ///< what the rows of the decode window that ran last chose
+        int64_t ringed = 0;      ///< layers of prompts whose experts came through the ring
     };
     SharedTier& shared_tier(int card = 0) const { return shared_tier_[(size_t) card]; }
     /// What every session's batch windows share (model/batch_driver.hpp).
@@ -122,8 +131,10 @@ public:
     std::shared_ptr<void>& forward_scratch(int card = 0) const { return scratch_[(size_t) card]; }
     const model::LoadRequest& flags() const { return flags_; }
     const std::string& path() const { return path_; }
-    /// The pack, opened read-only through the file cache.
+    /// The pack, opened read-only through the file cache; -1 once the tiers' lookups read it around the cache.
     int fd() const { return fd_; }
+    /// Whether the token rows are read from the pack as they are named, and through the file cache.
+    bool token_rows_cached() const { return embd_rows_.is_open() && embd_rows_.cached(); }
     /// What --vram-reserve-mib comes to here (the default spare follows the card count; a split's cut is known only later).
     program::VramReserve vram_reserve() const;
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
@@ -167,6 +178,17 @@ private:
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
     std::string split_part(size_t card) const override;
 
+    /// Whether experts will stay in the file for the tiers' lookups to read, by the RAM free before a tier sizes itself: the
+    /// token table (`table` bytes) then leaves its RAM to them.
+    bool reads_experts(const model::LoadRequest& req, uint64_t table) const;
+    /// The Engram table's reader over the pack's rows (--ple-io direct).
+    bool open_engram(bool beside_cached_reads, std::string& err);
+    /// After the tiers attached: where their lookups read the file's experts, nothing else keeps the pack open through the
+    /// file cache.
+    bool read_around_cache(std::string& err);
+    /// The near misses of card `card`'s routers, where its tier's lookups read the file.
+    bool open_near(int card, std::string& err);
+
     Pack pack_;
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
@@ -181,8 +203,10 @@ private:
     model::GpuCards gpus_;                    ///< the cards the load received
     model::LoadRequest flags_;
     std::string path_;
-    std::vector<uint8_t> embd_;
+    std::vector<uint8_t> embd_;           ///< the token table whole, or
+    mutable core::TableRows embd_rows_;   ///< its rows as they are named (reads_experts)
     uint32_t embd_type_ = 0;
+    size_t embd_row_ = 0;                 ///< bytes of a row
     std::string diag_dump_;
     core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;

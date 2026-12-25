@@ -237,8 +237,13 @@ model::Result Session::prepare() {
 }
 
 bool Session::drafter_init(std::string& e) {
-    if (!dfly_.init(m_.dfly(), (int) (g_.idx_top_k + g_.idx_pool), m_.context(),
-                    [this](int32_t t, float* o) { return m_.embedding_row(t, o); }, m_.diag_dump(), fp8(), e))
+    const auto embed = [this](int32_t t, float* o) {
+        std::string why;
+        if (m_.embedding_rows(&t, 1, o, why)) return true;
+        basalt::log::warn("basalt hy4flash", "a drafter's token: %s", why.c_str());
+        return false;
+    };
+    if (!dfly_.init(m_.dfly(), (int) (g_.idx_top_k + g_.idx_pool), m_.context(), embed, m_.diag_dump(), fp8(), e))
         return false;
     dfly_.on_row([this](int j, int32_t tok) { early_draft_row(j, tok); });
     return true;
@@ -266,7 +271,7 @@ bool Session::ensure_slot_active(std::string& err) {
             if (drafter_init(e)) break;
             dfly_.release();
             if (!tier_ || attempt == 2) {
-                if (lent && tier_) { std::string r; tier_->reclaim(r); }
+                if (lent && tier_) { std::string r; tier_->reclaim(r, /*restore=*/tier_->visit_reads()); }
                 err = e.empty() ? "out of device memory for the drafter" : e;
                 return false;
             }
@@ -276,7 +281,8 @@ bool Session::ensure_slot_active(std::string& err) {
         }
         if (lent && tier_) {
             std::string r;
-            if (!tier_->reclaim(r)) basalt::log::warn("basalt hy4flash", "a slot's drafter took expert slots: %s", r.c_str());
+            if (!tier_->reclaim(r, /*restore=*/tier_->visit_reads()))
+                basalt::log::warn("basalt hy4flash", "a slot's drafter took expert slots: %s", r.c_str());
         }
     }
     active_state_ = true;

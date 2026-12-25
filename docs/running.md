@@ -383,6 +383,8 @@ Basalt refuses settings that would leave the machine without memory, and never s
   again; other platforms keep the plan's reserve alone. When some experts stay in the file, the
   tiers also leave the OS file cache they are read through a floor: one prompt chunk's file reads and two layers' share of
   those experts, at least 4 GiB, and never more than the RAM the experts are short of. Programs left idle beside a small reserve may be swapped out.
+  Where the engine reads those experts itself ([how](design/expert-executor.md); the start's `file experts:` line says so), that
+  RAM holds experts instead of a cache, and gives back what other programs ask for as far as the driver has not pinned it.
 - `--ram-mode fixed` (config `"ram-mode": "fixed"` in `engine`) plans the engine's RAM from the machine instead of the
   free RAM: the tiers read the physical RAM less the engine's own pages in RAM (its private working set; not its private
   commit, which on Windows counts the GPU's allocations), so the same `--resident-budget-gib` gives
@@ -414,7 +416,9 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free X GiB RAM`. The console
   repeats it and the stats page adds an SSD tier and turns its Experts heading amber.
 - The disk tier keeps its floor a GiB above the reserve.
-- `--resident-budget-gib` that would leave less than the floor is refused with the largest safe value.
+- `--resident-budget-gib` that would leave less than the floor is refused with the largest safe value. For Qwen4 it
+  bounds the experts' RAM places. Where it leaves the system's file cache room for half of the rest, a fixed copy takes it
+  and that cache keeps them.
 - The automatic RAM copy leaves the adaptive swaps' free places room beside the experts, so they need no setting of
   their own. An explicit `--resident-budget-gib` within the places' own size of the RAM room gives back the coldest
   experts for them: an evicted expert with nowhere to go is not evicted at all, and the tier moves nothing.

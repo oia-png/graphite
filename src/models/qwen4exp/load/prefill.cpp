@@ -96,15 +96,13 @@ int prefill(Context& context) {
         if (!lent.empty()) {
             const Clock::time_point tr = Clock::now();
             for (const auto& [i, slot] : lent) {   // queued, one wait
-                const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
-                const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / g.n_expert, i % g.n_expert);
-                if (b == nullptr || !(xcache.fill_slot_queued(slot, b, err, nb))) {
+                if (!basalt::core::fill_slot_queued(xcache, slot, *srcp, i / g.n_expert, i % g.n_expert, err)) {
                     basalt::log::error("basalt generate", "refilling a lent slot failed: %s", err.c_str());
                     return 1;
                 }
                 host_res[(size_t) i] = slot;
             }
-            if (!xcache.sync_queued(err)) {
+            if (!basalt::core::sync_queued(xcache, *srcp, err)) {
                 basalt::log::error("basalt generate", "refilling the lent slots failed: %s", err.c_str());
                 return 1;
             }

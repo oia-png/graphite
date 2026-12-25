@@ -145,6 +145,25 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     return {};
 }
 
+void Session::begin_uses(int rows, const model::BatchView* v) {
+    core::WindowUses& u = m_.shared_tier(0).uses;
+    u.begin();
+    if (nc_ > 1) return;
+    for (int t = 0; !v && t < rows; ++t) u.add(this, t);
+    for (int i = 0; v && i < v->n; ++i)
+        for (int t = 0; t < v->w.segs[(size_t) i].rows; ++t) u.add(static_cast<const Session*>(v->ss[i]), t);
+}
+
+void Session::queue_near(int rows) { m_.shared_tier(card_).near.end_window(lossy_ ? 0 : rows, stream_); }
+
+// The rows the sessions keep of the window that ran last: the picks of the others count as used no more, and what the
+// routers almost chose for the kept ones keeps its RAM places longer.
+model::Result Session::decode_kept(model::ModelSession* const* sessions, const int* kept, int n) {
+    for (int c = 0; c < nc_; ++c)
+        if (DsModel::SharedTier& t = m_.shared_tier(c); t.tier) t.uses.keep(*t.tier, &t.near, sessions, kept, n);
+    return {};
+}
+
 bool Session::can_use_vhead(int ncols, bool want_logits) const {
     VheadEligibility e;
     e.want_logits = want_logits;

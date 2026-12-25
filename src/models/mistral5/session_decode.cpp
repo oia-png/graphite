@@ -34,7 +34,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         head_rows_ = head;
         if (!want) continue;
         const int32_t* p = draw(r, t0, head, stream_, err);
-        if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the pick failed"};
+        if (!p) return {model::Status::Error, "mistral5: the pick failed"};
+        if (!finish_window(err)) return {model::Status::Error, "mistral5: " + err};
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits &&
@@ -42,9 +43,18 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                               cudaMemcpyDeviceToHost) != cudaSuccess)
             return {model::Status::Error, "mistral5: copying the logits failed"};
     }
-    if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the window failed"};
+    if (!finish_window(err)) return {model::Status::Error, "mistral5: " + err};
     stale_ = false;
     return {};
+}
+
+// The windows launched so far are over; false (with `err`) when one failed, or an expert off the card did not come to it.
+bool Session::finish_window(std::string& err) {
+    if (core::window_sync::host_sync(stream_) != cudaSuccess) {
+        err = "the window failed";
+        return false;
+    }
+    return !m_.experts()->failed(err);
 }
 
 model::Result Session::set_logit_bias(const float* bias) {

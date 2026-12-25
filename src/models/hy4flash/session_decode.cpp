@@ -81,6 +81,25 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     return {};
 }
 
+void Session::uses_open(int R) {
+    if (R <= 0 && m_.shared_tier(0).uses.rows() == 0) return;   // nothing to drop: a window over two threads writes nothing here
+    for (int c = 0; c < m_.cards(); ++c) {
+        Hy4Model::SharedTier& t = m_.shared_tier(c);
+        t.near.done();
+        t.uses.begin();
+        if (R > 0) each_seg(0, R, [&](const Seg& sg) { for (int r = 0; r < sg.rows; ++r) t.uses.add(sg.s, r); });
+    }
+}
+
+// The rows the sessions keep of the window that ran last: the picks of the others count as used no more, and what the
+// routers almost chose for the kept ones keeps its RAM places longer. (A request of several windows is a read, whose rows
+// all stay.)
+model::Result Session::decode_kept(model::ModelSession* const* sessions, const int* kept, int n) {
+    for (int c = 0; c < m_.cards(); ++c)
+        if (Hy4Model::SharedTier& t = m_.shared_tier(c); t.tier) t.uses.keep(*t.tier, &t.near, sessions, kept, n);
+    return {};
+}
+
 // the tokens below `n` come back with a restored conversation: the Engram's history
 model::Result Session::set_history(const int32_t* tokens, int64_t n) {
     if (n < 0 || (n > 0 && tokens == nullptr)) return {model::Status::Error, "hy4flash: invalid history"};

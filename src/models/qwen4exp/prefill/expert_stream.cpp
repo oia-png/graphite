@@ -43,9 +43,10 @@ bool Prefill::Run::Chunk::Experts::Group::start_staging() {
             if (other_card(e) != nullptr) continue;
             if (m.src->pinned(l, e)) continue;
             job_of[j] = (int) js.size();
-            const uint8_t* b = m.src->blob(l, e);
-            if (!b) { err = "prefill: expert source has no blob"; return false; }
-            js.push_back(make_job(*m.src, l, e, b, (size_t) lay.blob_size(l, e)));
+            if (!make_job(*m.src, l, e, (size_t) lay.blob_size(l, e), js.emplace_back())) {
+                err = "prefill: expert source has no blob";
+                return false;
+            }
         }
         m.stager->start(std::move(js));
     }
@@ -82,6 +83,7 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     } else {
         // copied to a pinned buffer by the stager (waits only if it is behind), then DMA
         const uint8_t* hb = m.stager->wait(job_of[j]);
+        if (hb == nullptr) { err = "prefill: an expert could not be read from the pack"; return false; }
         if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
         cudaMemcpyAsync(m.stage_dev[sl], hb, ebytes, cudaMemcpyHostToDevice, m.copy);
         m.stager->issued_one(job_of[j], m.copy);

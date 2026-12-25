@@ -24,6 +24,7 @@
 #include "basalt/core/conversation_memory.hpp"
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/file_places.hpp"
 #include "basalt/core/pinned.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -229,6 +230,13 @@ private:
     bool loan_return_ready_ = false;
     bool loan_part_complete_ = false;   // the batched read and its side consumers drained
     bool begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist);
+    /// Slots of a cache are lent: to a prompt's read, to a picture, or since a return that failed (its experts are out).
+    bool loan_out() const {
+        return std::any_of(pf_parts.begin(), pf_parts.end(), [](const PfPart& p) { return !p.lent.empty(); });
+    }
+    /// No slot is lent any more: a loan whose return failed comes back now (the device idle), one that a read or a picture
+    /// still holds stays (false, as where the return fails again).
+    bool loans_home(std::string& e);
     void copy_loan_batches(const std::vector<const uint8_t*>& blobs);
     bool finish_loan_return(bool wait, std::string& e);
     // A prompt read beside decoding slots lends at most this many cache slots, so their experts stay in the
@@ -320,7 +328,8 @@ private:
     std::vector<uint8_t> xq_taken_;
     bool adapt_fast{};
     float fast_decay{};
-    struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; };
+    // `home`: the expert that leaves is on its way to a RAM place, or worth none (FileExpertSource::bring_home)
+    struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p, home = false; };
     bool peer_excl{};
     bool xq_across{};
     std::vector<XSwap> xq{};
@@ -570,6 +579,10 @@ private:
     void kv_ceiling_note();
     bool move_routed_below(int64_t first, const char* why, std::string& e,
                            const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
+    /// The windows' work in flight lands: no kernel and no copy uses the cells, the caches or their tables.
+    bool drain_work(std::string& e);
+    /// ... and no slot is lent (loans_home), so the caches may shrink and grow. While one is, what asked is short of room
+    /// (kv_short): it waits or is refused, and the engine serves on.
     bool kv_drain(std::string& e);
     /// Waits until no staged window is open (see pipe_gate_). On the serving thread it also clears pipe_ok_.
     bool pipe_land(std::string& e);
@@ -788,6 +801,7 @@ private:
     Clock::time_point last_window_end_{};
     double bt_gap{}, bt_up{};
     struct DispSnap { double wait = 0, pool = 0, host = 0, plan = 0, actq = 0, jobs = 0, run = 0; int64_t misses = 0, entries = 0, hits = 0, pcie = 0, peer = 0; } bt_ds{};   ///< the dispatch counters at the last window report
+    basalt::core::FilePlaces::Counts bt_fp{};   ///< ... and the file experts' RAM places'
     int slots_running_ = 1;            ///< the slots of the last round
 
     int init_prompt();

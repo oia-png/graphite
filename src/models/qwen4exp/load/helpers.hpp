@@ -26,6 +26,8 @@ using engine_local::LayerSplit;
 using engine_local::TierPeers;
 using engine_local::drive_pool;
 using engine_local::drive_pool_multi;
+using engine_local::file_places_room;
+using engine_local::open_file_places;
 using engine_local::peer_hot_share_order;
 
 

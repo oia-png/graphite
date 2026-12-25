@@ -72,21 +72,21 @@ struct Engine::LoanEvents {
 // its own cache and its own device - a slot refilled into the wrong cache would leave that stage's cache
 // holding an expert it does not own, which is silent and produces plausible tokens.
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
-bool PromptRead::refill_issue(PfPart& p, std::string& e, bool assign) {
+bool PromptRead::refill_issue(PfPart& p, std::string& e) {
     const basalt::core::OnDevice on(p.dev);
     for (const auto& [i, slot] : p.lent) {   // queued, one wait
-        const uint8_t* b = rt_.srcp->blob(i / rt_.g.n_expert, i % rt_.g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / rt_.g.n_expert, i % rt_.g.n_expert);
-        if (b == nullptr || !(p.cache->fill_slot_queued(slot, b, e, nb)))
-            return false;
-        if (assign) rt_.host_res[(size_t) i] = slot;
+        if (basalt::core::fill_slot_queued(*p.cache, slot, *rt_.srcp, i / rt_.g.n_expert, i % rt_.g.n_expert, e)) continue;
+        std::string rest;   // the copies queued before it land now: their slots may be lent again
+        (void) basalt::core::sync_queued(*p.cache, *rt_.srcp, rest);
+        return false;
     }
     return true;
 }
 
 bool PromptRead::refill_wait(PfPart& p, std::string& e) {
     const basalt::core::OnDevice on(p.dev);
-    if (!p.cache->sync_queued(e)) return false;
+    if (!basalt::core::sync_queued(*p.cache, *rt_.srcp, e)) return false;
+    for (const auto& [i, slot] : p.lent) rt_.host_res[(size_t) i] = slot;   // (only now every slot holds its expert)
     p.lent.clear();
     p.lent_chunk = 0;
     return true;
@@ -542,8 +542,9 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             // only this participant's loan goes back: `refill` would return the other participants'
             // loans too, and their buffers are still laid out in their caches - marking those slots
             // resident again would hand the next window a prompt buffer in place of an expert
-            if (!refill_one(p, e)) return false;
-            for (const auto& t : again) p.lent.emplace_back(t);
+            const bool back = refill_one(p, e);
+            for (const auto& t : again) p.lent.emplace_back(t);   // (after a failure too: they are out as well)
+            if (!back) return false;
         }
         const basalt::core::OnDevice on(p.dev);
         if (beside_ && &p == &rt_.pf_parts[0] && p.lent.empty()) {

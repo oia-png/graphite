@@ -66,14 +66,14 @@ bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt --gpu 0,1 -
 
 - **Start:** experts are dealt out in routing order and loaded once per start, the same way on one card and two. A peer card
   ([cards](#cards)) holds experts nowhere else has. When RAM cannot take the rest, the main
-  card holds the most routed ones too (homes, sized to stay through a prompt at the full context); then RAM, most routed first; the
-  rest are read from the pack by the CPU. When RAM takes them all, the main card's slots copy the RAM tier's head instead. Either way
-  the main card fills the rest of its memory with copies, down to what a short prompt needs. The start line
-  `expert homes of 384 per layer: ...` gives the split.
+  card takes the most routed ones and RAM the next, and the others stay in the pack (*Experts in the file*, below); where the
+  pack is mapped, those of the main card are homes, sized to stay through a prompt at the full context. When RAM takes them all, the
+  main card's slots copy the RAM tier's head instead. Either way the main card fills the rest of its memory with copies, down to
+  what a short prompt needs. The start line `expert homes of 384 per layer: ...` gives the split.
 - **RAM:** the checkpoint blocks (`--prompt-cache` + 1 per slot, about 3 MB each) are allocated page-locked at start, with a
   spare VRAM buffer of the same size, before the RAM tier is sized. The prompt path's host buffers are allocated at
   start, before the RAM tier: the pinned ring of file
-  reads (only when experts may stay in the file, at most 240 experts), the staging of a short read, a peer card's prompt
+  reads (only when experts stay in a mapped pack, at most 240 experts), the staging of a short read, a peer card's prompt
   rows, and a chunk's Engram reads. A picture's decoded pixels and patch rows are ordinary memory that grows while a request's pictures are read and
   is freed after them (the largest picture takes a few hundred MiB); with `--vision dynamic` nothing is held for pictures at rest, so the RAM tier,
   the homes and the copies are planned exactly as with `--vision off`. The tier then leaves `--ram-reserve-mib` free beside the driver's tracking of its
@@ -81,15 +81,23 @@ bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt --gpu 0,1 -
   before it planned, so the two share one machine's RAM: the second sizes itself against what is left, and what still
   falls short goes to the file. N places short puts N experts of every layer in the file, with a warning naming
   the RAM to free.
-- **Engram table:** read by row from the pack by default (`--ple-io direct`), so it takes no RAM of its own; `--ple-io ram`
+- **Engram table:** read by row from the pack by default (`--ple-io direct`), so it takes no RAM of its own (around the OS file
+  cache where the experts are read so); `--ple-io ram`
   reserves its RAM before the expert tier is sized, then stages the table sequentially into 2 MiB-aligned anonymous memory
   (hugetlb / transparent huge pages via `MADV_HUGEPAGE`, reading unbuffered where supported) and locks it in RAM once the
   experts load, falling back to a read-only file mapping if anonymous allocation fails.
-- **Slots follow routing:** an expert that keeps missing takes the slot used longest ago, on either card.
-- **Experts in the file:** with experts left in the file, the RAM tier is also a cache of it. A decode step that routes to a file
-  expert reads it whole into the place of the layer's pinned expert used longest ago, around the OS file cache, while the CPU
-  computes the experts already in RAM; the CPU then computes the ones read. A pinned expert the CPU keeps computing takes a VRAM
-  slot. `TIER final: N experts read into the RAM tier` counts the reads at exit.
+- **Slots follow routing:** an expert that keeps missing takes the slot of the one looked up least lately, if it was looked
+  up clearly more itself; on a second card, the slot used longest ago.
+- **Experts in the file:** with experts left in the file, the RAM tier is also a cache of it, one pool of places for all layers
+  ([how](../design/expert-executor.md)). A decode step that routes to file experts reads them whole into the places of experts
+  used longest ago, around the OS file cache, while the CPU computes the experts already in RAM; the CPU then computes the ones
+  read. On one card an expert the router almost chose counts as used a little while ago. A RAM expert the CPU keeps computing
+  takes a VRAM slot. A prompt reads each file expert it needs once a chunk, around the cache too, straight to the card's staging:
+  the experts in RAM stay. Nothing maps the pack then or keeps it open through the cache, and no other program should: on Windows
+  an open copy slows every read. When other programs need RAM, the tier gives back places that the driver has not pinned and takes
+  them again once there is room. Beside a peer card's homes, or with a `--resident-budget-gib` that leaves the OS file cache room
+  for the rest, the pack is mapped instead; the start's `file experts:` line says which, and why. `TIER final: N experts read into
+  the RAM tier` counts the reads at exit.
 - **Context:** `--max-context` from 1,024 up to the pack's 1,048,576, default 8,192. Caches grow with position (a short chat maps
   a few MiB, a 1M context about 0.97 GiB) into the memory the tier leaves free. A value past the maximum, or whose caches need more
   than half the free memory, is refused; a quarter or more gives a warning.
@@ -132,7 +140,8 @@ modes it runs.
 - Chunks are 16,384 tokens, halved down to 256 to fit memory.
 - A read of more than 2,048 tokens gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
   a main card without homes gives back all its slots. Afterwards the same number of slots reopens, empty, and refills from routing
-  order; if the card can no longer hold them, that is an error, not a smaller tier.
+  order; if the card can no longer hold them, that is an error, not a smaller tier. While the pack is read around the file cache,
+  the experts that leave the card take RAM places meanwhile and are on it again afterwards.
 - With a peer card, each layer of a chunk splits its experts: the card holding that layer computes its own and a share of the
   RAM ones, read over its own PCIe link, while the main card computes the rest; the share is priced from each card's link and SM
   clock. Each peer card's prompt buffers come out of its own memory before its slots are sized.

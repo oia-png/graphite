@@ -151,6 +151,7 @@ int GlmSession::window_cap() {
         }
         core::ExpertTier* t = model_.tier();
         if (!t) return 0;
+        if (forward_ && forward_->prompt_moe()) forward_->prompt_moe()->close_sweep();   // it reads the copies a loan moves
         const uint64_t need = own + one + prefillp::kMargin > free_bytes ? own + one + prefillp::kMargin - free_bytes : 1;
         lent_ = true;
         if (!t->partial_lend()) {
@@ -481,6 +482,19 @@ size_t GlmSession::cells_bytes(int64_t positions) const {
 
 int64_t GlmSession::disk_row_cells() const { return std::max(1, caches_.dims().kpool); }
 
+int64_t GlmSession::follow_ram() {
+    int64_t gone = -1;
+    for (core::ExpertTier* t : {model_.tier(), model_.draft_tier()})
+        if (const int64_t n = t ? t->follow_ram() : -1; n >= 0) gone = std::max<int64_t>(gone, 0) + n;
+    return gone;
+}
+
+model::Result GlmSession::decode_kept(model::ModelSession* const* sessions, const int* kept, int n) {
+    for (int i = 0; i < n; ++i)
+        if (sessions[i] == this && forward_) forward_->kept(kept[i]);
+    return {model::Status::Ok, ""};
+}
+
 model::Result GlmSession::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     const CacheDims& d = caches_.dims();
     if (positions < 0 || (uint64_t) positions > context_) return {model::Status::Error, "glm5next: positions past the context"};
@@ -583,9 +597,17 @@ model::Result GlmSession::prefill_chunk(const model::PrefillRequest& r) {
         // a new conversation may change the topic: the counts that pick the card's victims start again
         if (core::ExpertTier* t = model_.tier()) t->forget_use();
     }
+    // A pass whose experts come off the drive takes seconds, so a stop ends it at its next layer rather than behind it.
+    struct StopScope {
+        GlmForward* f;
+        ~StopScope() { f->stop_on(nullptr); }
+    } stop_scope{f};
+    const core::ExpertTier* const tier = model_.tier();
+    f->stop_on(r.stop && tier && tier->visit_reads() ? &r.stop : nullptr);
     for (int done = 0; done < r.n_tokens; done += cap) {
         const int piece = std::min(cap, r.n_tokens - done);
         if (!f->run(0, r.tokens + done, piece, r.pos + done, err)) return {model::Status::Error, err};
+        if (f->stopped()) return {model::Status::Ok, ""};
         if (r.progress) r.progress(done + piece);
         // The read ends here and cannot be continued, which is all `stop` asks of a model that finishes a window.
         if (r.stop && r.stop()) return {model::Status::Ok, ""};
@@ -595,7 +617,11 @@ model::Result GlmSession::prefill_chunk(const model::PrefillRequest& r) {
 
 void GlmSession::open_ring(GlmForward* f, int total) {
     PromptMoe* pm = f->prompt_moe();
-    if (!pm || pm->ring_on() || total < kRingTokens) return;
+    if (!pm || pm->ring_on() || pm->sweep_on()) return;
+    // A chunk's sweep takes about as long however many rows it serves, so a short prompt too wants to be one chunk.
+    const bool swept = pm->swept();
+    const int least = swept ? kExpertRows + 1 : kRingTokens;
+    if (total < least) return;
     // The ring and the chunk the prompt wants beside it, out of the tier's copies where the card has not that much free:
     // the copies come back when the prompt ends. A tier that cannot lend part of its arena keeps it, and the chunks
     // stage their experts per launch.
@@ -605,8 +631,9 @@ void GlmSession::open_ring(GlmForward* f, int total) {
     core::ExpertTier* t = model_.tier();
     if (t && t->partial_lend()) {
         // the longest chunk the prompt can use whose room the tier can give, halving down to the ring's shortest
-        for (int want = std::min(total, prefillp::kMaxChunk); want >= kRingTokens; want /= 2) {
-            const uint64_t need = pm->ring_bytes() + window_cost(g, context_, want) + own + prefillp::kMargin;
+        const uint64_t ring = swept ? 0 : pm->ring_bytes();
+        for (int want = std::min(total, prefillp::kMaxChunk); want >= least; want /= 2) {
+            const uint64_t need = ring + window_cost(g, context_, want) + own + prefillp::kMargin;
             const int64_t had = t->slots();
             if (t->lend(need > scratch ? need - scratch : 0)) {
                 lent_ = lent_ || t->slots() < had;
@@ -614,13 +641,16 @@ void GlmSession::open_ring(GlmForward* f, int total) {
             }
         }
     }
-    if (!pm->open_ring())
+    if (!swept && !pm->open_ring())
         basalt::log::info("basalt glm5next session", "no room for the expert ring (%.2f GiB): the prompt stages its experts per launch",
                           pm->ring_bytes() / 1073741824.0);
 }
 
 void GlmSession::end_prompt() {
-    if (forward_ && forward_->prompt_moe()) forward_->prompt_moe()->close_ring();
+    if (forward_ && forward_->prompt_moe()) {
+        forward_->prompt_moe()->close_ring();
+        forward_->prompt_moe()->close_sweep();
+    }
     if (forward_) forward_->release_wide_window();
     core::ExpertTier* t = model_.tier();
     if (!t) return;

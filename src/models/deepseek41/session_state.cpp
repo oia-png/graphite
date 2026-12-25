@@ -50,7 +50,7 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     } else {
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
-            if (!t[c]->reclaim(e)) return {model::Status::Error, e};
+            if (!t[c]->reclaim(e, /*restore=*/t[c]->visit_reads())) return {model::Status::Error, e};
         }
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
@@ -208,9 +208,24 @@ void Session::kv_room_take() {
         core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
         if (!t || t->closed_wanted(0) == 0) continue;
         cudaDeviceSynchronize();
-        if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+        if (!t->reclaim(e, /*restore=*/t->visit_reads()))
+            basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         t->grow();
     }
+}
+
+// The RAM places of the experts the lookups read (core::ExpertTier::follow_ram). A read in chunks looks at each chunk's
+// start itself (settle_tier): nothing moves inside one.
+int64_t Session::follow_ram() {
+    if (in_prompt_) return 0;
+    int64_t gave = -1;
+    const std::array<core::ExpertTier*, 2> tier = tiers();
+    for (int c = 0; c < nc_; ++c) {
+        if (tier[(size_t) c] == nullptr) continue;
+        core::OnDevice here(cs_[(size_t) c].dev);
+        if (const int64_t n = tier[(size_t) c]->follow_ram(); n >= 0) gave = std::max<int64_t>(gave, 0) + n;
+    }
+    return gave;
 }
 
 std::vector<Session::CardKv> Session::kv_by_card() const {

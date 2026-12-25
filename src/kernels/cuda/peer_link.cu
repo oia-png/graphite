@@ -1,6 +1,6 @@
-// src/models/mistral5/kernels/peer.cu - the exchange between the main card and a second card (kernels.hpp, PeerLink and
+// src/kernels/cuda/peer_link.cu - the exchange between the main card and a second card (kernels/moe_bell.hpp, PeerLink and
 // PeerChain). The second card runs these too, so the file is compiled for the older architectures a peer build covers.
-#include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/kernels/moe_bell.hpp"
 
 #include "peer_flags.cuh"
 
@@ -9,14 +9,14 @@
 #include <stdexcept>
 #include <string>
 
-namespace basalt::models::mistral5 {
+namespace basalt::kernels {
 namespace {
 
 constexpr int kRingThreads = 256;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
+        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 // The main card's send of a layer to the peer: ids and rows into its memory, then (the last block) the count and the flag.
@@ -68,7 +68,7 @@ __global__ void peer_done_kernel(PeerChain c) {
 void peer_send(const PeerLink& link, const int32_t* ids, const float* x, int rows, int k, int width, void* stream) {
     if (rows <= 0) return;
     if (rows > kPeerRows || rows * k > kPeerPairs || width % 4 != 0 || (uintptr_t) x % 16 != 0)
-        throw std::runtime_error("mistral5 peer_send: rows, pairs or width");
+        throw std::runtime_error("peer_send: rows, pairs or width");
     peer_send_kernel<<<rows > 8 ? 16 : 4, kRingThreads, 0, (cudaStream_t) stream>>>(link, ids, reinterpret_cast<const float4*>(x), rows * k,
                                                                     rows * width / 4);
     check("peer_send");
@@ -90,10 +90,10 @@ void peer_return(const PeerChain& c, const float* out, float* rows, size_t bytes
     if (c.live) {
         (void) to, (void) from;   // unified addressing: the pointers say which cards
         if (const cudaError_t e = cudaMemcpyAsync(rows, out, bytes, cudaMemcpyDeviceToDevice, (cudaStream_t) stream); e != cudaSuccess)
-            throw std::runtime_error(std::string("mistral5 peer_return: ") + cudaGetErrorString(e));
+            throw std::runtime_error(std::string("peer_return: ") + cudaGetErrorString(e));
     }
     peer_done_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(c);
     check("peer_done");
 }
 
-}  // namespace basalt::models::mistral5
+}  // namespace basalt::kernels

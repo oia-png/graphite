@@ -30,6 +30,9 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   is held: the PLE rows at the largest chunk, a split's hand-offs, and the peer's prompt layers' weights, hand-offs and staging.
   Each buffer takes its held RAM when it is made; what none takes goes back before the top-up. The copy then leaves
   `--ram-reserve-mib` free beside the driver's page tracking (`RAM floor X GiB of N GiB free` when experts stay on the SSD).
+  On one card, when more experts are left than fit, there is no fixed copy: that RAM (or `--resident-budget-gib` of it) is
+  places that keep whichever experts are in use, and the engine reads the others from the SSD itself
+  ([the expert executor](../design/expert-executor.md)).
   The start's pass fills the main card first; the copy takes its RAM as the pass reads into it and is page-locked once read.
 - **Cards:** `gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)); one card is the default, and the
   start warns when `gpu` is unset and more are visible.

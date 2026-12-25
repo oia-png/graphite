@@ -204,7 +204,8 @@ void Session::images_done() {
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) {
-            if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+            if (!t->reclaim(e, /*restore=*/t->visit_reads()))
+                basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
             t->grow_start();
         }
     }
@@ -360,7 +361,8 @@ model::Result Session::prompt_failed(const std::string& err, model::Status statu
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
         if (!t) continue;
-        if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+        if (!t->reclaim(e, /*restore=*/t->visit_reads()))
+            basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         t->grow_start();
     }
     for (int c = 0; c < nc_; ++c) {
@@ -389,11 +391,16 @@ void Session::open_prompt_path(int n_tokens) {
     }
 }
 
+// A chunk stages the experts from where they stand, so none moves inside one: the reads and copies under way land here, and
+// the RAM places follow what other programs leave (the lookups do that as they go, and a chunk makes none).
 void Session::settle_tier() {
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
-        if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(e)) t->settle();
+        if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(e)) {
+            t->settle();
+            (void) t->follow_ram();
+        }
     }
 }
 
@@ -435,7 +442,8 @@ void Session::close_prompt_path(bool reset_prompt) {
         core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
         if (!tc) continue;
         tc->release_peer_reduce();
-        if (!tc->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+        if (!tc->reclaim(e, /*restore=*/tc->visit_reads()))
+            basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         tc->grow_start();
     }
     for (int c = 0; c < nc_; ++c) {

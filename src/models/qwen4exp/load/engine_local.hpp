@@ -20,6 +20,7 @@
 #include <cuda_runtime.h>
 
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/file_places.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
@@ -29,6 +30,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/core/staged_copy.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/weights.hpp"
@@ -46,6 +48,17 @@ struct SplitPart {
     int64_t chunk = 0, head = 0;
     std::string why;
 };
+
+/// The experts neither the card nor the RAM copy holds get their RAM places, where resident_load planned them, now that
+/// everything else has its memory: `rank` names the most used first, `host_res` those the card holds. The n-gram rows of the
+/// same file are read around the file cache with them. False when those cannot be read any more; without room for the
+/// places the file's mapping serves on.
+bool open_file_places(basalt::core::FileExpertSource& src, basalt::kernels::PleTable& rows,
+                      const std::vector<std::pair<int32_t, int32_t>>& rank, const std::vector<int32_t>& host_res,
+                      int64_t n_expert, std::string& err);
+/// The RAM the places may take of `free` bytes, beside a fixed copy of `copied` bytes that is already out of them:
+/// --exp places-gib=N bounds the copy and the places together.
+uint64_t file_places_room(uint64_t free, uint64_t copied = 0);
 
 /// The largest multiple of 256 in [0, ceiling] that `ok` accepts.  `ok` is monotone: false once too large.
 template <class Ok>

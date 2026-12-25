@@ -280,11 +280,13 @@ struct ElasticRam {
     static constexpr int64_t kSettleMs = 300;          ///< after a step, until the guard's readings show it
     int64_t next_ms = 0;
     int64_t room_ms = -1;   ///< since when there has been room, -1 when there is none
+    /// Whether a reading asks for parts back.
+    static bool due(uint64_t avail, uint64_t floor) { return avail != 0 && floor != 0 && avail < floor + kGive; }
     /// The bytes to give back (negative) or that may be taken again (positive) at a reading of `avail` (0 = unknown)
     /// against `floor`, `promised` of them already open and not filled yet; `now_ms` on any steady clock.
     int64_t step(uint64_t avail, uint64_t floor, uint64_t promised, int64_t now_ms) {
         if (avail == 0 || floor == 0 || now_ms < next_ms) return 0;
-        if (avail < floor + kGive) {
+        if (due(avail, floor)) {
             room_ms = -1;
             next_ms = now_ms + kSettleMs;
             return -(int64_t) (floor + kKeep - avail);

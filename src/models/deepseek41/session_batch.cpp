@@ -197,11 +197,7 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
     fused_ = true;
     staged_ = false;
     const int from = take_row0(tokens[0], pos) ? 1 : 0;
-    for (int t = from; t < T; ++t) {
-        float* row = h_emb_ + (size_t) t * n;
-        std::string e;
-        if (!m_.embedding_row(tokens[t], row, e)) return fail(e);
-    }
+    if (std::string e; !m_.embedding_rows(tokens + from, T - from, h_emb_ + (size_t) from * n, n, e)) return fail(e);
     hist_.resize((size_t) pos);
     hist_.insert(hist_.end(), tokens, tokens + T);
     kv_valid_ = (int64_t) hist_.size();
@@ -324,7 +320,9 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             ra.held = lossy_->held_tabs(il);
             ra.prior = lossy_->route_prior();
         }
-        router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
+        float* const near = lossy_ ? nullptr : m_.shared_tier(card_).near.logits(il - m_.tier_lo(card_), R);
+        router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), R, ra, near ? near : rlogits_, ids_, rw_,
+               st);
         if (lossy_ && lossy_->route_tail_skip() > 0)
             kernels::route_tail_skip(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
                                      lossy_->route_counts(), st);
@@ -390,7 +388,9 @@ bool Session::batch_layers(const model::BatchView& v) {
     const size_t n = (size_t) g_.n_embd;
     const int R = v.w.rows;
     set_card(0);
+    begin_uses(R, &v);
     if (!batch_layers_range(v, 0, g_.n_layers, /*allow_cross_stage=*/true)) return false;
+    queue_near(R);
     void* st = stream_;
     hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
     hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);

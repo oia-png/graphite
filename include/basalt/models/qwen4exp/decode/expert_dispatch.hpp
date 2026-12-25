@@ -10,6 +10,17 @@ namespace basalt::core {
 
 class PeerExperts;
 
+/// A layer's distinct experts that only the pack holds and the host computes, while the layer's visit reads them
+/// (ExpertSource::file_places).
+struct FileVisit {
+    std::vector<int32_t> want;           ///< the experts
+    std::vector<const uint8_t*> host;    ///< [want] where the expert lies or is read to; null: no place was left for it
+    std::vector<uint8_t> landed;         ///< [want] it lies there whole
+    std::vector<uint8_t> done;           ///< [want] its rows are computed
+    std::vector<int16_t> of;             ///< [expert] its index in `want`, -1
+    std::vector<int32_t> card;           ///< the layer's experts that only a card holds, each once
+};
+
 /// The adapter's own state.  One per session, reused every layer so the token path allocates nothing.
 struct ExpertDispatch {
     basalt::kernels::cpu::ExpertPool* pool = nullptr;
@@ -105,6 +116,7 @@ struct ExpertDispatch {
     std::vector<uint8_t> nact_multi;
     std::vector<basalt::kernels::cpu::ExpertJobMulti> jobs_multi;
     std::vector<int16_t> job_of;
+    FileVisit file;
     /// The verify window's GPU plan (VRAM hits + the PCIe share of the misses); `pcie_num`/256 of each layer's distinct
     /// missed experts (the last ones in routing order) are read by the GPU over PCIe.
     GpuPlanSink* plan = nullptr;
@@ -119,6 +131,7 @@ struct ExpertDispatch {
     /// (the PCIe share, kind 1) or on another GPU (kind 2).  In neither cache_hits nor cache_refused.
     int64_t offload_entries = 0;
     double ms_plan = 0, ms_actq = 0, ms_jobs = 0, ms_run = 0;   ///< verify-window dispatch sections
+    double ms_read_wait = 0;       ///< ... and what of ms_run the host only waited for file experts
     /// Decayed routing counts per (layer, expert) during decode (sized by the caller; empty = off), which the driver
     /// uses to swap the most-routed missing experts into the VRAM tier between rounds.
     std::vector<float> usage;

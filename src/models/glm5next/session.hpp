@@ -88,6 +88,10 @@ public:
     /// A read of a few thousand tokens streams every expert over the bus, as on deepseek41, so a conversation that long
     /// is worth keeping on disk.
     int64_t disk_min_tokens() const override { return 2048; }
+    /// Between requests the RAM places of the file's experts follow what other programs leave; -1 when none do.
+    int64_t follow_ram() override;
+    /// Where the tier's lookups read the file, only the rows a window keeps earn their experts a RAM place.
+    model::Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
 
 private:
     /// How many tokens a window can carry in the device memory free right now: the plan's chunk for that much memory,
@@ -98,6 +102,7 @@ private:
     /// message. Ok otherwise, including when the free-memory query itself fails.
     model::Result check_fits(int n_tokens);
     /// A prompt of `total` tokens opens the prompt path's expert ring, the room for it and its chunk lent from the tier.
+    /// Where the prompt's experts are swept there is no ring, and the room lent is the chunk's alone.
     void open_ring(GlmForward* f, int total);
     static constexpr int kRingTokens = 1024;   ///< the shortest prompt that reads its experts through the ring
 

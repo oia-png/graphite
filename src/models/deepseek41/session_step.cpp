@@ -175,11 +175,14 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
     ops_->stage_rows(T, normed_, row_st_);
     DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
-    router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
+    // a window's scores stay until its end where near misses count, the same place at every launch of a captured head
+    float* const near = lossy_ ? nullptr : m_.shared_tier(card_).near.logits(il - m_.tier_lo(card_), T);
+    float* const scores = near ? near : rlogits_;
+    router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, scores, ids_, rw_, st);
     if (lossy_ && lossy_->route_tail_skip() > 0)
         kernels::route_tail_skip(ids_, rw_, ra.held, T * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
                                  lossy_->route_counts(), st);
-    dump("ffn_moe_logits", il, pos, rlogits_, (size_t) g_.n_expert * sizeof(float));
+    dump("ffn_moe_logits", il, pos, scores, (size_t) g_.n_expert * sizeof(float));
     dump("ffn_moe_topk", il, pos, ids_, (size_t) g_.n_used * sizeof(int32_t));
     dump("ffn_moe_weights_scaled", il, pos, rw_, (size_t) g_.n_used * sizeof(float));
     DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
@@ -230,6 +233,7 @@ bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, cons
 
 bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err) {
     err_.clear();
+    begin_uses(T);
     bool ok = flush_features(pos, err_) && step_impl(tokens, T, pos, want_out, next, logits_out);
     if (ok && drafter_) {
         feat_pos0_ = pos;
@@ -315,11 +319,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     fused_ = graphs;
 
     // Upload 1x embeddings to cur_; layer 0 broadcasts cur_ -> x_ (four streams) on device in parallel with rms_norm.
-    for (int t = from; t < T; ++t) {
-        float* row = h_emb_ + (size_t) t * n;
-        std::string e;
-        if (!m_.embedding_row(tokens[t], row, e)) return fail(e);
-    }
+    if (std::string e; !m_.embedding_rows(tokens + from, T - from, h_emb_ + (size_t) from * n, n, e)) return fail(e);
     DS_CUDA(cudaMemcpyAsync(cur_, h_emb_, n * T * sizeof(float), cudaMemcpyHostToDevice, stream_));
     if (need_x0()) broadcast_streams(cur_, x_, T, (int) n, stream_);
     hist_.resize((size_t) pos);   // a position before the end drops the rejected rows of a window
@@ -475,6 +475,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         for (int c = 0; c < nc_; ++c) DS_CUDA(core::window_sync::host_sync(stream_on(c)));
         return true;
     }
+
+    queue_near(T);
 
     // head: collapse with the last FFN's pre-mix, norm, Q6_K output matrix
     hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, T, (int) n, cur_, st);

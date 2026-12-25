@@ -16,7 +16,7 @@ endif()
 # Defined in cmake/platform.cmake, included above with `warnings`.
 
 # ---- core (GPU runtime) ---------------------------------------------
-add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/kv_reservoir.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/token_table.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
+add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/kv_reservoir.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/file_places.cpp src/core/token_table.cpp src/core/table_rows.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
                              src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
@@ -92,7 +92,7 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/prefill/mmq/instances/mmq_nvfp4.cu   # NVFP4 experts on the peer (integer per-16-scale dot, no FP4 tensor cores)
     src/kernels/cuda/iq_kernels.cu
     src/kernels/cuda/expert_plan.cu
-    src/models/mistral5/kernels/peer.cu   # a decode window's exchange with a second card, whose chain runs these
+    src/kernels/cuda/peer_link.cu   # a decode window's exchange with a second card, whose chain runs these
     src/kernels/cuda/exl3_kernels.cu
     src/kernels/cuda/quantize_act.cu
     src/kernels/cuda/wait_abort.cu
@@ -110,6 +110,8 @@ endif()
 add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/tile_gemm.cu src/kernels/tile_format.cpp
                         src/kernels/cuda/expert_plan.cu
+                        src/kernels/cuda/moe_bell.cu
+                        src/kernels/cuda/peer_link.cu
                         src/kernels/cuda/sampler.cu
                         src/kernels/cuda/logprobs.cu
                         src/kernels/cuda/elementwise.cu
@@ -122,6 +124,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/kvtc.cu
                         src/kernels/cuda/kvtc_attn.cu
                         src/kernels/cuda/kvtc_union.cu
+                        src/kernels/cuda/mxfp4_units_rows.cu
                         src/kernels/cuda/native_mmvq_mx.cu
                         src/kernels/cuda/native_mmvq_wide_q80.cu
                         src/kernels/cuda/native_mmvq_wide_kquant.cu
@@ -241,12 +244,14 @@ endif()
 # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
 # about arithmetic, and this one knows the ORDER the arithmetic happens in.
 # ---- tiers: the storage and transfer tier shared by the models (VRAM slots, RAM and file source, peer card) ----
-add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_source_complement.cpp src/core/expert_source_homes.cpp src/core/arena_expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/peer_experts_run.cpp src/core/conversation_store.cpp src/core/conversation_store_format.cpp src/core/conversation_store_load.cpp src/core/conversation_store_write.cpp src/core/conversation_memory.cpp)
+add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_source_complement.cpp src/core/expert_source_homes.cpp src/core/expert_source_places.cpp src/core/arena_expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/peer_experts_run.cpp src/core/conversation_store.cpp src/core/conversation_store_format.cpp src/core/conversation_store_load.cpp src/core/conversation_store_write.cpp src/core/conversation_memory.cpp)
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
 add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_lookup.cpp src/core/expert_tier_plan.cpp
-  src/core/expert_tier_ram.cpp src/core/expert_tier_units.cpp src/core/expert_sweep.cpp src/core/tier_reports.cpp src/core/expert_fingerprint.cpp)
+  src/core/expert_tier_ram.cpp src/core/expert_tier_units.cpp src/core/expert_sweep.cpp src/core/tier_reports.cpp src/core/expert_fingerprint.cpp
+  src/core/tier_experts.cpp src/core/tier_experts_host.cpp src/core/tier_experts_bus.cpp src/core/peer_direct.cpp
+  src/core/near_misses.cpp src/core/window_uses.cpp)
 target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)
@@ -405,6 +410,7 @@ if(BUILD_TESTING)
   set_tests_properties(prompt_split_state_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the .basalt reader: table, meta JSON, the GGUF view of the source tensors, the layout text, the hc8 table
   add_executable(model_file_test tests/core/model_file_test.cpp)
+  target_include_directories(model_file_test PRIVATE tests)
   target_link_libraries(model_file_test PRIVATE model_qwen4exp_engine)
   basalt_embed_manifest(model_file_test)
   basalt_cpu_test(NAME model_file_test COMMAND model_file_test)
@@ -439,6 +445,12 @@ if(BUILD_TESTING)
   basalt_embed_manifest(file_expert_homes_test)
   basalt_gpu_test(NAME file_expert_homes_test COMMAND file_expert_homes_test)
   set_tests_properties(file_expert_homes_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # the experts no tier holds, read by the source itself: bytes, card copies and windows as over the mapping
+  add_executable(file_expert_places_test tests/core/file_expert_places_test.cpp)
+  target_link_libraries(file_expert_places_test PRIVATE model_qwen4exp_engine)
+  basalt_embed_manifest(file_expert_places_test)
+  basalt_gpu_test(NAME file_expert_places_test COMMAND file_expert_places_test)
+  set_tests_properties(file_expert_places_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   add_executable(file_expert_repin_test tests/core/file_expert_repin_test.cpp)
   target_link_libraries(file_expert_repin_test PRIVATE model_qwen4exp_engine)
   basalt_embed_manifest(file_expert_repin_test)

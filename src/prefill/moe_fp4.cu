@@ -54,7 +54,8 @@ void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_o
 }
 
 void rebase(const int32_t* bounds, int n, int32_t* out, void* stream) {
-    rebase_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(bounds, n, out);
+    if (n < 0 || n > 1023) { basalt::log::error("basalt", "prefill fp4: %d experts to rebase", n); core::end_engine(1); }
+    rebase_kernel<<<1, (n + 32) / 32 * 32, 0, (cudaStream_t) stream>>>(bounds, n, out);   // a thread an entry, n + 1 of them
     ck(cudaGetLastError(), "rebase");
 }
 

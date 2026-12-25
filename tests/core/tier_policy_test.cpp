@@ -940,6 +940,48 @@ int main() {
     CHECK(slot_state_room(200, 64, true) == 12800);
     CHECK(slot_state_room(200, 0, true) == 200);
 
+    // what its uses are worth to an expert's place (two layers a token): one doubling of the use count counts as `keep`
+    // tokens, the count halves every half life, and a place never ages by a use
+    {
+        constexpr int kKeep = 32, kTicks = 2;
+        UseWorth w;
+        w.open(4, kKeep, kTicks);
+        CHECK(w.counts());
+        CHECK(w.age(0, 7) == 7);   // no use yet: its last one alone
+        w.use(0, 100);
+        CHECK(w.age(0, 100) == 100);
+        w.use(0, 100);             // twice at once: one doubling
+        CHECK(w.age(0, 100) == 100 + kKeep * kTicks);
+        const UseWorth::Mark two = w.mark(0);
+        w.use(0, 100);
+        w.use(0, 100);
+        CHECK(w.age(0, 100) == 100 + 2 * kKeep * kTicks);
+        w.restore(0, two);         // two uses taken back
+        CHECK(w.mark(0) == two && w.age(0, 100) == 100 + kKeep * kTicks);
+        uint64_t last = w.age(0, 100);
+        for (uint64_t t = 101; t < 100 + 40 * kKeepHalfLife * kTicks; t = t * 9 / 8) {
+            w.use(0, t);
+            CHECK(w.age(0, t) >= last && w.age(0, t) >= t);
+            last = w.age(0, t);
+        }
+        // eight uses long ago are worth nothing after eight half lives: the expert used once since outlives this one
+        for (int i = 0; i < 8; ++i) w.use(1, 100);
+        const uint64_t then = 100 + 8 * kKeepHalfLife * kTicks;
+        w.use(2, then);
+        CHECK(w.age(1, 100) < w.age(2, then));
+        w.near_miss(1, then + 5, then + 6);   // ... and nearly chosen it counts as used then
+        CHECK(w.age(1, 100) == then + 5);
+        w.near_miss(1, then, then + 6);       // (an older one changes nothing)
+        CHECK(w.age(1, 100) == then + 5);
+
+        UseWorth off;              // nothing kept: the last use, or a near miss later than that
+        off.open(2, 0, kTicks);
+        off.use(0, 50);
+        CHECK(!off.counts() && off.age(0, 50) == 50 && off.mark(0) == UseWorth::Mark{});
+        off.near_miss(0, 60, 61);
+        CHECK(off.age(0, 50) == 60 && off.age(0, 70) == 70 && off.age(1, 3) == 3);
+    }
+
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");
     return 0;

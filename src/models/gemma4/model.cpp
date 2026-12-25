@@ -1,6 +1,8 @@
 // src/models/gemma4/model.cpp - loads a Gemma 4 pack: the dense weights to the main card, the embedding to mapped host
 // memory, the context sized from what they leave, then the routed experts to core::ExpertTier, which keeps on the card as
-// many as the rest of it holds and the others in RAM.
+// many as the rest of it holds and the others in RAM. Where RAM does not hold those either, the card keeps copies, the
+// layers' visits read the experts left in the file (ExpertTierSpec::read_file_experts), and the embedding's rows come from
+// the pack as the windows name them.
 #include "models/gemma4/model.hpp"
 
 #include "models/gemma4/experts.hpp"
@@ -12,14 +14,18 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/core/tier_policy.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -45,6 +51,70 @@ constexpr uint64_t kSessionFixed = 96 * kMiB;
 constexpr uint64_t kCardSpare = (uint64_t) models::kGemma4Reserve.mib * kMiB;   // the default reserve
 // with the KV pool: what a session keeps beside the pool (the drafter's chain buffers, the sampling buffers)
 constexpr uint64_t kSessionOwn = 16 * kMiB;
+// the token embedding's rows kept in RAM where its other rows stay in the file (--exp word-rows)
+constexpr int kWordRows = 16384;
+
+// The room of the tier's slots: one in every layer, and the largest (256-byte aligned, as the tier lays them out); `blobs`:
+// an expert of every layer in RAM.
+struct ExpertRoom {
+    uint64_t one_each = 0, slot = 0, blobs = 0;
+};
+
+ExpertRoom expert_room(const Pack& pack) {
+    ExpertRoom r;
+    for (const ExpertLayer& el : pack.experts) {
+        const uint64_t slot = (el.blob_bytes + 255) / 256 * 256;
+        r.one_each += slot;
+        r.slot = std::max(r.slot, slot);
+        r.blobs += el.blob_bytes;
+    }
+    return r;
+}
+
+// Where the tier will put a layer's experts: `homes` on the card for good, or none and `copies` of the ones in use, and
+// `ram` in RAM. `reads`: some stay in the file for the visits to read, beside a card of copies (ExpertTier::visit_reads).
+struct Placement {
+    int64_t homes = 0, copies = 0, ram = 0;
+    int64_t most = 0;   // the card's at most: an exact --expert-cache or the diagnostic's slots cap them
+    bool reads = false;
+};
+
+// The tier's own sums (ExpertTier::open), for the token embedding, which comes before it, and for the dry run: `free_b` the
+// card's free memory, `need` of it the context's, `pinned` the page-locked bytes that take RAM before the tier does.
+Placement place_experts(const Pack& pack, const model::LoadRequest& req, uint64_t free_b, uint64_t need, uint64_t pinned) {
+    const Geometry& g = pack.geo;
+    const ExpertRoom room = expert_room(pack);
+    Placement p;
+    p.most = g.n_expert;
+    if (req.expert_cache > 0) p.most = std::min<int64_t>(p.most, req.expert_cache / g.n_layers);
+    if (req.diag_tier_vram >= 0) p.most = std::min<int64_t>(p.most, req.diag_tier_vram);
+    p.homes = std::min(p.most, core::policy::homes_beside(free_b, need, room.one_each, 2 * room.slot, g.n_expert));
+    p.copies = core::policy::slots_beside(free_b, need + PromptPath::sweep_bytes(room.slot), room.one_each, p.most);
+    bool known = false;
+    uint64_t ram = platform::ram_budget(&known);   // (above the reserve)
+    ram -= std::min(ram, pinned);
+    const uint64_t places = core::ram_tier_room(ram, 0, true) / room.blobs;
+    p.ram = g.n_expert;
+    if (known) p.ram = (int64_t) std::min<uint64_t>(places > 0 ? places - 1 : 0, (uint64_t) p.ram);   // (a spare a layer)
+    if (req.resident_budget > 0) p.ram = (int64_t) std::min<uint64_t>(req.resident_budget / room.blobs, (uint64_t) p.ram);
+    if (req.diag_tier_ram >= 0) p.ram = std::min(req.diag_tier_ram, g.n_expert);
+    // (a given budget that leaves the file cache room for half of the rest: the pack stays mapped)
+    const bool cached = req.resident_budget > 0 &&
+                        platform::file_cache_keeps(ram + platform::ram_reserve(), (uint64_t) (p.ram + 1) * room.blobs,
+                                                   (uint64_t) (g.n_expert - p.ram) * room.blobs / 2);
+    p.reads = p.homes + p.ram < g.n_expert && p.ram > 0 && p.copies >= g.n_used && !cached &&
+              core::exp_flag("file-path", 1) > 0 && core::exp_flag("file-homes") == 0 &&
+              !(p.homes > 0 && core::current_device_unified_memory());   // (such a card keeps its homes)
+    if (p.reads) p.homes = 0;
+    return p;
+}
+
+// The rows of the token embedding kept in RAM, 0 for all of them: where experts stay in the file for the visits to read, the
+// RAM of the rest holds experts. A chunk names kChunk of them at once. (--exp word-rows=N: N rows, 0 the whole table)
+int word_rows(const Geometry& g, bool reads) {
+    const int some = g.moe() ? (int) core::exp_flag("word-rows", reads ? kWordRows : 0) : 0;
+    return some > 0 ? (int) std::min<int64_t>(std::max(some, kChunk), g.n_vocab) : 0;
+}
 
 uint64_t layer_cache_bytes(const Geometry& g, int l, int64_t context, KvType kv) {
     const LayerShape s = g.shape(l);
@@ -100,18 +170,16 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, bool drafter, int
         return core::kv_pages(fixed, gran) + core::kv_pages((uint64_t) std::min(p, context) * full_b, gran) +
                core::kv_pages((uint64_t) std::min(p, ring_cap) * ring_b, gran);
     };
-    if (g.moe()) {   // the tier's least: top-k slots in every layer beside a prompt's staging of every expert (open_tier with no homes)
+    if (g.moe()) {   // the tier's least: top-k slots in every layer beside a swept prompt's staging (open_tier, no homes)
         core::ExpertTierSpec ls;
         ls.top_k = g.n_used;
-        uint64_t slot = 0;
         for (const ExpertLayer& el : pack.experts) {
             core::ExpertTierSpec::Layer lay;
             lay.blob_bytes = el.blob_bytes;
             ls.layers.push_back(lay);
-            slot = std::max<uint64_t>(slot, (el.blob_bytes + 255) / 256 * 256);
         }
         core::ExpertTier::Reserve lr;
-        lr.copies = 2 * (uint64_t) g.n_expert * slot;
+        lr.copies = PromptPath::sweep_bytes(expert_room(pack).slot);
         s.after = core::ExpertTier::least_free(ls, lr);
     }
     return s;
@@ -157,30 +225,14 @@ uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64
 
 Gemma4Model::Gemma4Model() = default;
 
-ExpertRoom Gemma4Model::expert_room() const {
-    ExpertRoom r;
-    for (const ExpertLayer& el : pack_.experts) {
-        const uint64_t slot = (el.blob_bytes + 255) / 256 * 256;   // the tier's slots are 256-byte aligned
-        r.one_each += slot;
-        r.slot = std::max(r.slot, slot);
-    }
-    return r;
-}
-
 // The homes a layer, h, leave the room of a prompt's staging of the other n_expert - h experts in two layers' buffers:
-// h one_each + 2 (n_expert - h) slot <= what the context leaves. The tier solves the same sum from its own reading of the
-// free memory (Reserve::per_off), which can come out lower than the plan's (#2120), so the staging holds what its homes
-// leave off the card; it fits once the copies beside the homes give way (shrink).
-bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err) {
+// h one_each + 2 (n_expert - h) slot <= what the context leaves (Reserve::per_off). The tier solves that sum from its own
+// reading of the free memory (#2120), so the staging holds what its homes leave off the card; it fits once the copies beside
+// the homes give way (shrink). Without homes - some experts stay in the file, or the card has no room for one - it holds
+// copies, beside the staging of a swept prompt (PromptPath::sweep_bytes), which the slots past them give way to.
+bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, core::LoadPlan& reads, std::string& err) {
     const Geometry& g = pack_.geo;
-    const ExpertRoom room = expert_room();
-    const uint64_t left = free_b > need ? free_b - need : 0, all = 2 * (uint64_t) g.n_expert * room.slot;
-    int64_t h = left > all && room.one_each > 2 * room.slot ? (int64_t) ((left - all) / (room.one_each - 2 * room.slot)) : 0;
-    h = std::min<int64_t>(h, g.n_expert);
-    // an exact --expert-cache or the diagnostic's homes cap them as the tier does
-    if (req.expert_cache > 0) h = std::min<int64_t>(h, req.expert_cache / g.n_layers);
-    if (req.diag_tier_vram >= 0) h = std::min<int64_t>(h, req.diag_tier_vram);
-    stage_slot_ = room.slot;
+    stage_slot_ = expert_room(pack_).slot;
     core::ExpertTierSpec s;
     s.area = "basalt gemma4";
     s.name = "gemma4";
@@ -200,6 +252,10 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
     }
     s.path = req.paths.front();
     s.fd = fd_;
+    s.release_fd = [this] {
+        platform::close_fd(fd_);
+        fd_ = -1;
+    };
     s.range = pack_.experts_range;
     s.gpus = req.gpus;
     s.diag_tier_ram = req.diag_tier_ram;
@@ -213,8 +269,9 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
     s.keep_homes = true;   // a prompt stages the RAM experts beside the homes, it borrows no slot
-    s.reads_after_window = true;   // the window launched after the lookups reads tables written before them (TierExperts)
-    if (cudaHostAlloc((void**) &tier_rows_, (size_t) kMoePairs * g.n_embd * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) !=
+    // the doorbell's visits read the file's experts; a window has kRows rows while experts are off the card (window_rows)
+    s.read_file_experts(/*lookups=*/false, req.sessions > 1 ? kRows : 1);
+    if (cudaHostAlloc((void**) &tier_rows_, (size_t) kRows * g.n_used * g.n_embd * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) !=
         cudaSuccess) {
         cudaGetLastError();
         tier_rows_ = nullptr;
@@ -223,11 +280,36 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
     }
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     core::ExpertTier::Reserve res;
-    res.copies = need + 2 * (uint64_t) (g.n_expert - h) * room.slot;
+    res.copies = need + PromptPath::sweep_bytes(stage_slot_);
     res.homes = res.beside_homes = need;
-    res.per_off = 2 * (uint64_t) room.slot;
+    res.per_off = 2 * stage_slot_;
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = (int) (g.n_expert - tier_->main_card_homes());
+    return true;
+}
+
+// The token embedding: BF16 rows in mapped host memory, gathered by the card (or in VRAM when host pinning fails, e.g. under
+// WSL2's ~1 GiB pinned budget); where experts will stay in the file, some of its rows (word_rows), as far as the start can
+// tell before the tier opens. `need`: what the context takes of the card.
+bool Gemma4Model::open_embedding(const model::LoadRequest& req, uint64_t need, core::LoadPlan& reads, int file,
+                                 std::string& err) {
+    const Geometry& g = pack_.geo;
+    const TensorRef* t = pack_.find("token_embd.weight");
+    size_t free_b = 0, total_b = 0;
+    basalt::core::gpu_mem_info(&free_b, &total_b);
+    if (const int some = word_rows(g, g.moe() && place_experts(pack_, req, free_b, need, t->bytes).reads); some > 0)
+        return embd_.on_demand(req.paths.front(), t->offset, g.n_vocab, g.n_embd, some, err);
+    core::LoadItem it;
+    it.file = file;
+    it.off = t->offset;
+    it.bytes = t->bytes;
+    core::MappedTable embd;
+    if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt gemma4", "the token embedding",
+                                    [&](uint64_t b) { return device_buf(b); }, embd, err))
+        return false;
+    embd_host_ = static_cast<uint16_t*>(embd.host);
+    embd_.whole(static_cast<const uint16_t*>(embd.dev), embd_host_, g.n_vocab, g.n_embd);
+    reads.add(it);
     return true;
 }
 
@@ -331,23 +413,8 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "gemma4: " + e}; };
     const int64_t E = g.n_embd, V = g.n_vocab;
 
-    // the token embedding: BF16 rows in mapped host memory, gathered by the card (or in VRAM when host pinning fails,
-    // e.g. under WSL2's ~1 GiB pinned budget)
-    {
-        const TensorRef* t = pack_.find("token_embd.weight");
-        if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2) return fail("token_embd.weight is not BF16 [n_embd][n_vocab]");
-        core::LoadItem it;
-        it.file = file;
-        it.off = t->offset;
-        it.bytes = t->bytes;
-        core::MappedTable embd;
-        if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt gemma4", "the token embedding",
-                                        [&](uint64_t b) { return device_buf(b); }, embd, err))
-            return fail(err);
-        embd_host_ = static_cast<uint16_t*>(embd.host);
-        embd_dev_ = static_cast<uint16_t*>(embd.dev);
-        reads.add(it);
-    }
+    if (const TensorRef* t = pack_.find("token_embd.weight"); !t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2)
+        return fail("token_embd.weight is not BF16 [n_embd][n_vocab]");
     if (!mat("output", V, E, reads, file, head_, err, true)) return fail(err);
     const TensorRef* down0 = pack_.find("blk.0.ffn_down.weight");
     mlp_nvfp4_ = down0 && down0->type == kTypeNvfp4Planes;
@@ -486,20 +553,20 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     // the context: what the weights leave, less the card's spare
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kGemma4Reserve.mib, 0);
     program::log_vram_reserve("basalt gemma4", reserve);
     const uint64_t asked = (uint64_t) reserve.mib * kMiB;
     card_spare_ = asked > vision_modules ? asked - vision_modules : 0;   // [vision]
     const uint64_t spare = card_spare_ + vision_room;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-    // the experts' least: top-k slots in every layer and a prompt's staging of every expert (two layers' worth)
     // a session costs nothing idle: the pool holds one of the whole context (the experts' tier takes what that leaves), and
     // with --kv-pool full|N the floor held beside it; the slots past the first are made in attach while the card has room
     pool_spare_ = spare;
     const uint64_t one_conv = shared_bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_, (int) n_sess) + spare + kSessionOwn +
                               (session_bytes(g, want, kv_) - kSessionFixed);
+    if (!open_embedding(req, one_conv, reads, file, err)) return fail(err);
+    size_t free_b = 0, total_b = 0;
+    basalt::core::gpu_mem_info(&free_b, &total_b);
     // --kv-pool full|N: the floor's pages (past the first conversation's, which `one_conv` counts) come before the expert
     // tier, which keeps its least placement beside them; a floor past what the card has left for it is refused with the
     // count that fits (model::plan_kv_floor, as --gpu-plan lays it out)
@@ -520,7 +587,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     ctx_ = want;
     uint64_t experts = 0;
     if (g.moe()) {   // the tier: the card's experts beside what the context needs, the rest in RAM
-        if (!open_tier(req, need, free_b, reads, err)) return fail(err);
+        if (!open_tier(req, need, reads, err)) return fail(err);
         for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) experts += c.bytes;
     }
     int n_mx = 0;
@@ -535,7 +602,8 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     basalt::log::info("basalt gemma4", "weights: projections and head %.2f GiB (%s)%s, embedding %.2f GiB in %s; context "
                       "%lld x %llu sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB, mlp_nvfp4_ ? "FP8, the MLP NVFP4" : "FP8", ex,
-                      (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM",
+                      (double) (embd_.partial() ? embd_.places() : V) * E * 2 / (double) kGiB,
+                      embd_.partial() ? "RAM (its other rows in the file)" : embd_host_ ? "RAM" : "VRAM",
                       (long long) ctx_, (unsigned long long) n_sess, kv_ == KvType::F8 ? "fp8" : "fp16");
     return {};
 }
@@ -543,8 +611,14 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
 model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (tier_) {
         std::string err;
-        if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
+        const uint64_t held = tier_->slots_by_card().front().bytes;
+        if (!tier_->attach(err) || !(experts_ = make_experts(*this, *tier_, tier_rows_, err)))
             return {model::Status::Error, "gemma4: " + err};
+        embd_.beside_cached_reads(!tier_->visit_reads());   // (the visits' reads leave the pack neither mapped nor cached)
+        // a swept prompt's staging takes the room of the slots attach() opened past the tier's own; what they do not cover
+        // of it stays free beside the KV pool
+        const uint64_t lent = tier_->slots_by_card().front().bytes - held, staging = PromptPath::sweep_bytes(stage_slot_);
+        if (swept() && staging > lent) pool_spare_ += staging - lent;
     }
     {
         int lo = 0, hi = 0;
@@ -643,7 +717,7 @@ void Gemma4Model::refill() {
 namespace basalt::models::gemma4 {
 
 // The dry run of a start (memory_plan.hpp): plan()'s weights from the pack's tensor table, its context check against what
-// they leave, and the expert tier's homes (open_tier) from the room past the context's need.
+// they leave, and the expert tier's placement (open_tier) from the room past the context's need.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
     if (ask.cards.size() != 1) {
@@ -676,10 +750,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // every tensor of the text stack goes to the card one allocation each; the embedding to mapped host memory, the
     // assistant drafter's only when it drafts
     for (const auto& [name, t] : pack.tensors) {
-        if (name == "token_embd.weight") {
-            p.host.pinned += t.bytes;
-            continue;
-        }
+        if (name == "token_embd.weight") continue;   // (below: its RAM depends on the experts')
         if (name.starts_with("assistant.") && !drafter) continue;
         c.weights += core::cuda_malloc_bytes(t.bytes);
     }
@@ -712,6 +783,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             c.kv_per_token += (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv) * (s.one ? 1 : 2);
         }
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
+    // the token embedding: whole in page-locked RAM, or the rows it keeps there and where each row is (open_embedding)
+    if (const TensorRef* t = pack.find("token_embd.weight")) {
+        const int some = word_rows(g, g.moe() && place_experts(pack, req, free_b, need, t->bytes).reads);
+        p.host.pinned += some > 0 ? (uint64_t) some * g.n_embd * 2 + (uint64_t) g.n_vocab * 4 : t->bytes;
+    }
     const core::KvFloorShape shape = kv_floor_shape(pack, kv, drafter, want, (int) n_sess, core::vmm::supported() ? core::vmm::granularity() : 0);
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
@@ -729,26 +805,28 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         c.kv = laid[0].bytes;
         c.kv_full = std::max(c.kv_full, c.kv);
     }
-    if (g.moe()) {   // open_tier: h homes in every layer beside two layers' staging of the other experts
-        uint64_t one_each = 0, slot = 0, blobs = 0;
-        for (const ExpertLayer& el : pack.experts) {
-            const uint64_t s = (el.blob_bytes + 255) / 256 * 256;
-            one_each += s;
-            slot = std::max(slot, s);
-            blobs += el.blob_bytes;
+    if (g.moe()) {   // open_tier: homes beside two layers' staging of the other experts, or copies beside a swept prompt's
+        const ExpertRoom room = expert_room(pack);
+        const Placement at = p.why.empty() ? place_experts(pack, req, free_b, need, p.host.pinned) : Placement{};
+        const bool copies = p.why.empty() && at.homes == 0;
+        int64_t held = at.homes, in_ram = g.n_expert - at.homes;   // a layer's
+        uint64_t staging = at.homes > 0 ? 2 * (uint64_t) in_ram * room.slot : PromptPath::sweep_bytes(room.slot);
+        if (copies && at.copies < g.n_used) {
+            p.why = "gemma4: not enough device memory for the expert tier";
+        } else if (copies) {   // the slots attach() opens past the copies lie in the staging's room
+            const uint64_t past = free_b - (uint64_t) at.copies * room.one_each;
+            const int64_t lent = core::policy::grow_slots(past, need, 0, room.one_each, at.copies, g.n_expert, at.most);
+            staging -= std::min(staging, (uint64_t) lent * room.one_each);
+            held = at.copies + lent;
+            in_ram = at.ram;
         }
-        const uint64_t left = free_b > need ? free_b - need : 0, all = 2 * (uint64_t) g.n_expert * slot;
-        int64_t h = left > all && one_each > 2 * slot ? (int64_t) ((left - all) / (one_each - 2 * slot)) : 0;
-        h = std::min<int64_t>(h, g.n_expert);
-        if (req.expert_cache > 0) h = std::min<int64_t>(h, req.expert_cache / g.n_layers);
-        if (!p.why.empty()) h = 0;
         p.experts_total = (int64_t) g.n_expert * g.n_layers;
-        p.experts_total_bytes = blobs * (uint64_t) g.n_expert;
-        c.experts = c.experts_full = h * g.n_layers;
-        c.expert_bytes = (uint64_t) h * one_each;
-        c.workspace += 2 * (uint64_t) (g.n_expert - h) * slot;   // a prompt's staging of the experts in RAM
+        p.experts_total_bytes = room.blobs * (uint64_t) g.n_expert;
+        c.experts = c.experts_full = held * g.n_layers;
+        c.expert_bytes = (uint64_t) held * room.one_each;
+        c.workspace += staging;
         p.host.experts = p.experts_total - c.experts;
-        p.host.expert_bytes = blobs * (uint64_t) (g.n_expert - h);
+        p.host.expert_bytes = room.blobs * (uint64_t) in_ram;
     }
     // the attach-time check (Gemma4Model::attach): the tier and the sessions placed, the pool's budget is what the card has
     // left above the spare; one conversation of the whole context beside its graphs, then the floor beside every running

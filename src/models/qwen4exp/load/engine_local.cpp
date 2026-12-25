@@ -1,7 +1,10 @@
 // src/models/qwen4exp/load/engine_local.cpp - shared pool adapters and expert-tier ordering.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine_local.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -9,6 +12,31 @@
 namespace basalt::models::qwen4exp::engine_local {
 
 using Clock = std::chrono::steady_clock;
+
+uint64_t file_places_room(uint64_t free, uint64_t copied) {
+    const uint64_t room = basalt::core::ram_tier_room(free, basalt::core::plan_reserve(basalt::platform::ram_reserve()), false);
+    const double cap = basalt::core::exp_flag("places-gib");
+    const uint64_t most = (uint64_t) (std::max(cap, 0.0) * 1073741824.0);
+    return cap > 0 ? std::min(room, most > copied ? most - copied : 0) : room;
+}
+
+bool open_file_places(basalt::core::FileExpertSource& src, basalt::kernels::PleTable& rows,
+                      const std::vector<std::pair<int32_t, int32_t>>& rank, const std::vector<int32_t>& host_res,
+                      int64_t n_expert, std::string& err) {
+    if (!src.places_planned()) return true;
+    const uint64_t free = basalt::platform::ram_fixed() ? basalt::platform::fixed_available_memory()
+                                                        : basalt::platform::available_memory();
+    if (!rows.reopen(/*beside_cached_reads=*/false, err)) return false;
+    std::string perr;
+    if (src.open_places(file_places_room(free, src.resident_bytes()), rank, [&](int32_t l, int32_t e) {
+            return host_res[(size_t) l * (size_t) n_expert + (size_t) e] >= 0;
+        }, perr)) {
+        basalt::platform::watch_resident_ram(true, src.resident_bytes() + src.file_places()->bytes());
+        return true;
+    }
+    basalt::log::warn("basalt", "%s: the experts left in the file are read through its mapping", perr.c_str());
+    return rows.reopen(/*beside_cached_reads=*/true, err);
+}
 
 void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,
                 float* out) {

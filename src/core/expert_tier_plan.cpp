@@ -20,12 +20,17 @@
 namespace basalt::core {
 
 void ExpertTier::recall(int layer, int64_t lo, int64_t n) {
+    std::vector<int32_t> owners;
+    for (int64_t s = lo; s < lo + n; ++s)
+        if (owner_[(size_t) s] >= 0) owners.push_back(owner_[(size_t) s]);
+    recall(layer, owners);
+}
+
+void ExpertTier::recall(int layer, const std::vector<int32_t>& experts) {
     if (recall_.empty()) recall_.resize((size_t) n_layers_);
     std::vector<int32_t>& r = recall_[(size_t) layer];
-    for (int64_t s = lo; s < lo + n; ++s) {
-        const int32_t o = owner_[(size_t) s];
-        if (o >= 0 && std::find(r.begin(), r.end(), o) == r.end()) r.push_back(o);
-    }
+    for (const int32_t e : experts)
+        if (std::find(r.begin(), r.end(), e) == r.end()) r.push_back(e);
     const size_t base = (size_t) layer * n_expert_;
     std::stable_sort(r.begin(), r.end(), [&](int32_t a, int32_t b) { return stamp_[base + a] > stamp_[base + b]; });
 }
@@ -46,10 +51,15 @@ bool ExpertTier::bulk_place(int layer, int e) {
     bulk_pending_.push_back({layer, e, slot});
     owner_[(size_t) slot] = e;
     busy_[(size_t) slot] = 1;
-    stamp_[(size_t) layer * n_expert_ + e] = tick_;
-    uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
+    if (layer < lookup_layers()) stamp_[(size_t) layer * n_expert_ + e] = tick_;   // (the others stay in the profile's order)
+    if (bulk_later_) return true;
     if (units_) turn_back(place_of(layer, e));   // the copy reads the place itself
-    if (const cudaError_t ce = cudaMemcpyAsync(dst, blob_of(layer, e), bytes, cudaMemcpyHostToDevice, copy_stream_);
+    return bulk_copy(layer, e, slot);
+}
+
+bool ExpertTier::bulk_copy(int layer, int e, int32_t slot) {
+    uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
+    if (const cudaError_t ce = cudaMemcpyAsync(dst, blob_of(layer, e), blob_bytes_at(layer, e), cudaMemcpyHostToDevice, copy_stream_);
         ce != cudaSuccess) {
         basalt::log::error(s_.area.c_str(), "tier bulk copy: %s", cudaGetErrorString(ce));
         bulk_submit_failed_ = true;
@@ -164,14 +174,32 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
 }
 
 bool ExpertTier::restore(bool ranked_too) {
+    if (!units_) {
+        restore_enqueue(ranked_too);
+        return finish_bulk();
+    }
+    // the copies read rows from the places, and the pool computes from the hidden units once the card gives the experts up
+    bulk_later_ = true;
     restore_enqueue(ranked_too);
-    return finish_bulk();
+    bulk_later_ = false;
+    std::vector<int32_t> places;
+    for (const BulkPending& b : bulk_pending_) places.push_back(place_of(b.layer, b.expert));
+    turn_places(places, /*to_units=*/false);
+    for (const BulkPending& b : bulk_pending_)
+        if (!bulk_copy(b.layer, b.expert, b.slot)) break;
+    const bool ok = finish_bulk();
+    turn_places(places);
+    return ok;
 }
 
 void ExpertTier::shrink() {
     if (ext_per_layer_ == 0) return;
     settle();
     const int64_t nb = base_slots();
+    std::vector<int32_t> leaving;
+    for (int64_t s = nb; s < (int64_t) owner_.size(); ++s)
+        if (owner_[(size_t) s] >= 0) leaving.push_back((int32_t) ((s - nb) / ext_per_layer_) * n_expert_ + owner_[(size_t) s]);
+    bring_home(std::move(leaving));
     for (int l = 0; l < n_layers_; ++l) recall(l, nb + (int64_t) l * ext_per_layer_, ext_per_layer_);
     for (int64_t s = nb; s < (int64_t) owner_.size(); ++s) {
         const int32_t o = owner_[(size_t) s];
@@ -188,6 +216,10 @@ void ExpertTier::lend_all() {
     shrink();
     if (lent_per_layer_ > 0 || !cache_.valid() || homes_.main > 0) return;
     settle();
+    std::vector<int32_t> leaving;
+    for (size_t o = 0; o < res_.size(); ++o)
+        if (res_[o] >= 0) leaving.push_back((int32_t) o);
+    bring_home(std::move(leaving));
     for (int l = 0; l < n_layers_; ++l) recall(l, base_lo_[(size_t) l], live_n(l));
     std::fill(res_.begin(), res_.end(), -1);
     owner_.clear();
@@ -286,6 +318,7 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
         base_cap_.clear();
         return false;
     }
+    ++slot_arenas_;
     base_zero_pending_ = true;
     if (seg) count_live();
     return true;
@@ -313,10 +346,10 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
     const int64_t nb = base_slots();
     std::vector<int32_t> held;
     std::vector<uint8_t> hot((size_t) n_expert_);
-    for (int l = 0; l < n_layers_; ++l) {
+    // the layer's slots holding an expert, base then beside, the most recently used first
+    const auto by_recency = [&](int l) {
         const size_t base = (size_t) l * n_expert_;
-        const int64_t lo = base_lo_[(size_t) l], kept = std::min(keep[(size_t) l], live_n(l));
-        // the layer's slots holding an expert, base then beside, the most recently used first
+        const int64_t lo = base_lo_[(size_t) l];
         held.clear();
         for (int64_t s = lo; s < lo + live_n(l); ++s)
             if (owner_[(size_t) s] >= 0) held.push_back((int32_t) s);
@@ -327,10 +360,56 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
             const uint64_t sa = stamp_[base + ea], sb = stamp_[base + eb];
             return sa != sb ? sa > sb : ea < eb;
         });
+    };
+    // those of `held` that keep a slot, in `hot`: the first ones; with slots of several sizes the hottest feasible subset
+    // matching [lo, lo + kept)'s capacity multiset (tightest fit)
+    const auto choose = [&](int l, int64_t kept) {
+        std::fill(hot.begin(), hot.end(), 0);
+        if (base_cap_.empty()) {
+            for (size_t i = 0; i < held.size() && (int64_t) i < kept; ++i) hot[(size_t) owner_[(size_t) held[i]]] = 1;
+            return;
+        }
+        const int64_t lo = base_lo_[(size_t) l];
+        std::vector<uint64_t> kcap;
+        std::vector<int64_t> avail;
+        for (int64_t s = lo; s < lo + kept; ++s) {
+            const uint64_t c = slot_cap(l, (int32_t) s);
+            auto it = std::lower_bound(kcap.begin(), kcap.end(), c);
+            if (it != kcap.end() && *it == c) {
+                ++avail[(size_t) (it - kcap.begin())];
+            } else {
+                const size_t pos = (size_t) (it - kcap.begin());
+                kcap.insert(it, c);
+                avail.insert(avail.begin() + (ptrdiff_t) pos, 1);
+            }
+        }
+        for (const int32_t src : held) {
+            const int e = owner_[(size_t) src];
+            const uint64_t sz = blob_bytes_at(l, e);
+            size_t pick = 0;
+            while (pick < kcap.size() && (kcap[pick] < sz || avail[pick] == 0)) ++pick;
+            if (pick == kcap.size()) continue;
+            --avail[pick];
+            hot[(size_t) e] = 1;
+        }
+    };
+    std::vector<int32_t> leaving;
+    for (int l = 0; l < n_layers_; ++l) {
+        by_recency(l);
+        choose(l, std::min(keep[(size_t) l], live_n(l)));
+        for (const int32_t s : held)
+            if (const int32_t e = owner_[(size_t) s]; !hot[(size_t) e]) leaving.push_back(l * n_expert_ + e);
+    }
+    bring_home(std::move(leaving));
+    for (int l = 0; l < n_layers_; ++l) {
+        const size_t base = (size_t) l * n_expert_;
+        const int64_t lo = base_lo_[(size_t) l], kept = std::min(keep[(size_t) l], live_n(l));
+        by_recency(l);
+        std::vector<int32_t> had;   // the layer's experts, slot by slot in `held`: the moves below change the owners
+        for (const int32_t s : held) had.push_back(owner_[(size_t) s]);
+        choose(l, kept);
         if (base_cap_.empty()) {
             const size_t nh = std::min<size_t>(held.size(), (size_t) kept);
-            std::fill(hot.begin(), hot.end(), 0);
-            for (size_t i = 0; i < nh; ++i) hot[(size_t) owner_[(size_t) held[i]]] = 1;
             // the hot ones outside the kept slots move into kept slots that hold none of them
             int64_t d = lo;
             for (size_t i = 0; i < nh; ++i) {
@@ -347,40 +426,11 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
                 ++d;
             }
         } else if (kept > 0) {
-            // Multi-class capacity-safe keep:
-            // Step 1: pick the hottest feasible subset matching [lo, lo + kept)'s capacity multiset (tightest fit).
-            std::vector<uint64_t> kcap;
-            std::vector<int64_t> avail;
-            for (int64_t s = lo; s < lo + kept; ++s) {
-                const uint64_t c = slot_cap(l, (int32_t) s);
-                auto it = std::lower_bound(kcap.begin(), kcap.end(), c);
-                if (it != kcap.end() && *it == c) {
-                    ++avail[(size_t) (it - kcap.begin())];
-                } else {
-                    const size_t pos = (size_t) (it - kcap.begin());
-                    kcap.insert(it, c);
-                    avail.insert(avail.begin() + (ptrdiff_t) pos, 1);
-                }
-            }
-            std::fill(hot.begin(), hot.end(), 0);
+            // Multi-class capacity-safe keep: place outside hot experts (largest first) via tightest free kept slot or exact
+            // BFS augmenting chain executed backwards on copy_stream_ (guaranteed feasible by Berge's Lemma).
             std::vector<int32_t> outside_hot;
-            for (int32_t src : held) {
-                const int e = owner_[(size_t) src];
-                const uint64_t sz = blob_bytes_at(l, e);
-                size_t pick = kcap.size();
-                for (size_t c = 0; c < kcap.size(); ++c) {
-                    if (kcap[c] >= sz && avail[c] > 0) {
-                        pick = c;
-                        break;
-                    }
-                }
-                if (pick == kcap.size()) continue;
-                --avail[pick];
-                hot[(size_t) e] = 1;
-                if (src < lo || src >= lo + kept) outside_hot.push_back(src);
-            }
-            // Step 2: place outside hot experts (largest first) via tightest free kept slot or exact BFS augmenting
-            // chain executed backwards on copy_stream_ (guaranteed feasible by Berge's Lemma).
+            for (const int32_t src : held)
+                if (hot[(size_t) owner_[(size_t) src]] && (src < lo || src >= lo + kept)) outside_hot.push_back(src);
             std::stable_sort(outside_hot.begin(), outside_hot.end(), [&](int32_t a, int32_t b) {
                 return blob_bytes_at(l, owner_[(size_t) a]) > blob_bytes_at(l, owner_[(size_t) b]);
             });
@@ -449,9 +499,7 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
                 }
             }
         }
-        // the rest past the kept slots leave the card
-        recall(l, lo + kept, live_n(l) - kept);
-        if (ext_per_layer_) recall(l, nb + (int64_t) l * ext_per_layer_, ext_per_layer_);
+        // the rest leave the card: those past the kept slots, and those whose kept slot a hotter one took
         auto drop = [&](int64_t s) {
             const int32_t o = owner_[(size_t) s];
             if (o >= 0 && res_[base + o] == (int32_t) s) res_[base + o] = -1;
@@ -459,6 +507,8 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
         };
         for (int64_t s = lo + kept; s < lo + live_n(l); ++s) drop(s);
         for (int64_t s = nb + (int64_t) l * ext_per_layer_; ext_per_layer_ && s < nb + (int64_t) (l + 1) * ext_per_layer_; ++s) drop(s);
+        std::erase_if(had, [&](int32_t e) { return res_[base + (size_t) e] >= 0; });
+        recall(l, had);
     }
     if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
         basalt::log::error(s_.area.c_str(), "tier keep sync: %s", cudaGetErrorString(ce));
@@ -627,7 +677,10 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
             ? fit_tiered_slots(free_b, reserve_, free_floor_, lent_per_layer_)
             : core::policy::reclaim_slots(free_b, reserve_, free_floor_, one_each_, lent_per_layer_);
         if (n >= 1 && !reopen_base(n, err)) return false;   // nothing fits above the new reserve: the slots stay lent
-        if (n >= 1) planned_per_layer_ = n;
+        if (n >= 1) {
+            planned_per_layer_ = n;
+            if (!restore(false)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+        }
         if (!core::device_memory(-1, free_b, total_b, why)) {
             err = s_.name + ": cannot query the free device memory: " + why;
             return false;
@@ -677,6 +730,7 @@ void ExpertTier::grow_start() {
                           (long long) n, err.c_str());
         return;
     }
+    ++slot_arenas_;
     ext_zero_pending_ = true;
     ext_per_layer_ = n;
     ext_cap_ = any_tiered ? std::move(caps) : std::vector<uint64_t>{};
@@ -701,14 +755,6 @@ void ExpertTier::grow() {
 bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
     if (!await_reads(err)) return false;
     const size_t base = (size_t) layer * n_expert_;
-    const bool late = !late_.empty();
-    if (late) {   // neither the lookup's experts nor the experts of the reads promised already give a place
-        late_busy_.assign(ids, ids + k);
-        for (const LateRead& r : late_[(size_t) layer]) {
-            late_busy_.push_back(r.expert);
-            late_busy_.push_back(r.victim);
-        }
-    }
     blobs_.clear();
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
@@ -717,16 +763,8 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
             continue;
         }
-        if (late && std::find(late_busy_.begin() + k, late_busy_.end(), e) != late_busy_.end()) continue;   // promised already
-        const int v = late ? core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, late_busy_.data(), (int) late_busy_.size())
-                           : core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
+        const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
         if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
-        if (late) {   // the window in flight may still read v's place: the read waits for start_late
-            late_[(size_t) layer].push_back({e, v});
-            late_busy_.push_back(e);
-            late_busy_.push_back(v);
-            continue;
-        }
         ram_idx_[base + e] = ram_idx_[base + v];
         ram_idx_[base + v] = -1;
         place_owner_[(size_t) ram_idx_[base + e]] = (int32_t) (base + (size_t) e);
@@ -753,6 +791,11 @@ int ExpertTier::await_visit(uint8_t* landed, bool all, std::string& err) {
     if (got < 0 || !visit_lost_.load(std::memory_order_acquire)) return got;
     err = "cannot read an expert from the pack";
     return -1;
+}
+
+void ExpertTier::forget_visit() {
+    visit_tickets_.clear();
+    visit_lost_.store(false, std::memory_order_release);
 }
 
 void ExpertTier::free_place(int32_t o) {
@@ -856,6 +899,8 @@ void ExpertTier::mark_kept(int use_layer, const int32_t* in_use, int n_use) {
     for (const Queued& q : queue_) keep_[(size_t) q.p.layer * n_expert_ + (size_t) q.p.expert] = 1;
     for (const PeerMove& m : peer_moves_) keep_[(size_t) m.layer * n_expert_ + (size_t) m.in] = 1;
     for (const int32_t o : landing_list_) keep_[(size_t) o] = 1;
+    for (size_t l = (size_t) lookup_layers(); l < recall_.size(); ++l)
+        for (const int32_t e : recall_[l]) keep_[l * (size_t) n_expert_ + (size_t) e] = 1;
 }
 
 // A free place first, then one whose expert a card holds (the card computes it; its copy there is the one that counts), then
@@ -869,13 +914,10 @@ uint64_t ExpertTier::place_age(int32_t p) const {
 }
 
 void ExpertTier::near_misses(int layer, const uint8_t* ages) {
-    if (near_.empty()) near_.assign(stamp_.size(), 0);
     const size_t base = (size_t) layer * n_expert_;
-    uint64_t* at = near_.data() + base;
     for (int e = 0; e < n_expert_; ++e) {   // (a tick is a layer's lookup: a token is n_layers_ of them)
         const uint64_t ago = (uint64_t) ages[e] * (uint64_t) n_layers_;
-        if (ages[e] != 0 && ages[e] != 255 && ago < tick_)
-            at[e] = std::max(at[e], tick_ - ago + use_worth(base + (size_t) e, tick_));
+        if (ages[e] != 0 && ages[e] != 255 && ago < tick_) worth_.near_miss(base + (size_t) e, tick_ - ago, tick_);
     }
 }
 
@@ -885,7 +927,9 @@ void ExpertTier::shift_ram(uint64_t avail, uint64_t floor, int64_t now_ms) {
     if (!shut_.empty())
         for (int32_t p = 0; p < (int32_t) place_owner_.size(); ++p)
             if (place_owner_[(size_t) p] == -1) promised += bytes_at(p);
-    const int64_t by = elastic_.step(avail, floor, promised, now_ms);
+    int64_t by = elastic_.step(avail, floor, promised, now_ms);
+    if (s_.split_stage && s_.profile_layers > n_layers_)   // the other stages' tiers answer the same reading with their parts
+        by = by / s_.profile_layers * n_layers_;
     if (by > 0 && !shut_.empty()) {
         uint64_t room = (uint64_t) by;
         int64_t took = 0;
@@ -911,12 +955,26 @@ void ExpertTier::shift_ram(uint64_t avail, uint64_t floor, int64_t now_ms) {
     std::sort(victims_.begin(), victims_.end(), [&](int32_t a, int32_t b) { return place_age(a) < place_age(b); });
     int64_t open = 0;
     for (const int32_t o : place_owner_) open += o != -2;
+    // of the places that hold an expert of each size, as many stay as one lookup may ask for (a visit asks again for those that
+    // found none)
+    const int64_t least_fit = lookups_read_ ? most_picks() + 1 : std::max(s_.top_k, 1);
+    std::vector<std::pair<uint64_t, int64_t>> fit;   // an expert's bytes, the open places as large
+    for (const ExpertTierSpec::Layer& el : s_.layers)
+        if (el.blob_bytes > 0 && std::none_of(fit.begin(), fit.end(), [&](const auto& f) { return f.first == el.blob_bytes; }))
+            fit.push_back({el.blob_bytes, 0});
+    for (int32_t p = 0; p < (int32_t) place_owner_.size(); ++p)
+        for (auto& [bytes, places] : fit) places += place_owner_[(size_t) p] != -2 && bytes_at(p) >= bytes;
+    const auto needed = [&](int32_t p) {
+        return std::any_of(fit.begin(), fit.end(), [&](const auto& f) { return bytes_at(p) >= f.first && f.second <= least_fit; });
+    };
     uint64_t back = 0;
     int64_t gave = 0;
     for (const int32_t p : victims_) {
         if (back >= (uint64_t) -by || open - gave <= least_places()) break;
+        if (needed(p)) continue;
         const uint64_t n = platform::discard_pages(place_ptr(p), bytes_at(p));
         if (n == 0) continue;
+        for (auto& [bytes, places] : fit) places -= bytes_at(p) >= bytes;
         if (const int32_t o = place_owner_[(size_t) p]; o >= 0) {
             ram_idx_[(size_t) o] = -1;
             evicted_.push_back(o);
@@ -940,6 +998,7 @@ void ExpertTier::shift_ram(uint64_t avail, uint64_t floor, int64_t now_ms) {
 void ExpertTier::follow_ram(uint64_t avail, uint64_t floor, int64_t now_ms) {
     evicted_.clear();
     if (!visit_ || s_.diag_tier_frozen) return;
+    if (cpu_batch_active_) finish_cpu();   // (its workers read places that may go)
     mark_kept(0, nullptr, 0);
     shift_ram(avail, floor, now_ms);
 }
@@ -1059,27 +1118,6 @@ int ExpertTier::read_into(int layer, const int32_t* want, int n, int use_layer, 
     return started;
 }
 
-void ExpertTier::start_late(int layer) {
-    std::vector<LateRead>& rs = late_[(size_t) layer];
-    if (rs.empty()) return;
-    if (std::string err; !await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
-    const size_t base = (size_t) layer * n_expert_;
-    blobs_.clear();
-    for (const LateRead& r : rs) {
-        // (a victim that has lost its place since, or an expert that has one, has nothing to move)
-        if (ram_idx_[base + (size_t) r.victim] < 0 || ram_idx_[base + (size_t) r.expert] >= 0) continue;
-        const int32_t p = ram_idx_[base + (size_t) r.victim];
-        ram_idx_[base + (size_t) r.expert] = p;
-        ram_idx_[base + (size_t) r.victim] = -1;
-        place_owner_[(size_t) p] = (int32_t) (base + (size_t) r.expert);
-        blobs_.push_back({blob_off_at(layer, r.expert), blob_bytes_at(layer, r.expert), place_ptr(p)});
-    }
-    rs.clear();
-    if (blobs_.empty()) return;
-    read_ += (int64_t) blobs_.size();
-    reads_.start(blobs_);
-}
-
 uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     uint64_t closed = 0;
     const bool tiered_copies = homes_.main == 0 && any_per_expert();
@@ -1165,8 +1203,8 @@ void ExpertTier::report(const char* tag) const {
     if (claimed_now_ > 0)
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld copies windows claimed for themselves", tag, (long long) claimed_now_);
     if (units_)
-        basalt::log::info(s_.area.c_str(), "TIER %s: %lld RAM places turned by hidden unit beside the visits' reads, %lld waiting", tag,
-                          (long long) turned_, (long long) turn_want_.size());
+        basalt::log::info(s_.area.c_str(), "TIER %s: %lld RAM places turned by hidden unit beside the visits (%.0f ms of them waited for), "
+                          "%lld waiting", tag, (long long) turned_, turn_ms_, (long long) turn_want_.size());
     if (shut_n_ > 0)
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld RAM places given back to the system, %lld taken again", tag, (long long) shut_n_,
                           (long long) reopened_);

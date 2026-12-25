@@ -21,21 +21,32 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         head_rows_ = head;
         win_pos_ = r.pos + t0;
         win_rows_ = n;
+        win_row0_ = 0;
         if (!want) {
-            if (TierExperts* ex = m_.experts(); ex && ex->off_card() && !last && core::window_sync::host_sync(stream_) != cudaSuccess)
-                return {model::Status::Error, "gemma4: the window failed"};
+            if (TierExperts* ex = m_.experts(); ex && ex->off_card() && !last && !finish_window(err))
+                return {model::Status::Error, "gemma4: " + err};
             continue;
         }
         const int32_t* p = draw(r, t0, head, err, stream_);
-        if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the pick failed"};
+        if (!p) return {model::Status::Error, "gemma4: the pick failed"};
+        if (!finish_window(err)) return {model::Status::Error, "gemma4: " + err};
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits &&
             core::device_copy(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
             return {model::Status::Error, "gemma4: copying the logits failed"};
     }
-    if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the window failed"};
+    if (!finish_window(err)) return {model::Status::Error, "gemma4: " + err};
     return {};
+}
+
+// The windows launched so far are over; false (with `err`) when one failed, or an expert off the card did not come to it.
+bool Session::finish_window(std::string& err) {
+    if (core::window_sync::host_sync(stream_) != cudaSuccess) {
+        err = "the window failed";
+        return false;
+    }
+    return !m_.experts() || !m_.experts()->failed(err);
 }
 
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
@@ -47,12 +58,22 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         err = b.message;
         return false;
     }
+    settle_experts(r.pos);
     return true;
 }
 
+// The next position says how many rows of the last window the conversation kept: the experts' use counts theirs, once.
+void Session::settle_experts(int64_t pos) {
+    if (TierExperts* ex = m_.experts(); ex && win_row0_ >= 0 && pos > win_pos_)
+        ex->settle_rows(win_row0_, (int) std::min<int64_t>(pos - win_pos_, win_rows_));
+    win_row0_ = -1;
+}
+
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
+    int64_t keys = 0;
+    if (!stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data(), keys, err)) return false;
     if (TierExperts* ex = m_.experts(); ex && !ex->begin_window(v.stream, err)) return false;
-    key.push_back((uint64_t) stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data()));
+    key.push_back((uint64_t) keys);
     return true;
 }
 
@@ -77,12 +98,19 @@ void Session::batch_take(const model::BatchView& v, int i) {
     head_rows_ = h;
     win_pos_ = r.pos;
     win_rows_ = r.n_tokens;
+    win_row0_ = sg.row0;
     if (tap_)
         cudaMemcpyAsync(tap_, sh_->xn + (size_t) sg.row0 * g_.n_embd, (size_t) sg.rows * g_.n_embd * 4, cudaMemcpyDeviceToDevice,
                         v.stream);
     if (h == 0) return;
     cudaMemcpyAsync(logits_, sh_->blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
     if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
+}
+
+bool Session::batch_end(std::optional<cudaError_t> synced) {
+    std::string err;
+    if (m_.experts() && m_.experts()->failed(err)) basalt::log::error("basalt gemma4", "%s", err.c_str());
+    return synced.has_value() && *synced == cudaSuccess && err.empty();
 }
 
 model::Result Session::set_logit_bias(const float* bias) {
@@ -158,10 +186,12 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     ds_.io_h[0] = (int32_t) pos;
     ds_.io_h[1] = (int32_t) pos - 1;
     ds_.io_h[2] = anchor;
+    std::string err;
+    int32_t row = 0;   // the anchor's row is there, whatever the chain picks after it
+    if (!m_.embedding().place(&anchor, 1, &row, stream_, err)) return {model::Status::Error, "gemma4: the drafter: " + err};
     cudaMemcpyAsync(ds_.io, ds_.io_h, 3 * 4, cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(ds_.in + g_.n_embd, tap_ + (size_t) (pos - 1 - win_pos_) * g_.n_embd, (size_t) g_.n_embd * 4,
                     cudaMemcpyDeviceToDevice, stream_);
-    std::string err;
     try {
         auto it = ds_.graphs.find(n);
         if (it != ds_.graphs.end()) {

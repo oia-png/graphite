@@ -19,7 +19,12 @@
 #include <string>
 #include <vector>
 
+namespace basalt::core {
+class TierExperts;
+}
+
 namespace basalt::models::mistral5 {
+using core::TierExperts;
 
 constexpr int64_t kDefaultContext = 32768;
 constexpr int kMaxSecondCards = 5;   // --gpu-mode peer: the experts' blocks of layers on up to five cards beside the main one
@@ -79,7 +84,6 @@ struct MtpWeights {
     MoeWeights moe;
 };
 
-class TierExperts;
 class PromptPath;
 struct BatchScratch;
 
@@ -100,8 +104,6 @@ public:
     const MtpWeights* mtp() const { return mtp_ ? &mtp_w_ : nullptr; }
     /// The token embedding: a window gathers from dev() by the numbers place() gives its tokens.
     core::TokenTable& embedding() const { return embd_; }
-    /// --exp keep-near's default (experts.cpp).
-    static constexpr int kKeepNear = 32;
     const Mx8& head() const { return head_; }
     /// The MTP block's head: the rows of the draft vocabulary's tokens (draft_map: a row's token), else the whole head
     /// (draft_map null).

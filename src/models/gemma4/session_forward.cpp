@@ -15,28 +15,33 @@ int64_t Session::full_keys_of(int64_t last) {
     return k;
 }
 
-// A call's tokens and positions to the card (pos0.., or every row's own in `positions`); returns the full layers'
-// launch bound.
-int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions) {
+// A call's tokens, as the numbers of their rows of the embedding, and positions (pos0.., or every row's own in `positions`)
+// to the card; `keys`: the full layers' launch bound.
+bool Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions, int64_t& keys,
+                    std::string& err) {
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
     const int R = x_->R;
     int32_t* io = io_h_ + (size_t) slot * 2 * kBatchRows;
+    if (!m_.embedding().place(tokens, rows, io, stream_, err)) return false;
     int64_t last = 0;
     for (int i = 0; i < rows; ++i) {
-        io[i] = tokens[i];
         io[R + i] = positions ? positions[i] : (int32_t) (pos0 + i);
         last = std::max<int64_t>(last, io[R + i]);
     }
     cudaMemcpyAsync(x_->io, io, (size_t) 2 * R * 4, cudaMemcpyHostToDevice, stream_);
     cudaEventRecord(stage_ev_[slot], stream_);
-    return full_keys_of(last);
+    keys = full_keys_of(last);
+    return true;
 }
 
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
     TierExperts* ex = m_.experts();
+    settle_experts(pos0);
+    int64_t keys = 0;
+    if (!stage(tokens, rows, pos0, nullptr, keys, err)) return false;   // (it can fail: before the window begins)
     if (ex && !ex->begin_window(stream_, err)) return false;
-    const bool ok = launch_window(tokens, rows, pos0, head, err);
+    const bool ok = launch_window(rows, head, keys, err);
     if (ex) {
         ex->issue_copies();
         ex->end_window(rows, stream_);
@@ -44,8 +49,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     return ok && (!ex || !ex->failed(err));
 }
 
-bool Session::launch_window(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
-    const int64_t keys = stage(tokens, rows, pos0, nullptr);
+bool Session::launch_window(int rows, int head, int64_t keys, std::string& err) {
     lookups_ += (int64_t) rows * g_.n_used * g_.n_layers;
     const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     auto it = graphs_.find(key);
@@ -125,7 +129,7 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
     const int32_t* tok = x.io;
     const int32_t* pos = x.io + x.R;
     bk::PdlScope pdl(true, true);
-    embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
+    embed_rows(m_.embedding().dev(), tok, rows, E, g_.embed_scale, x.x, stream_);
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     for (int l = 0; l < g_.n_layers; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
@@ -181,17 +185,18 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
             moe_inputs(x.x, w.pre_ffw2, g_.rms_eps, rows, E, x.xr, x.xq, stream_);
             bk::RouterArgs ra;
             ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used, ra.weight_scale = 1.f, ra.gate = bk::RouterGate::Softmax;
-            bk::router(x.xr, w.router, nullptr, rows, ra, x.rlog, x.ids, x.rw, stream_);
             TierExperts& ex = *m_.experts();
+            float* near_z = ex.near_logits(l, rows);
+            bk::router(x.xr, w.router, nullptr, rows, ra, near_z ? near_z : x.rlog, x.ids, x.rw, stream_);
             const bool off = ex.off_card();
-            if (off) ex.ring(l, rows, x.xr, w.pre_ffw2, x.ids, stream_);
+            if (off) ex.ring(l, rows, x.xr, x.ids, stream_, w.pre_ffw2, /*early=*/true);
             bk::moe_plan(x.ids, rows, g_.n_used, g_.n_expert, ex.tab(l), x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, stream_);
             bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
             L.gelu = true;
             const int pairs = rows * g_.n_used;
             bk::native_expert_grouped(L, x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, std::min(pairs, g_.n_expert), pairs,
                                       x.xq, x.ex_scr, x.ex_rows, stream_);
-            if (off) ex.merge(l, rows, x.ids, x.ex_rows, stream_);
+            if (off) ex.merge(l, rows, x.ids, x.ex_rows, stream_, nullptr, 0, /*early=*/true);
             fe.experts = x.ex_rows, fe.weights = x.rw, fe.k = g_.n_used, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
         }
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
@@ -240,7 +245,7 @@ void Session::draft_chain(int n) {
     greedy.greedy = true;
     greedy.temperature = 0.f;
     for (int j = 0; j < n; ++j) {
-        embed_rows(m_.embedding(), ds_.io + 2 + j, 1, E, g_.embed_scale, ds_.in, stream_);
+        embed_rows(m_.embedding().dev(), ds_.io + 2 + j, 1, E, g_.embed_scale, ds_.in, stream_, m_.embedding().map());
         dproduct(dw.pre, ds_.in, 2 * E, ds_.hs);
         for (const DrafterLayer& w : dw.layers) {
             const int64_t qd = (int64_t) w.sh.n_head * w.sh.hd;

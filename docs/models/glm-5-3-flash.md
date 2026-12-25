@@ -72,6 +72,11 @@ the ring and an 8,192-token chunk is lent from the tier's copies and taken back 
 tier lends ...`, then `takes back ...`). The window reads its sparse attention 64 rows at a time and its KDA
 recurrence 256 tokens a launch, each row's arithmetic the same as a launch of its own.
 
+Experts that fit neither the card nor RAM (the start warns `N experts on SSD`) stay in the pack, and RAM is a cache of
+it ([how, and when the pack is mapped instead](../design/expert-executor.md)): a window reads the ones its tokens route to
+around the OS file cache, a prompt chunk of any length reads each of them once and needs no ring. No other program should
+keep the pack open meanwhile: on Windows that slows every read.
+
 **The two paths are not the same numbers, and the tier's choice between them is not a function of the input.**
 The card multiplies a `q8_1` activation quantized on the device; the pool multiplies the activation
 `kernels::cpu::native_quant_act` makes on the host. Each sits a few `1e-3` from the float reference, in its own
@@ -311,6 +316,6 @@ blocks.
 
 ## Not measured
 
-`gpu-mode split`; idle sleep and wake; `--kv` alternatives; pictures; prompt skip. `--logprobs` with
-`K` is refused: the session reads a window's rows for the perplexity gate (`copy_logits`) but does not
-implement `row_logprobs`, so a request asking for `K` gets "this model keeps no logits".
+`gpu-mode split`; idle sleep and wake; `--kv` alternatives; pictures; prompt skip; the speed with experts left in the
+pack. `--logprobs` with `K` is refused: the session reads a window's rows for the perplexity gate (`copy_logits`) but
+does not implement `row_logprobs`, so a request asking for `K` gets "this model keeps no logits".

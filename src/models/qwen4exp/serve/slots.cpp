@@ -56,7 +56,7 @@ void Engine::set_slot_offset(int b, int64_t off) {
 Result Engine::archive_ensure(int b, int64_t positions) {
     std::string ae;
     if (basalt::core::qsa_tiers::on() &&
-        !basalt::core::qsa_tiers::ensure(slot_state(b), positions, [this](std::string& e) { return kv_drain(e); }, ae))
+        !basalt::core::qsa_tiers::ensure(slot_state(b), positions, [this](std::string& e) { return drain_work(e); }, ae))
         return {Status::Error, ae};
     return {};
 }
@@ -64,19 +64,19 @@ Result Engine::archive_ensure(int b, int64_t positions) {
 Result Engine::archive_rewind(int b, int64_t lo, int64_t hi) {
     std::string ae;
     if (basalt::core::qsa_tiers::on() &&
-        !basalt::core::qsa_tiers::rewind_window(slot_state(b), lo, hi, [this](std::string& e) { return kv_drain(e); }, ae))
+        !basalt::core::qsa_tiers::rewind_window(slot_state(b), lo, hi, [this](std::string& e) { return drain_work(e); }, ae))
         return {Status::Error, ae};
     return {};
 }
 
 int64_t Engine::archive_begin(int b, int64_t cells, std::string& e) {
     return basalt::core::qsa_tiers::begin_conversation(slot_state(b), cells,
-                                                         [this](std::string& de) { return kv_drain(de); }, e);
+                                                         [this](std::string& de) { return drain_work(de); }, e);
 }
 
 bool Engine::archive_keep(int b, int64_t cells, std::string& e) {
     return basalt::core::qsa_tiers::keep_conversation(slot_state(b), cells,
-                                                       [this](std::string& de) { return kv_drain(de); }, e);
+                                                       [this](std::string& de) { return drain_work(de); }, e);
 }
 
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
@@ -186,9 +186,7 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
     // A prompt's loan is out (a read between its batched part and its window part, which parks idle conversations for
     // it): the KV cannot move until the loan is back. The trim waits for it (trims_due_apply), so a parked conversation's
     // cells go back to the expert cache then instead of staying backed for a conversation the slot no longer holds.
-    bool lent = false;
-    for (const PfPart& p : pf_parts) lent = lent || !p.lent.empty();
-    if (b >= 0 && lent) {
+    if (b >= 0 && loan_out()) {
         if (trim_due_.size() <= (size_t) b) trim_due_.resize((size_t) b + 1, -1);
         trim_due_[(size_t) b] = positions;
         return;
@@ -211,8 +209,7 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
 // the cache maps its tail again where the cells left room, on every side (best effort: a side that fails is logged, the others still map)
 // the trims a loan held back, once it is back (between rounds and before a slot backs cells)
 void Engine::trims_due_apply() {
-    for (const PfPart& p : pf_parts)
-        if (!p.lent.empty()) return;
+    if (loan_out()) return;
     for (size_t b = 0; b < trim_due_.size(); ++b) {
         if (trim_due_[b] < 0) continue;
         const int64_t keep = trim_due_[b];
@@ -223,19 +220,18 @@ void Engine::trims_due_apply() {
 
 void Engine::room_take() {
     if (loan_return_.state.active()) return;   // keep the return's slot addresses fixed until it lands
-    if (!stages.empty() && !pending.empty()) return;   // a swap in flight owns its slot: regrow after it lands (regrow_due_ stays set)
+    // a loan is out: a slot that grows back could take an expert that comes home to another one (regrow_due_ stays set)
+    if (loan_out()) return;
+    // a swap in flight owns its slot, its newcomer is nowhere in the tables yet and the worker may be filling the buffers a
+    // refill uses: regrow after it lands (regrow_due_ stays set)
+    if (xq_stage != 0 || (!stages.empty() && !pending.empty())) return;
     if (!regrow_due_) {
         // one card: an earlier regrow fell short of the evicted experts (no room then). Try again now and then, and only
-        // with no read open and no loan out, so the retry never moves the cache under a prompt's layout.
+        // with no read open, so the retry never moves the cache under a prompt's layout.
         if (!regrow_short_ || --regrow_wait_ > 0) return;
         regrow_wait_ = kRegrowRetryRounds;
         if (!reading_claims.empty()) return;
-        for (const PfPart& p : pf_parts)
-            if (!p.lent.empty()) return;
     }
-    // a prompt's loan is out between its parts: its experts are not home yet, so regrow waits (regrow_due_ stays set)
-    for (const PfPart& p : pf_parts)
-        if (!stages.empty() && !p.lent.empty()) return;
     bool all = true;
     for (int k = 0; k <= (int) stages.size(); ++k) {
         std::string e;

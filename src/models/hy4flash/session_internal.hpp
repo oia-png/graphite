@@ -110,6 +110,7 @@ public:
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
     model::Result decode_window(const model::DecodeRequest& r) override;
+    model::Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
 
     // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this
     // session's scratch and stream. Each conversation keeps its latent caches, rings, pooled keys, Engram history, drafter
@@ -185,6 +186,7 @@ public:
     std::vector<CardKv> kv_unmapped_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
+    int64_t follow_ram() override;
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;
     model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override;
 
@@ -356,9 +358,9 @@ private:
     void ring_close();
     bool ring_copy(int tl);
 
-    // Experts only the pack holds (a pack larger than RAM): read through core::FileReads into two pinned buffers of kStageExperts
-    // blobs and copied to the card on `s`. One buffer fills while the other's copies run; a buffer is refilled once its copies
-    // landed. Ring threads and the main thread take the buffers one at a time.
+    // Experts only the pack holds (a pack larger than RAM): read through core::FileReads into two pinned buffers of
+    // kStageExperts blobs and copied to the card on `s`. One buffer fills while the other's copies run; a buffer is refilled
+    // once its copies landed. Ring threads and the main thread take the buffers one at a time.
     core::FileReads file_reads_;
     uint8_t* file_host_[2] = {};
     cudaEvent_t file_copied_[2][2] = {};   // [card][buffer]: an event may only be recorded on a stream of its own card
@@ -368,6 +370,7 @@ private:
     std::atomic<double> t_file_ms_{0};
     bool file_open(std::string& err);
     void file_close();
+    bool read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err);
     bool copy_from_file(int tl, const std::vector<std::pair<int, uint8_t*>>& to, cudaStream_t s, std::string& err);
     void ring_start(int tl, int R);
     bool ring_ready(int tl, int R);
@@ -493,6 +496,9 @@ private:
     // Host room for a plan put_words copies into its launch's parameters (reused by the next plan).
     std::vector<uint64_t> put_room_;
     void* put_host(size_t bytes);
+    // A decode window of R rows is about to run: the record of what they choose starts over (core::WindowUses). 0 rows: a
+    // prompt's, or a window whose layers two threads run - every row counts there.
+    void uses_open(int R);
     std::vector<int16_t> slot_of_;   // [expert + 1] its place in the window's distinct experts while a group is planned, else -1
     void joiner_loop();
     bool join_moe(std::string& err);
@@ -628,7 +634,7 @@ private:
     // the group whose CPU and second-card share is still running (join_moe ends it)
     struct Pending {
         bool on = false, cpu = false, reading = false, peer_raised = false, joiner = false;
-        int tl = 0;
+        int tl = 0, rows = 0;
         uint32_t word = 0;
         core::PeerExperts* peer = nullptr;
         // the tier, the stream and the doorbell the layer ran on, as they were at the dispatch: the joiner runs the body while
@@ -641,7 +647,7 @@ private:
         int tok[kLookupK], row[kLookupK];
         void reset() {
             on = cpu = reading = peer_raised = joiner = false;
-            tl = 0;
+            tl = rows = 0;
             word = 0;
             peer = nullptr;
             tier = nullptr;

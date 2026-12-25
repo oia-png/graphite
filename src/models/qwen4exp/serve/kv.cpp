@@ -5,6 +5,7 @@
 #include "../load/split_budget.hpp"
 #include "admission.hpp"
 #include "engine.hpp"
+#include "prompt_read.hpp"
 #include "regrow_refill.hpp"
 
 #include <optional>
@@ -282,15 +283,13 @@ bool Engine::pipe_land(std::string& e) {
     return false;
 }
 
-bool Engine::kv_drain(std::string& e) {
+bool Engine::drain_work(std::string& e) {
     const basalt::core::OnDevice on0(home_dev());   // (the callers may be on a stage's device: this drain is CUDA0's)
     // the last window's batch commit lands before the cells move (its later stages launch at the settle)
     if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !finish_loan_return(true, e))
         return false;
     apply_pending(true);
     if (!xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }
-    for (const PfPart& p : pf_parts)
-        if (!p.lent.empty()) { e = "elastic KV: a prompt's loan is still out"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) {
         e = std::string("elastic KV: ") + cudaGetErrorString(cudaGetLastError());
         return false;
@@ -305,6 +304,24 @@ bool Engine::kv_drain(std::string& e) {
         }
     }
     return true;
+}
+
+bool Engine::loans_home(std::string& e) {
+    if (!loan_out()) return true;
+    if (!reading_claims.empty() || vis_attached_tokens > 0) {
+        e = "a prompt's loan is still out";
+        return false;
+    }
+    const basalt::core::OnDevice on0(home_dev());
+    return PromptRead(*this, nullptr, nullptr, 0, -1).refill(e);
+}
+
+bool Engine::kv_drain(std::string& e) {
+    if (!drain_work(e)) return false;
+    if (loans_home(e)) return true;
+    e.insert(0, "elastic KV: ");
+    kv_short = true;
+    return false;
 }
 
 void Engine::release_pipe_reserve() {
@@ -424,11 +441,9 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
     };
     auto queue = [&](int64_t pick, int32_t slot, std::string& ferr) {
         const int64_t layer = pick / g.n_expert, ex = pick % g.n_expert;
-        const uint8_t* b = srcp->blob(layer, ex);
-        if (b == nullptr) { ferr = "an expert has no host copy"; return false; }
-        return xc.fill_slot_queued(slot, b, ferr, (int64_t) lay.blob_size(layer, ex));
+        return basalt::core::fill_slot_queued(xc, slot, *srcp, layer, ex, ferr);
     };
-    auto sync = [&](std::string& ferr) { return xc.sync_queued(ferr); };
+    auto sync = [&](std::string& ferr) { return basalt::core::sync_queued(xc, *srcp, ferr); };
     std::vector<RegrowFill> refilled;
     // a failure publishes nothing: host_res and the eviction list stay as they were, and the next regrow (the cache is
     // grown by then, `owed` above) refills the same slots

@@ -154,6 +154,14 @@ public:
         }
     };
     model::Result decode_window(const model::DecodeRequest& r) override;
+    model::Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
+    /// A decode window of `rows` of this session's rows, or of a batch's, is about to run: the record of what they choose
+    /// starts over (core::WindowUses). One card alone: a split's first one starts a window before the kept rows of the last
+    /// are known.
+    void begin_uses(int rows, const model::BatchView* v = nullptr);
+    /// The layers of a decode window of `rows` rows are queued: what their routers almost chose goes to the host behind
+    /// them.
+    void queue_near(int rows);
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result prepare() override;
@@ -200,6 +208,7 @@ public:
     std::string kv_pool_line() const override;
     uint64_t kv_room_wanted(int64_t) override;
     void kv_room_take() override;
+    int64_t follow_ram() override;
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
     // A slot's prompt reads in chunks of the canonical grid. The prompt path shares the expert tier, the CPU pool and the

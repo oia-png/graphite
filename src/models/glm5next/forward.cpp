@@ -58,6 +58,9 @@ namespace {
 constexpr int kHcCoef = kernels::kHcCoef;   // 24: pre(4) + post(4) + comb(16)
 constexpr int kHcMult = kernels::kHcMult;   // the stream count
 
+constexpr const char* kStateLost =
+    "glm5next: a failed or stopped read left the conversation's state unknown: start it over";
+
 }  // namespace
 
 /// One KDA layer's saved state and conv window, as kda_first_ keeps them.
@@ -180,10 +183,21 @@ GlmForward::GlmForward(GlmSession& session, std::string& err)
             return;
         // A prompt chunk's experts batched per expert, when the MMQ products cover every layer's formats; otherwise a
         // chunk runs through the blocks a decode window does.
-        if (prompt_moe_usable(model_.pack())) {
+        if (prompt_moe_usable(model_.pack(), /*swept=*/model_.tier()->visit_reads())) {
             prompt_ = new PromptMoe(model_, session_.stream());
             if (!prompt_->init(err)) return;
             held_bytes_ += prompt_moe_fixed_bytes(model_.pack());
+        }
+        if (model_.tier()->visit_reads()) {   // (the near misses' few hundred KiB are inside the plan's margin)
+            core::NearMisses::Gates gates;
+            gates.layers = geo_.n_model_layers();   // as the tier counts them: nothing notes the dense lead layers'
+            gates.n_expert = geo_.n_expert;
+            gates.n_embd = E;
+            gates.k = geo_.n_used;
+            gates.gate = kernels::RouterGate::Sigmoid;
+            for (int l = 0; l < gates.layers && err.empty(); ++l)
+                gates.bias.push_back(model_.has_experts(l) ? weight(l, "exp_probs_b.bias", err) : nullptr);
+            if (!err.empty() || !near_.open(gates, err)) return;
         }
     }
     // Pack the KDA conv taps once. They arrive as three [conv,1,D] tensors (D contiguous) and kda_front wants
@@ -490,6 +504,10 @@ bool GlmForward::first_row_back(std::string& err) {
 }
 
 bool GlmForward::settle_at(int64_t pos, std::string& err) {
+    if (kda_end_ == kNowhere) {
+        err = kStateLost;
+        return false;
+    }
     if (pos == kda_end_ || (pos == 0 && kda_end_ < 0)) return true;
     if (kda_first_ && pos > 0 && pos == kda_first_pos_) {
         if (!first_row_back(err)) return false;
@@ -523,18 +541,34 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
               std::to_string(session_.caches().context()) + "-token cache";
         return false;
     }
+    if (pos > 0 && kda_end_ == kNowhere) { err = kStateLost; return false; }
     if (n_tokens > cap_ && !grow(n_tokens, err)) return false;
+    struct Pass {   // a way out before the end leaves the layers' caches at different rows
+        GlmForward& f;
+        bool through = false;
+        ~Pass() {
+            if (through) return;
+            if (f.prompt_) f.prompt_->close_sweep();
+            f.uses_.begin();
+            f.restored(kNowhere);
+        }
+    } pass{*this};
     // A window that starts one row into the last one: the engine kept only that window's first row, so the KDA caches
     // go back to where that row left them. Every other cache is indexed by position and is written again in order.
     if (kda_first_ && pos > 0 && pos != kda_end_ && pos == kda_first_pos_ && !first_row_back(err)) return false;
     kda_first_pos_ = kda_first_ && n_tokens > 1 && n_tokens <= kExpertRows ? pos + 1 : -1;
     kda_end_ = pos + n_tokens;
+    uses_.begin();
+    for (int t = 0; n_tokens <= kExpertRows && t < n_tokens; ++t) uses_.add(nullptr, t);   // (one session's, so without its name)
     // The tier counts tokens for its placement bookkeeping; a window is one row per token.
     if (core::ExpertTier* tier = model_.tier()) {
         tier->begin_token(n_tokens);
         if (prompt_ && n_tokens > kExpertRows) {
             tier->settle();   // a prompt reads the places, so the copies land first
             prompt_->ring_begin(n_tokens);
+            if (prompt_->swept()) (void) prompt_->open_sweep();
+        } else if (prompt_) {
+            prompt_->close_sweep();   // a window's lookups move the places
         }
     }
     Scratch* s = s_;
@@ -571,6 +605,10 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
     float* x = s->streams[0];
     float* other = s->streams[1];
     for (int il = 0, nl = geo_.n_model_layers(); il < nl; ++il) {
+        if (stop_ && *stop_ && (*stop_)()) {
+            stopped_ = true;
+            return true;
+        }
         // --- the attention sublayer: its own mixes first, then the collapse those mixes feed, then the expansion
         // back. Each sublayer collapses with its own hyper-connection's `pre` (the reference's attn_hc / ffn_hc), and
         // the same mix set also carries the post/comb that expand that sublayer's own branch output.
@@ -642,7 +680,14 @@ bool GlmForward::run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, 
     // The drafter's cache rows this window completes. It runs inside the window's own pass because everything it
     // reads - the collapsed hiddens, the indexer's cells, the scratch - belongs to this window.
     if (drafts_ && !mtp_rows(tokens, n_tokens, pos, err)) return false;
-    return ck(core::window_sync::host_sync(session_.stream()), "the forward pass", err);
+    near_.end_window(n_tokens, session_.stream());
+    pass.through = ck(core::window_sync::host_sync(session_.stream()), "the forward pass", err);
+    return pass.through;
+}
+
+void GlmForward::kept(int rows) {
+    model::ModelSession* const own = nullptr;
+    if (core::ExpertTier* const tier = model_.tier()) uses_.keep(*tier, &near_, &own, &rows, 1);
 }
 
 bool GlmForward::copy_logits(float* out, std::string& err) {

@@ -37,7 +37,13 @@ ExpertSweep::~ExpertSweep() {
 
 bool ExpertSweep::fits(const ExpertTier& tier) { return tier.peers().empty(); }
 
-bool ExpertSweep::open(ExpertTier& tier, uint8_t* staging, int group, uint64_t slot, std::string& err) {
+uint64_t ExpertSweep::turn_bytes(const ExpertTier& tier) {
+    uint64_t most = 0;
+    for (int l = 0; tier.by_units() && l < tier.layers(); ++l) most = std::max(most, tier.down_part(l).bytes);
+    return (most + 255) / 256 * 256;
+}
+
+bool ExpertSweep::open(ExpertTier& tier, uint8_t* staging, int group, uint64_t slot, std::string& err, int first, uint64_t turn) {
     close();
     if (!fits(tier) || group < 1 || staging == nullptr) {
         err = "no sweep over these experts";
@@ -61,7 +67,8 @@ bool ExpertSweep::open(ExpertTier& tier, uint8_t* staging, int group, uint64_t s
         made_ = true;
     }
     const uint64_t each = (slot + kPage - 1) / kPage * kPage;
-    if (cudaHostAlloc((void**) &pinned_, (size_t) ((kFileBuffers + kRamBuffers) * each), cudaHostAllocDefault) != cudaSuccess) {
+    ram_n_ = (int) std::clamp<uint64_t>(kBufferBytes / each, kFileBuffers + kRamBatch, kFileBuffers + kRamBuffers) - kFileBuffers;
+    if (cudaHostAlloc((void**) &pinned_, (size_t) ((uint64_t) (kFileBuffers + ram_n_) * each), cudaHostAllocDefault) != cudaSuccess) {
         (void) cudaGetLastError();
         pinned_ = nullptr;
         err = "cannot pin the prompt's buffers of the experts off the card";
@@ -73,13 +80,16 @@ bool ExpertSweep::open(ExpertTier& tier, uint8_t* staging, int group, uint64_t s
         b.load = kUnused;
     };
     for (int i = 0; i < kFileBuffers; ++i) reset(file_[(size_t) i], i);
-    for (int i = 0; i < kRamBuffers; ++i) reset(ram_[(size_t) i], kFileBuffers + i);
+    for (int i = 0; i < ram_n_; ++i) reset(ram_[(size_t) i], kFileBuffers + i);
     tier_ = &tier;
     staging_ = staging;
     group_ = group;
     slot_ = slot;
+    turn_ = turn;
+    for (auto& t : turns_) t.clear();
     layer_ = -1;
-    next_ = ahead_ = 0;   // the first layer's experts are read ahead at once
+    next_ = first;   // its experts are read ahead at once
+    ahead_ = 0;
     bad_copy_ = false;
     loads_.clear();
     groups_.clear();
@@ -167,10 +177,23 @@ void ExpertSweep::plan(int layer, const int32_t* bounds, const uint8_t** addr) {
     ahead_ = 0;
 }
 
-void ExpertSweep::send(Load& load, const uint8_t* from) {
+void ExpertSweep::send(Load& load, const uint8_t* from, uint32_t units) {
+    const uint64_t bytes = tier_->expert_bytes(layer_, load.expert);
     const int h = load.group & 1;
-    if (cudaMemcpyAsync(load.to, from, (size_t) tier_->expert_bytes(layer_, load.expert), cudaMemcpyHostToDevice, copy_[h]) != cudaSuccess)
-        bad_copy_ = true;
+    const auto part = [&](uint8_t* to, uint64_t lo, uint64_t hi) {
+        if (hi > lo && cudaMemcpyAsync(to, from + lo, (size_t) (hi - lo), cudaMemcpyHostToDevice, copy_[h]) != cudaSuccess) bad_copy_ = true;
+    };
+    if (units == 0) {
+        part(load.to, 0, bytes);
+    } else {
+        const ExpertTier::DownPart d = tier_->down_part(layer_);
+        uint8_t* const by_unit = staging_ + 2 * (uint64_t) group_ * slot_ + kPage + (uint64_t) (load.to - staging_) / slot_ * turn_;
+        part(load.to, 0, d.off);
+        part(by_unit, d.off, d.off + d.bytes);
+        part(load.to + d.off + d.bytes, d.off + d.bytes, bytes);
+        turns_[h].push_back({by_unit, load.to + d.off, units});
+        ++totals_.turned;
+    }
     --groups_[(size_t) load.group].left;
 }
 
@@ -243,7 +266,7 @@ void ExpertSweep::serve_ram(size_t launched, bool& moved) {
         jobs_.clear();
         moved = true;
     }
-    for (int i = 0; i < kRamBuffers; ++i) {
+    for (int i = 0; i < ram_n_; ++i) {
         Buffer& b = ram_[(size_t) i];
         if (b.state == Buffer::leaving && cudaEventQuery(b.out) != cudaErrorNotReady) b.state = Buffer::idle;
         if (b.state != Buffer::full || !open_for(launched, loads_[(size_t) b.load])) continue;
@@ -253,19 +276,24 @@ void ExpertSweep::serve_ram(size_t launched, bool& moved) {
         b.state = Buffer::leaving;
         moved = true;
     }
-    // the next experts: from a page-locked place that has rows the card copies by itself, the others through a buffer
+    // the next experts: from a page-locked place the card copies by itself, the others go through a buffer, a batch of them at
+    // a time (one of a few would hold the workers up for as long)
     if (!jobs_.empty()) return;
+    const int batch = std::min(kRamBatch, ram_n_ / 2);   // (the others are on their way to the card meanwhile)
+    int idle = 0;
+    for (int i = 0; i < ram_n_; ++i) idle += ram_[(size_t) i].state == Buffer::idle;
+    if (idle < batch && (size_t) idle < of_ram_.size() - ram_at_) return;
     int at = 0;
     for (; ram_at_ < of_ram_.size(); ++ram_at_) {
         Load& l = loads_[(size_t) of_ram_[ram_at_]];
         const int32_t place = tier_->place_of(layer_, l.expert);
-        const bool rows = place < 0 || !tier_->by_units() || tier_->place_units(place) == 0;
-        if (rows && tier_->ram_registered(layer_, l.expert)) {   // (false for a mapped file's)
+        const uint32_t units = place < 0 || !tier_->by_units() ? 0 : tier_->place_units(place);
+        if (tier_->ram_registered(layer_, l.expert) && (units == 0 || turn_ > 0)) {   // (false for a mapped file's)
             if (!open_for(launched, l)) break;
-            send(l, tier_->pinned_blob(layer_, l.expert));
+            send(l, tier_->pinned_blob(layer_, l.expert), units);
         } else {
-            while (at < kRamBuffers && ram_[(size_t) at].state != Buffer::idle) ++at;
-            if (at == kRamBuffers) break;
+            while (at < ram_n_ && ram_[(size_t) at].state != Buffer::idle) ++at;
+            if (at == ram_n_ || (int) jobs_.size() == batch) break;
             Buffer& b = ram_[(size_t) at];
             b.load = of_ram_[ram_at_];
             b.layer = layer_;
@@ -315,6 +343,11 @@ bool ExpertSweep::run(cudaStream_t st, int next, const std::function<void(int e0
             const Group& g = groups_[launched];
             const int h = (int) (launched & 1);
             const auto note = [&](cudaError_t ce) { bad_copy_ = bad_copy_ || ce != cudaSuccess; };
+            if (auto& t = turns_[h]; !t.empty()) {
+                const ExpertTier::DownPart d = tier_->down_part(layer_);
+                note(kernels::mxfp4_units_to_rows(t.data(), (int) t.size(), d.n_ff, d.n_out, copy_[h]));
+                t.clear();
+            }
             note(cudaEventRecord(in_[h], copy_[h]));
             note(cudaStreamWaitEvent(st, in_[h], 0));
             products(g.lo, g.hi);

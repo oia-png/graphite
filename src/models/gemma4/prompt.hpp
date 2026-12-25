@@ -7,13 +7,20 @@
 // buffer the attention reads in place. A chunk leaves the caches as decode windows of the same tokens would: a window
 // layer's ring holds the window and a chunk, so the chunk's keys go straight to their cells. A picture's rows take the place
 // of the token embeddings and are read as one chunk whose window layers attend both ways among its rows.
+//
+// The experts off the card pass a staging of two halves. With homes on the card a half holds a layer's RAM experts whole,
+// copied in while the layer before the one before it runs. Where the card holds copies only (Gemma4Model::swept) a layer's
+// experts pass it a group at a time, from their RAM places or from the pack (core::ExpertSweep), and only the ones the
+// chunk's rows chose: the host waits for each layer's routing.
 #pragma once
 
+#include "basalt/core/expert_sweep.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -32,19 +39,24 @@ public:
     /// has their room.
     void park();
     bool unpark(std::string& err);
-    /// Before a call's chunks (or picture), with experts: the experts' tables as the tier places them, the ones off the
-    /// card in a staging that each layer's RAM experts are copied into while the layer before the one before it runs; `end`
-    /// gives the staging back.
-    bool begin(cudaStream_t st, std::string& err);
+    /// Before a call's chunks (or picture), with experts: the experts' tables as the tier places them and the staging of the
+    /// ones off the card; nothing where a sweep is open already. `windows` is set when a sweep finds no room for its
+    /// staging: the rows go through decode windows then. `end` gives the staging back.
+    bool begin(cudaStream_t st, bool& windows, std::string& err);
     void end();
     /// The device bytes init takes for a model of geometry `g`, MLP width `n_ff_pad` (NVFP4 or FP8), `context` positions and
     /// caches of `kv`; `mxfp8`: some layer's experts are MXFP8 (their buffers are carved too).
     static uint64_t bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8);
+    /// The staging of a swept prompt, for experts of `slot` bytes: two groups.
+    static uint64_t sweep_bytes(uint64_t slot);
     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
-    /// (model/beside.hpp), at most two slices in flight.
-    void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
+    /// (model/beside.hpp), at most two slices in flight. Throws when an expert or a token's row cannot be brought in. A
+    /// swept chunk, whose layers wait for the drive, asks `stop` (it may be empty) before each: false after a yes, the
+    /// chunk's rows not in the caches.
+    bool chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st,
+               const std::function<bool()>& stop, bool paced = false);
     /// The stream a chunk read beside decode windows runs on (the greatest priority: the windows take what it leaves).
     cudaStream_t beside_stream() const { return beside_; }
     /// One picture: its `rows` (at most kChunk) embedding rows (host [rows][n_embd]) at positions pos0.., as chunk() reads
@@ -52,18 +64,28 @@ public:
     void picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st);
 
 private:
-    // positions pos0.. (and the tokens, when given) to the card
+    // positions pos0.. (and the tokens' rows of the embedding, when given) to the card
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
-    // the layers over the chunk's rows in x_, the positions staged
-    void layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
+    // the layers over the chunk's rows in x_, the positions staged; false when `stop` ended them early
+    bool layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st,
+                const std::function<bool()>& stop, bool paced = false);
     struct Carve;
     void layout(Carve& c, const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8);
+    // `bytes` of staging, zeroed: the products' last loads read past a blob
+    bool take_staging(uint64_t bytes);
+    bool begin_swept(cudaStream_t st, bool& windows, std::string& err);
     // layer l's RAM experts into staging buffer l % 2, once the layer that read it last is done
     void issue(int l);
+    // a swept layer: the experts its rows chose, a group at a time
+    void sweep(int l, int rows, cudaStream_t st);
+    // the products of the experts [e0, e0 + n) of a layer: `pairs` pairs from pair r0 of the sorted ones on, `bounds`
+    // [n + 1] theirs from 0; `blocks` as most_blocks gives them
+    void products(int l, int e0, int n, const int32_t* bounds, int64_t r0, int64_t pairs, int64_t blocks, int rows,
+                  cudaStream_t st);
 
     const Gemma4Model* m_ = nullptr;
     void* base_ = nullptr;
-    int32_t* io_h_ = nullptr;          // pinned: tokens [kChunk], positions [kChunk]
+    int32_t* io_h_ = nullptr;          // pinned: tokens' rows [kChunk], positions [kChunk]
     cudaEvent_t staged_ = nullptr;     // the last chunk's staging read
     int32_t* io_ = nullptr;            // device: the same
     float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr, *xn_ = nullptr;   // [C][E]
@@ -74,6 +96,7 @@ private:
     float* gsm_ = nullptr;                                                    // and their token scales [C]
     float *rlog_ = nullptr, *rw_ = nullptr;
     int32_t *ids_ = nullptr, *bounds_ = nullptr, *tok_ = nullptr, *dst_ = nullptr, *exp_ = nullptr;
+    int32_t* rel_ = nullptr;                                                  // a swept group's own bounds
     int32_t *tile_off_ = nullptr, *blk_off_ = nullptr;
     void* sort_scr_ = nullptr;
     void *a4x_ = nullptr, *a4h_ = nullptr;
@@ -100,6 +123,13 @@ private:
     cudaEvent_t copied_[2] = {}, done_[2] = {};
     cudaEvent_t pace_[2] = {};           // a paced chunk's last two slices
     cudaStream_t beside_ = nullptr;
+    // a sweep (begin .. end, over the same staging): the bounds of a layer's sorted pairs on the host, the event behind
+    // them, the blobs' addresses it gives, the stream its products run on
+    core::ExpertSweep sweep_;
+    int32_t* bounds_h_ = nullptr;            // pinned [n_expert + 1]
+    cudaEvent_t routed_ = nullptr;
+    std::vector<const uint8_t*> addr_;
+    cudaStream_t on_ = nullptr;
 };
 
 }  // namespace basalt::models::gemma4

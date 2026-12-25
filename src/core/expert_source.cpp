@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/file_places.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -217,6 +218,35 @@ bool home_region_used(const HomeRegion& r, const std::vector<uint64_t>& offsets)
 FileExpertSource::FileExpertSource() = default;
 FileExpertSource::~FileExpertSource() { close(); }
 
+bool FileExpertSource::map(std::string& err) {
+    platform::MapOptions mo;
+    mo.offset = file_off_;
+    mo.bytes = mapped_bytes_;
+    mo.shared = true;
+    std::string map_err;
+    auto view = platform::MappedFile::open_ro(path_, &map_err, mo);
+    if (!view) {
+        err = "FileExpertSource: " + map_err;
+        return false;
+    }
+    // A plain descriptor for the prompt path's positional reads: the view stays read-only for the compute.  The
+    // bulk fills read it unbuffered through the loader.  A failure here is not fatal - the caller
+    // falls back to copying from the view.
+    fd_ = platform::open_fd_utf8(path_);
+    view_ = std::move(*view);
+    base_ = view_.data();
+    return true;
+}
+
+void FileExpertSource::end_view() {
+    advise_worker_.reset();   // stop and join before the view goes
+    platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
+    view_.reset();
+    platform::close_fd(fd_);
+    fd_ = -1;
+    base_ = nullptr;
+}
+
 bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t n_expert, std::string& err) {
     close();
     if (n_layers <= 0 || n_expert <= 0) { err = "FileExpertSource: the geometry is empty"; return false; }
@@ -326,25 +356,17 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
         err = buf;
         return false;
     }
-    platform::MapOptions mo;
-    mo.offset = experts.offset;
-    mo.bytes = want;
-    mo.shared = true;
-    std::string map_err;
-    auto view_map = platform::MappedFile::open_ro(path, &map_err, mo);
-    if (!view_map) { err = "FileExpertSource: " + map_err; return false; }
-    // A plain descriptor for the prompt path's positional reads: the view stays read-only for the compute.  The
-    // bulk fills read it unbuffered through the loader.  A failure here is not fatal - the caller
-    // falls back to copying from the view.
-    fd_ = platform::open_fd_utf8(path);
     path_ = path;
-    view_ = std::move(*view_map);
     file_off_ = experts.offset;
-    base_ = view_.data();
+    mapped_bytes_ = want;
+    if (!map(err)) {
+        path_.clear();
+        file_off_ = mapped_bytes_ = 0;
+        return false;
+    }
     blobs_ = (int64_t) blob_count;
     n_layers_ = n_layers;
     n_expert_ = n_expert;
-    mapped_bytes_ = want;
     layer_offsets_ = std::move(layer_offsets);
     layer_blob_bytes_ = std::move(layer_blob_bytes);
     expert_bytes_ = std::move(expert_bytes);
@@ -355,7 +377,11 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
 void FileExpertSource::close() {
     // Keep a concurrent advice request from starting another worker until the source is closed.
     std::lock_guard<std::mutex> g(advise_mu_);
-    advise_worker_.reset();   // stop and join before clearing the source buffers
+    end_view();
+    home_.reset();   // (its thread writes into the places)
+    ring_.reset();   // (its reads are the places')
+    places_.reset();
+    own_blob_ = {};
     repin_join();
     if (complement_arena_ != nullptr) {
         if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
@@ -427,12 +453,7 @@ void FileExpertSource::close() {
     ram_reads_.store(0);
     file_read_bytes_.store(0);
     file_us_.store(0);
-    basalt::platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
-    view_.reset();
-    platform::close_fd(fd_);
-    fd_ = -1;
     path_.clear();
-    base_ = nullptr;
     blobs_ = 0;
     n_layers_ = 0;
     n_expert_ = 0;
@@ -446,6 +467,33 @@ void FileExpertSource::close() {
 }
 
 
+bool ExpertSource::queue_card_copy(int64_t layer, int64_t expert, void* dst, void* stream, std::string& err) {
+    const uint8_t* b = blob(layer, expert);
+    if (b == nullptr || dst == nullptr) {
+        err = "expert " + std::to_string(expert) + " of layer " + std::to_string(layer) +
+              (b == nullptr ? " is not readable" : " has no slot on the card");
+        return false;
+    }
+    const cudaError_t e = cudaMemcpyAsync(dst, b, (size_t) basalt::kernels::cpu::expert_layout().blob_size(layer, expert),
+                                          cudaMemcpyHostToDevice, (cudaStream_t) stream);
+    if (e != cudaSuccess) err = std::string("copying an expert to the card: ") + cudaGetErrorString(e);
+    return e == cudaSuccess;
+}
+
+bool fill_slot_queued(ExpertCache& cache, int32_t slot, ExpertSource& src, int64_t layer, int64_t expert, std::string& err) {
+    if (!src.queue_card_copy(layer, expert, cache.device_slot(slot), nullptr, err)) return false;
+    cache.note_filled(1);
+    return true;
+}
+
+bool sync_queued(ExpertCache& cache, ExpertSource& src, std::string& err) {
+    const bool out = src.flush_card_copies(err);
+    std::string sync_err;
+    const bool in = cache.sync_queued(sync_err);
+    if (out && !in) err = sync_err;
+    return out && in;
+}
+
 bool ExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     const uint8_t* b = blob(layer, expert);
     if (b == nullptr || dst == nullptr) return false;
@@ -455,6 +503,10 @@ bool ExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
 
 bool FileExpertSource::copy_from_files(int64_t layer, int64_t expert, uint8_t* dst) const {
     if (dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    if (places_) {
+        std::string err;
+        return places_->copy((int) layer, (int) expert, dst, /*around=*/false, err);
+    }
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr) return false;
     std::memcpy(dst, b, (size_t) blob_bytes_at(layer, expert));
@@ -517,7 +569,7 @@ uint64_t FileExpertSource::expert_bytes() const {
 }
 
 bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
-    if (base_ == nullptr || dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_)
+    if (blobs_ == 0 || dst == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_)
         return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t bytes = blob_bytes_at(layer, expert);
@@ -534,7 +586,7 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     if (!copy_from_files(layer, expert, dst)) return false;
     file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
                        std::memory_order_relaxed);
-    file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    if (!places_) file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);   // (the places count their own)
     return true;
 }
 
@@ -588,7 +640,7 @@ const uint8_t* FileExpertSource::host_at(uint64_t off, uint64_t bytes) const {
 }
 
 const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
-    if (base_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
+    if (blobs_ == 0 || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t bytes = blob_bytes_at(layer, expert);
     const uint8_t* result = nullptr;
@@ -604,7 +656,10 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
             from_files = false;
         }
     }
-    if (from_files) {
+    if (from_files && places_) {
+        own_blob_.resize(std::max(own_blob_.size(), (size_t) bytes));
+        if (copy_from_files(layer, expert, own_blob_.data())) result = own_blob_.data();
+    } else if (from_files) {
         result = mapped_blob(layer, expert);
         if (result != nullptr)
             file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);

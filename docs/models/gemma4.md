@@ -23,7 +23,7 @@ Built from Google's BF16 checkpoint and, for drafting, its assistant drafter by
   multiple of 128. With `--mlp-nvfp4` the MLP's three projections are NVFP4 planes (rounded once as the experts are): the
   31B in FP8 (29 GiB of projections) does not fit a 32 GB card beside its caches.
 - Output head (the tied embedding, or `lm_head.weight` when untied): FP8 E4M3 rows with an FP32 scale per row. Token embedding
-  BF16, kept in RAM.
+  BF16, kept in RAM (some of its rows while experts stay in the file: [Memory](#memory)).
 - Router F32 with its input scale folded in; norms and layer scalars F32.
 - The assistant drafter's projections and head FP8 the same way.
 - Vision tower and its projection into the text model's width: BF16 and F32 as stored (`vision/mmproj`, 1.1 GiB). The 12B
@@ -72,7 +72,8 @@ The `gemma4` architecture (code in `src/models/gemma4`):
 
 The projections and the head sit on the main card; the embedding stays in RAM. The 26B A4B's routed experts are placed by
 the shared expert tier: every one the card holds beside the caches is a home there (all of them on a 32 GB card), the rest,
-the least routed first by the shipped profile (`data/profiles/gemma4-30x128.prof`), are homes in page-locked RAM.
+the least routed first by the shipped profile (`data/profiles/gemma4-30x128.prof`), are homes in page-locked RAM. What RAM
+cannot hold either stays in the pack (*Experts in the file*, below).
 
 - **Decode:** the card computes its experts from a table of their slots; a layer whose rows route to a RAM expert hands
   those rows to the host through mapped memory, the CPU pool computes them while the card computes its own, and the card
@@ -80,6 +81,19 @@ the least routed first by the shipped profile (`data/profiles/gemma4-30x128.prof
   in the room beside the homes. With every expert on the card the windows hold no hand-off at all.
 - **Prompt:** a chunk reads every expert on the card: each layer's RAM experts are copied to a staging on the card (two
   layers' buffers, one filling while the other is read), whose room the copies beside the homes give up for the prompt.
+- **Experts in the file:** the card then holds copies only, of the experts in use, and RAM is one pool of places for all
+  layers ([how](../design/expert-executor.md)). A window that routes to an expert in the file has it read whole, around the
+  OS file cache, into the place of one used longest ago, while the CPU computes the experts already in RAM. A prompt chunk
+  of more than 320 rows reads each expert its rows chose once and passes it over the card with the others, from RAM or from
+  the file, through a staging of two groups of 16 experts that the copies past the fewest give up for the prompt; a shorter
+  piece would read nearly as many for fewer rows, so it goes through decode windows (a picture never does). The embedding
+  keeps 16,384 of its rows in RAM and reads the others from the pack as tokens name them; a draft made from a row that is not
+  there may be wrong, which costs the draft alone. Nothing maps the pack or keeps it open through the cache, and no other
+  program should: on Windows an open copy slows every read. When other programs need RAM, the tier gives back places that the
+  driver has not pinned and takes them again once there is room. A `--resident-budget-gib` that leaves the OS file cache room
+  for the rest keeps the pack mapped and the homes on the card; the start's `file experts:` line says so. `TIER final: N
+  experts read into the RAM tier` counts the reads at exit. A card without room for one home a layer beside a prompt's staging
+  holds copies too, with the rest in RAM, and a prompt chunk of any length passes its experts over it the same way.
 
 The sliding layers' rings are a fixed size; the full layers' cells grow with `--max-context`, up to the models' 262,144.
 Served on one card, every pack backs its slots' caches from the KV pool ([continuous batching](../architecture/continuous.md)):

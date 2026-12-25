@@ -185,6 +185,9 @@ private:
     void prefetch_loop(int nl);
     // prefill_ffn.cpp
     void dense(const DevTensor* w, int rows, int cols, const void* xq, int nc, float* dst, void* stream);
+    /// Reads experts of the file into host memory, all of them before it returns: through the tier's own reads where its
+    /// lookups read the file (a cached descriptor of the pack would slow those), else through the model's descriptor.
+    bool read_experts(const std::vector<core::FileReads::Blob>& blobs);
 
     template <class P>
     bool dev(P*& p, size_t bytes) {

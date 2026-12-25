@@ -63,10 +63,11 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.total = ask.cards[0].total;
     c.reserve = (uint64_t) m.vram_reserve().mib << 20;
     // plan(): every dense tensor to the card, one allocation each with the bytes its products read past the end; the token
-    // embedding in host memory, the Engram table in the file (or RAM)
+    // embedding in host memory (some of its rows where experts stay in the file), the Engram table in the file (or RAM)
     for (const auto& [name, t] : m.pack_.tensors) {
         if (name == "token_embd.weight") {
-            p.host.pinned += t.bytes;
+            const uint64_t rows = (uint64_t) std::max(g.n_vocab, 1);
+            p.host.pinned += m.reads_experts(req, t.bytes) ? t.bytes / rows * std::min<uint64_t>(kTokenRows, rows) : t.bytes;
             continue;
         }
         if (name == "per_layer_token_embd.weight") continue;
@@ -122,6 +123,7 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.modules = r.modules;
     t.caches = r.caches;
     t.vram_floor = c.reserve;
+    t.lookup_picks = spec.lookup_picks(g.n_expert);
     t.cap = req.expert_cache > 0 ? req.expert_cache / n_moe : -1;
     platform::HostMemory hm;
     t.host_available = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;

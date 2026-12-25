@@ -58,9 +58,12 @@ public:
     /// `table_offset` is the byte offset of row 0 in the file and `n_rows` the row count; both come from a
     /// validated GGUF parse (PleTable::open checks the table exactly fills the file from there).
     /// A worker thread submits and reaps reads, so `issue` costs the caller no ReadFile calls.
-    /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page.
+    /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page. `beside_cached_reads`: the table is
+    /// a section of a model file that is also mapped or read through the file cache, so its rows are too, side by side;
+    /// false once nothing else of the file is (the experts' reads go around the cache then, and so do these:
+    /// platform::DirectFile::open says why).
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-              uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES);
+              uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES, bool beside_cached_reads = true);
     /// Rows of a table held whole in memory (`--ple-io ram`) instead of per-lookup SSD reads: `rows` is the table,
     /// `n_rows` rows of `row_bytes`, which the opener keeps in memory until close() and fills before the first
     /// issue() (core::RamTable takes the memory and queues the fill in the start's one pass).
@@ -68,6 +71,8 @@ public:
     uint32_t row_bytes() const;
     void close();
     bool is_open() const;
+    /// Whether its reads go through the OS file cache (open's `beside_cached_reads`).
+    bool cached() const;
     /// Bytes of the table `open_ram` reads from memory (0 in direct mode or when closed).
     uint64_t ram_bytes() const;
 

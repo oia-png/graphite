@@ -1,6 +1,8 @@
 // src/models/hy4flash/session_ring.cpp - Session expert ring and file reads, the CPU share and plan, share layers and the away staging, and the zero-copy checks.
 #include "models/hy4flash/session_internal.hpp"
 
+#include <climits>
+
 namespace basalt::models::hy4flash {
 
 // The bytes the prompt products read past the last expert of a buffer of blobs: the last row of a matrix whose rows are not a
@@ -156,21 +158,24 @@ void Session::ring_close() {
     }
 }
 
-// The main card's experts of tier layer `tl` packed into its slot, on the copy stream once the layer that used the slot is done.
+// The main card's experts of tier layer `tl` packed into its slot, on the copy stream once the layer that used the slot is
+// done. False when one of them did not go out: the slot then holds none, and the layer stages its experts in groups.
 bool Session::ring_copy(int tl) {
     const int slot = tl & 1;
     const ExpertLayer& el = m_.pack().experts[(size_t) (tl + tier_lo_c_)];
     uint8_t* base = ring_ + (size_t) slot * (size_t) ring_cap_ * stride_;
     std::vector<int32_t>& pos = ring_pos_[slot];
     pos.assign((size_t) g_.n_expert, -1);
-    cudaStreamWaitEvent(copy_, ring_done_[slot], 0);
-    // runs of experts in RAM at an even spacing go in one strided copy
+    cudaError_t ce = cudaStreamWaitEvent(copy_, ring_done_[slot], 0);
+    // runs of experts in RAM at an even spacing go in one strided copy where each layer has places of its own; in the one
+    // pool of all layers two neighbours may lie in two allocations, so each goes by itself
+    const bool runs = !tier_->visit_reads();
     const std::vector<uint8_t>* away = (size_t) tl < away_.size() && !away_[(size_t) tl].empty() ? &away_[(size_t) tl] : nullptr;
     auto gone = [&](int x) { return away && (*away)[(size_t) x]; };   // the second card computes it
     std::vector<std::pair<int, uint8_t*>> file;   // only the pack holds them
     const bool zc = prompt_pinned_ && layer_zero_copy(el);   // only the pinned staging reads the VRAM pointers
     int e = 0, p = 0;
-    while (e < g_.n_expert && p < ring_cap_) {
+    while (ce == cudaSuccess && e < g_.n_expert && p < ring_cap_) {
         if (gone(e)) {
             ++e;
             continue;
@@ -184,46 +189,55 @@ bool Session::ring_copy(int tl) {
         if (src.pinned) {
             int n = 1;
             ptrdiff_t gap = 0;
-            while (e + n < g_.n_expert && p + n < ring_cap_) {
+            while (runs && e + n < g_.n_expert && p + n < ring_cap_) {
                 if (gone(e + n)) break;
                 const core::ExpertTier::Source nx = tier_->locate(tl, e + n);
                 if (!nx.pinned) break;
                 const ptrdiff_t d = (const uint8_t*) nx.pinned - (const uint8_t*) src.pinned - (ptrdiff_t) (n - 1) * gap;
                 if (n == 1) gap = (const uint8_t*) nx.pinned - (const uint8_t*) src.pinned;
                 else if (d != gap) break;
-                if (gap < (ptrdiff_t) el.blob_bytes) break;
+                if (gap < (ptrdiff_t) el.blob_bytes || gap > INT_MAX) break;   // (the widest pitch a copy takes)
                 ++n;
             }
             if (n > 1) {
-                cudaMemcpy2DAsync(dst, stride_, src.pinned, (size_t) gap, el.blob_bytes, (size_t) n, cudaMemcpyHostToDevice, copy_);
+                ce = cudaMemcpy2DAsync(dst, stride_, src.pinned, (size_t) gap, el.blob_bytes, (size_t) n,
+                                       cudaMemcpyHostToDevice, copy_);
             } else {
-                cudaMemcpyAsync(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
+                ce = cudaMemcpyAsync(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
             }
             for (int j = 0; j < n; ++j) pos[(size_t) (e + j)] = p + j;
             e += n;
             p += n;
             continue;
         }
-        if (src.dev) cudaMemcpyAsync(dst, src.dev, el.blob_bytes, cudaMemcpyDeviceToDevice, copy_);
-        else if (src.peer) cudaMemcpyPeerAsync(dst, m_.device(), src.peer, tier_->peer_for(tl)->device(), el.blob_bytes, copy_);
-        else file.emplace_back(e, dst);
+        if (src.dev)
+            ce = cudaMemcpyAsync(dst, src.dev, el.blob_bytes, cudaMemcpyDeviceToDevice, copy_);
+        else if (src.peer)
+            ce = cudaMemcpyPeerAsync(dst, m_.device(), src.peer, tier_->peer_for(tl)->device(), el.blob_bytes, copy_);
+        else
+            file.emplace_back(e, dst);
         pos[(size_t) e] = p;
         ++e;
         ++p;
     }
-    if (!file.empty()) {
-        std::string err;
-        if (!copy_from_file(tl, file, copy_, err)) {
-            basalt::log::error("basalt hy4flash", "%s", err.c_str());
-            return false;
-        }
+    std::string err;
+    const bool read = ce != cudaSuccess || file.empty() || copy_from_file(tl, file, copy_, err);
+    if (read && ce == cudaSuccess) ce = cudaEventRecord(ring_copied_[slot], copy_);
+    if (read && ce == cudaSuccess) return true;
+    if (ce != cudaSuccess) {
+        cudaGetLastError();
+        err = "copying the experts of layer " + std::to_string(tl + tier_lo_c_) + " to the card failed: ";
+        err += cudaGetErrorString(ce);
     }
-    cudaEventRecord(ring_copied_[slot], copy_);
-    return true;
+    basalt::log::error("basalt hy4flash", "%s", err.c_str());
+    pos.assign((size_t) g_.n_expert, -1);
+    cudaStreamSynchronize(copy_);   // the copies that went out are done with their places
+    return false;
 }
 
 bool Session::file_open(std::string& err) {
-    if (file_host_[0] && file_host_[1]) return true;
+    // (of a split's parts one may read through its tier and the other map the pack: the buffers are both parts')
+    if (file_host_[0] && file_host_[1] && (tier_->visit_reads() || file_reads_.is_open())) return true;
     for (int i = 0; i < 2; ++i) {
         if (file_host_[i]) continue;
         if (cudaMallocHost((void**) &file_host_[i], (size_t) kStageExperts * stride_) != cudaSuccess) {
@@ -233,11 +247,26 @@ bool Session::file_open(std::string& err) {
             return false;
         }
     }
-    if (!file_reads_.is_open() && !file_reads_.open(m_.path(), m_.fd(), err)) {
+    if (!tier_->visit_reads() && !file_reads_.is_open() && !file_reads_.open(m_.path(), m_.fd(), err)) {
         file_close();
         return false;
     }
     return true;
+}
+
+// Experts of the pack into host memory, all of them before it returns: through the tier's own reads where its lookups read
+// the file (another reader of the pack, through the file cache, slows those), else through the session's.
+bool Session::read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err) {
+    if (!tier_->visit_reads()) {
+        file_reads_.start(blobs);
+        return file_reads_.wait(err);
+    }
+    core::FileReads& reads = tier_->file_reads();
+    std::vector<uint64_t> out;
+    for (const core::FileReads::Blob& b : blobs) out.push_back(reads.submit(b, /*urgent=*/true));
+    bool ok = true;
+    for (const uint64_t t : out) ok = reads.wait_for(t, err) && ok;   // each of them: none lands in a buffer used again
+    return ok;
 }
 
 void Session::file_close() {
@@ -291,8 +320,7 @@ bool Session::copy_from_file(int tl, const std::vector<std::pair<int, uint8_t*>>
         blobs.clear();
         for (size_t i = 0; i < n; ++i)
             blobs.push_back({base + (uint64_t) to[b0 + i].first * el.blob_bytes, el.blob_bytes, file_host_[h] + stride_ * i});
-        file_reads_.start(blobs);
-        if (!file_reads_.wait(err)) {
+        if (!read_blobs(blobs, err)) {
             err = "reading experts of layer " + std::to_string(l) + " from the pack failed: " + err;
             return false;
         }

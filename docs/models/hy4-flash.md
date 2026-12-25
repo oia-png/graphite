@@ -57,19 +57,28 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
   most routed ones resident. The early layers route more widely and get more of the main card's copies (layers 0 to 3 about
   1.4 times the mean, the quietest 0.73), the same total.
 - **Experts beyond RAM:** when RAM cannot take every expert (the start warns `N experts on SSD`), the least routed stay in the
-  pack. Decode reads the ones a token routes to into the RAM tier and the CPU computes them there; a prompt chunk reads its
-  file experts through two pinned buffers of 16 blobs straight to the card, one buffer filling while the other's copies run.
-  A long prompt rereads them every chunk, so it reads slower than with every expert in RAM.
+  pack, and RAM is a cache of it too, one pool of places for all layers ([how](../design/expert-executor.md)): the main card
+  starts with copies of the most routed experts, RAM with the next. The file experts a token routes to are read into the
+  places of experts used longest ago, around the OS file cache, and the CPU computes them there after those already in RAM. A
+  prompt chunk reads its file experts through two pinned buffers of 16 blobs straight to the card, one buffer filling while the
+  other's copies run. A long prompt rereads them every chunk, so it reads slower than with every expert in RAM.
+- **The pack while experts stay in it:** nothing maps it or keeps it open through the file cache, and no other program should:
+  on Windows an open copy slows every read. Of the token embedding 8,192 rows stay in RAM, and the others are read as they are
+  named. When other programs need RAM, the tier gives back places that the driver has not pinned and takes them again once
+  there is room. Beside a peer's experts, or with a `--resident-budget-gib` that leaves the OS file cache room for the rest, the
+  pack is mapped instead; the start's `file experts:` line says which, and why.
 - **Copies give way by use:** an expert that earns a main card slot takes the one whose expert was looked up least lately (every
-  lookup counts, up to 15; the counts halve every 256 tokens and start again with each prompt), the one used longest ago among
-  equals. An expert that recurs every few tokens keeps its copy through runs of experts that come once, and the experts of an
-  earlier topic do not hold the card through the next one. DeepSeek's slots give way by age alone.
+  lookup counts, up to 15; the counts halve every 256 tokens, or every eight windows' rows, at least 32, while experts are read
+  from the pack, and start again with each prompt), the one used longest ago among equals. An expert that recurs every few
+  tokens keeps its copy through runs of experts that come once, and the experts of an earlier topic do not hold the card through
+  the next one.
 - **Cards:** the main card holds the dense weights (6.76 GiB with the Q8_0 head), the caches and the drafter (0.87 GiB); the other cards
   are peers ([cards](#cards)).
 - **Waits:** while a decode layer's expert sum waits for the CPU's and a peer's rows, the main card's memory is idle
   once its own experts are done. It then reads the next layer's attention gate and output products (the head after the last
   layer) into its L2, up to 56 MB, and stops when the rows are in; those products then read L2 instead of memory.
-- **Engram table:** read by row from the pack by default (`--ple-io direct`), so it takes no RAM of its own; `--ple-io ram`
+- **Engram table:** read by row from the pack by default (`--ple-io direct`), so it takes no RAM of its own (around the OS file
+  cache where the experts are read so); `--ple-io ram`
   reserves its RAM before the expert tier is sized, then stages the table sequentially into 2 MiB-aligned anonymous memory
   (hugetlb / transparent huge pages via `MADV_HUGEPAGE`, reading unbuffered where supported) and locks it in RAM once the
   experts load, falling back to a read-only file mapping if anonymous allocation fails.

@@ -10,6 +10,11 @@ bool ErnieSession::moe_prompt(int l, int moe_l, int T, const float* x_lat, const
     if (!tier) { err = "ernie55: expert tier not prepared"; return false; }
 
     const double t0 = now_ms();
+    if (tier->ram_short()) {   // a long chunk too leaves other programs their RAM; the ring's copies out of it are over first
+        ring_join();
+        cudaStreamSynchronize(copy_stream_);
+        (void) tier->follow_ram();
+    }
     const int K = g_.n_used, L = g_.n_latent, F = g_.n_ff_exp, NE = g_.n_expert;
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
     const kernels::NativeExpertLayout lay = kernels::native_expert_layout(el.gu_type, el.d_type, L, F);
@@ -425,7 +430,7 @@ bool ErnieSession::moe_prompt(int l, int moe_l, int T, const float* x_lat, const
     }
 
     // GPU 0 double-buffered staging on copy_stream_ overlapped with Blackwell Tensor-Core MMQ on stream_
-    // (and 8-thread parallel file prefetch overlapped with PCIe H2D + GPU MMQ when spilled experts exist).
+    // (and the file prefetch of PromptFileReader overlapped with PCIe H2D + GPU MMQ when spilled experts exist).
     const uint64_t layer_file_off = m_.pack().experts_range.offset + el.offset;
     bool bounce_busy[2] = {false, false};
     struct BounceDrain {
@@ -444,6 +449,7 @@ bool ErnieSession::moe_prompt(int l, int moe_l, int T, const float* x_lat, const
         int nf = 0;
         for (int q = 0; q < lp.nb; ++q) {
             const int e = slices[lp.b0 + (size_t) q].e;
+            if (slices[lp.b0 + (size_t) q].off > 0) continue;   // it is on the card already
             const core::ExpertTier::Source src = tier->locate(moe_l, e);
             if (!src.dev && !src.pinned && !src.peer) out_jobs[nf++] = {e, q};
         }
@@ -458,7 +464,10 @@ bool ErnieSession::moe_prompt(int l, int moe_l, int T, const float* x_lat, const
             if (!ck(cudaEventSynchronize(big_.stage[slot].copied), "file bounce wait", err)) return false;
             bounce_busy[slot] = false;
         }
-        file_reader_.start(m_.fd(), layer_file_off, el.blob_bytes, stride_, file_bounce_[slot], fjobs, nf);
+        if (tier->visit_reads())   // the pack has no other reader then, and no descriptor of the model's
+            file_reader_.start(tier->file_reads(), layer_file_off, el.blob_bytes, stride_, file_bounce_[slot], fjobs, nf);
+        else
+            file_reader_.start(m_.fd(), layer_file_off, el.blob_bytes, stride_, file_bounce_[slot], fjobs, nf);
         return true;
     };
 
@@ -474,28 +483,35 @@ bool ErnieSession::moe_prompt(int l, int moe_l, int T, const float* x_lat, const
 
         cudaStreamWaitEvent(copy_stream_, B.done, 0);
         bool used_bounce = false;
+        cudaError_t copied = cudaSuccess;   // the first copy the driver refused: its slot still has another expert's bytes
         for (int q = 0; q < lp.nb; ++q) {
             const int e = slices[lp.b0 + (size_t) q].e;
             uint8_t* dst = B.blobs + (size_t) q * stride_;
             const core::ExpertTier::Source src = tier->locate(moe_l, e);
-            if (src.dev) {
-                cudaMemcpyAsync(dst, src.dev, el.blob_bytes, cudaMemcpyDeviceToDevice, copy_stream_);
+            cudaError_t ce = cudaSuccess;
+            if (slices[lp.b0 + (size_t) q].off > 0) {
+                // an expert's further rows: the launch before this one had kLaunchRows of them, so it staged this expert alone
+                ce = cudaMemcpyAsync(dst, big_.stage[nxt].blobs, el.blob_bytes, cudaMemcpyDeviceToDevice, copy_stream_);
+            } else if (src.dev) {
+                ce = cudaMemcpyAsync(dst, src.dev, el.blob_bytes, cudaMemcpyDeviceToDevice, copy_stream_);
                 ++n_prompt_dev_;
             } else if (src.pinned) {
-                cudaMemcpyAsync(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice, copy_stream_);
+                ce = cudaMemcpyAsync(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice, copy_stream_);
                 ++n_prompt_bus_;
             } else if (src.peer) {
                 core::PeerExperts* pe = tier->peer_for(moe_l);
-                cudaMemcpyPeerAsync(dst, dev_, src.peer, pe->device(), el.blob_bytes, copy_stream_);
+                ce = cudaMemcpyPeerAsync(dst, dev_, src.peer, pe->device(), el.blob_bytes, copy_stream_);
             } else {
                 uint8_t* b = file_bounce_[cur] + (size_t) q * stride_;
-                cudaMemcpyAsync(dst, b, el.blob_bytes, cudaMemcpyHostToDevice, copy_stream_);
+                ce = cudaMemcpyAsync(dst, b, el.blob_bytes, cudaMemcpyHostToDevice, copy_stream_);
                 ++n_prompt_file_;
                 used_bounce = true;
             }
+            if (copied == cudaSuccess) copied = ce;
         }
         cudaEventRecord(B.copied, copy_stream_);
         if (used_bounce) bounce_busy[cur] = true;
+        if (!ck(copied, "a prompt expert's copy", err)) return false;
 
         cudaStreamWaitEvent(stream_, B.copied, 0);
         cudaMemcpyAsync(B.tok, big_.h_launch_tok + lp.tok_off, (size_t) lp.rows * sizeof(int32_t),

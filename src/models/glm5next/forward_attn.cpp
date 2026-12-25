@@ -310,7 +310,7 @@ bool GlmForward::mla_attention(int layer, int mla_layer, float* normed, int T, i
 /// `attn_norm` and `ffn_norm` imply. Its indexer is the model's own (`index_share_mtp`), so its attention reads the
 /// cells the last indexer chose rather than choosing its own.
 bool GlmForward::mtp_block(const float* h, const float* emb_next, int T, int64_t first_pos, const int32_t* ids,
-                           int n_sel, std::string& err) {
+                           int n_sel, std::string& err, bool latents_only) {
     const int E = geo_.n_embd;
     const int layer = mtp_layer();
     Scratch* s = s_;
@@ -339,6 +339,7 @@ bool GlmForward::mtp_block(const float* h, const float* emb_next, int T, int64_t
     if (err.size()) return false;
     float* latent = session_.caches().draft_latent(0, 0);
     if (!mla_latents(layer, s->normed, T, first_pos, latent, err)) return false;
+    if (latents_only) return ck(cudaGetLastError(), "the drafter's block", err);
     if (!mla_read(layer, T, latent, ids, n_sel, host_mtp_len_.data(), err)) return false;
     kernels::add_inplace(s->cur, s->attn_out, (int64_t) T * E, session_.stream());
 
@@ -361,15 +362,20 @@ bool GlmForward::mtp_rows(const int32_t* tokens, int T, int64_t pos, std::string
     const int E = geo_.n_embd;
     Scratch* s = s_;
     if (!embed(tokens, T, s->mtp_e, err)) return false;   // row t wants the token after position pos+t-1: tokens[t]
+    // Nothing reads these rows' hidden: where the experts behind it would come off the drive, the block ends before them.
+    const core::ExpertTier* const mt = model_.tier();
+    const bool latents_only = (mt && mt->visit_reads()) || model_.draft_tier()->visit_reads();
     // The row before the window, as long as a kept hidden still covers that position.
     if (const int row = mtp_keep_row(pos - 1); row >= 0) {
         if (!mtp_block(mtp_prev_h_ + (size_t) row * E, s->mtp_e, 1, pos,
-                       mtp_prev_ids_ + (size_t) row * mtp_sel_stride_, mtp_prev_n_sel_[row], err))
+                       mtp_prev_ids_ + (size_t) row * mtp_sel_stride_, mtp_prev_n_sel_[row], err, latents_only))
             return false;
     }
     // The window's own rows: hsum row t is position pos+t, the token after it is tokens[t+1], and the indexer's row t
     // is the cells that position attended - all three in the same row order.
-    if (T > 1 && !mtp_block(s->hsum, s->mtp_e + (size_t) E, T - 1, pos + 1, s->ids, last_n_sel_, err)) return false;
+    if (T > 1 &&
+        !mtp_block(s->hsum, s->mtp_e + (size_t) E, T - 1, pos + 1, s->ids, last_n_sel_, err, latents_only))
+        return false;
 
     // Keep this window's last rows for the one after it - and for a draft that follows a rejected draft, whose anchor
     // is the row before the last one the pass ran.

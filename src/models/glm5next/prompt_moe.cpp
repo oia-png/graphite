@@ -5,14 +5,21 @@
 // stages the main card's experts kPromptStageExperts at a time on a copy stream - a set's copies run while the set
 // before it multiplies - and the products of each set run over all of its rows. The rows land in one block, the main
 // card's first and the second card's after them, and one kernel sums each token's picks in k order.
+//
+// A swept layer's experts come in groups that depend on which of them the card holds, and a wide product can round by what
+// else its launch computes: one that does not fill the card evenly cuts its tiles along the sum (mmq/mmq.cuh). So the
+// launches are cut by the routing alone, as the staged ones are: one that the next group completes keeps this group's
+// experts in room of its own, and a chunk's rows come out the same wherever the tier keeps its experts.
 #include "models/glm5next/prompt_moe.hpp"
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/log.hpp"
 #include "basalt/prefill/peer_share.hpp"
 
 #include "models/glm5next/kernels/expert_sum.hpp"
@@ -54,12 +61,15 @@ uint64_t prompt_stage_stride(const Pack& p) {
     return blob ? (blob + unit - 1) / unit * unit : 0;
 }
 
-bool prompt_moe_usable(const Pack& p) {
+bool prompt_moe_usable(const Pack& p, bool swept) {
     if (!mmq::built()) return false;
     bool any = false;
     for (const ExpertLayer& e : p.experts) {
         if (!e.blob_bytes) continue;
         if (!mmq::fits(e.gu_type, 2 * (int64_t) p.geo.n_ff_exp) || !mmq::fits(e.d_type, p.geo.n_embd)) return false;
+        // products that read past a matrix want zeros there, and a swept expert has the next one's bytes behind it
+        const size_t past = mmq::read_past_bytes(e.gu_type, p.geo.n_embd) + mmq::read_past_bytes(e.d_type, p.geo.n_ff_exp);
+        if (swept && past > 0) return false;
         const kernels::NativeExpertLayout L =
             kernels::native_expert_layout(e.gu_type, e.d_type, p.geo.n_embd, p.geo.n_ff_exp);
         // the gate/up product reads the gate rows and the up rows as one [2 n_ff, n_embd] matrix
@@ -78,6 +88,7 @@ uint64_t prompt_moe_fixed_bytes(const Pack& p) {
 
 PromptMoe::~PromptMoe() {
     close_ring();
+    close_sweep();
     if (copy_) cudaStreamSynchronize(copy_);
     if (ids_stream_) cudaStreamSynchronize(ids_stream_);
     for (Stage& b : stage_) {
@@ -91,6 +102,8 @@ PromptMoe::~PromptMoe() {
         if (b.copied) cudaEventDestroy(b.copied);
         if (b.done) cudaEventDestroy(b.done);
     }
+    if (swept_blobs_) cudaFree(swept_blobs_);
+    if (swept_launch_) cudaFree(swept_launch_);
     if (tok_pin_) cudaFreeHost(tok_pin_);
     if (map_pin_) cudaFreeHost(map_pin_);
     if (host_done_) cudaEventDestroy(host_done_);
@@ -115,7 +128,13 @@ bool PromptMoe::init(std::string& err) {
               cudaHostAlloc((void**) &tok_pin_, pairs * 4, cudaHostAllocDefault) == cudaSuccess &&
               cudaHostAlloc((void**) &map_pin_, pairs * 4, cudaHostAllocDefault) == cudaSuccess;
     if (ok) cudaEventRecord(host_done_, stream_);
+    swept_ = m_.tier() && m_.tier()->visit_reads();   // its staging takes the room of the stages
+    static_assert(kPromptStages == 3 && sizeof(Launch) <= kPromptStages * 512);
+    if (swept_)
+        ok = ok && cudaMalloc((void**) &swept_blobs_, 3 * (size_t) kPromptStageExperts * stride_) == cudaSuccess &&
+             cudaMalloc((void**) &swept_launch_, sizeof(Launch)) == cudaSuccess;
     for (Stage& b : stage_) {
+        if (swept_) break;
         ok = ok && cudaMalloc((void**) &b.blobs, kPromptStageExperts * stride_ + past) == cudaSuccess &&
              cudaMemset(b.blobs + kPromptStageExperts * stride_, 0, past) == cudaSuccess &&
              cudaMalloc((void**) &b.bounds, (kPromptStageExperts + 1) * 4) == cudaSuccess &&
@@ -179,6 +198,14 @@ bool PromptMoe::start_ids(const int32_t* d_ids, int32_t* h_ids, int T, std::stri
 }
 
 bool PromptMoe::wait_ids(std::string& err) {
+    if (sweep_.is_open()) {
+        if (!sweep_.wait(ids_done_, err)) {
+            close_sweep();
+            return false;
+        }
+        (void) m_.tier()->follow_ram();   // a long prompt too leaves other programs their RAM
+        return true;
+    }
     if (cudaEventSynchronize(ids_done_) != cudaSuccess) {
         err = std::string("glm5next prompt: router ids wait: ") + cudaGetErrorString(cudaGetLastError());
         return false;
@@ -286,6 +313,7 @@ bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const 
         }
     cudaEventSynchronize(host_done_);
     group_pairs(T, ids);
+    if (sweep_.is_open()) return routed_sweep(il, T, x, w, clamp, out, err);
     if (ring_on()) return routed_ring(il, T, x, ids, w, clamp, out, err);
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     core::ExpertTier* tier = m_.tier();
@@ -781,6 +809,104 @@ bool PromptMoe::routed_ring(int il, int T, const float* x, const int32_t* ids, c
             break;
         }
     return finish(il, T, w, out, !peer_e.empty(), err);
+}
+
+// ---- the sweep
+
+int PromptMoe::routed_after(int il) const {
+    for (int l = il + 1; l < m_.geo().n_model_layers(); ++l)
+        if (m_.has_experts(l)) return l;
+    return -1;
+}
+
+bool PromptMoe::open_sweep() {
+    if (!swept_ || sweep_.is_open()) return swept_;
+    std::string why;
+    if (sweep_.open(*m_.tier(), swept_blobs_, kPromptStageExperts, stride_, why, routed_after(-1))) return true;
+    basalt::log::warn("basalt glm5next", "a prompt chunk runs in the decode's blocks: %s", why.c_str());
+    return false;
+}
+
+void PromptMoe::close_sweep() {
+    if (!sweep_.is_open()) return;
+    cudaStreamSynchronize(stream_);   // the last products read the staging and the tier's copies
+    const core::ExpertSweep::Totals& t = sweep_.totals();
+    basalt::log::info("basalt glm5next",
+                      "prompt path: %lld experts from the file (%.1f GiB), %lld from RAM (%.1f GiB) in %.2f s, "
+                      "%lld read ahead for nothing",
+                      (long long) t.file_experts, (double) t.file_bytes / 1073741824.0, (long long) t.ram_experts,
+                      (double) t.ram_bytes / 1073741824.0, t.wait_ms / 1000.0, (long long) t.unused);
+    sweep_.close();
+}
+
+bool PromptMoe::routed_sweep(int il, int T, const float* x, const float* w, float clamp, float* out, std::string& err) {
+    const Geometry& g = m_.geo();
+    const int K = g.n_used, NE = g.n_expert;
+    const ExpertLayer& el = m_.pack().experts[(size_t) il];
+    const size_t down_off = m_.expert_layout(il).down_off;
+    const auto n_rows = [&](int e) { return (int64_t) (start_[(size_t) e + 1] - start_[(size_t) e]); };
+    chosen_.clear();
+    for (int e = 0; e < NE; ++e)
+        if (n_rows(e)) chosen_.push_back(e);
+    const int32_t all_rows = start_[(size_t) NE];   // in expert order, as the pairs are
+    for (int32_t i = 0; i < all_rows; ++i) {
+        tok_pin_[i] = pairs_[(size_t) i] / K;
+        map_pin_[pairs_[(size_t) i]] = i;
+    }
+    if (all_rows) {
+        if (cudaMemcpyAsync(tok_, tok_pin_, (size_t) all_rows * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+            err = "glm5next prompt: the row tokens' upload failed";
+            return false;
+        }
+        cudaEventRecord(host_done_, stream_);
+        mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g.n_embd, g.n_embd, T, stream_);
+    }
+    swept_addr_.resize((size_t) NE);
+    sweep_.plan(il, start_.data(), swept_addr_.data());
+
+    // a launch's own room, behind the two groups: its experts of the group before the one that completes it, whose half the
+    // group after that takes
+    uint8_t* const own = swept_blobs_ + 2 * (size_t) kPromptStageExperts * stride_;
+    cudaError_t copied = cudaSuccess;
+    size_t b0 = 0;     // the next launch's first expert, in chosen_
+    int64_t pos = 0;   // ... and its first row
+    const bool ok = sweep_.run(stream_, routed_after(il), [&](int, int e1) {
+        while (b0 < chosen_.size()) {
+            Launch l{};
+            int nb = 0;
+            int64_t rows = 0, max_rows = 0;
+            for (; b0 + (size_t) nb < chosen_.size() && nb < kPromptStageExperts; ++nb) {
+                const int64_t c = n_rows(chosen_[b0 + (size_t) nb]);
+                if (nb > 0 && rows + c > cap_) break;
+                rows += c;
+                max_rows = std::max(max_rows, c);
+                l.bounds[nb + 1] = (int32_t) rows;
+            }
+            const bool whole = chosen_[b0 + (size_t) nb - 1] < e1;
+            for (int q = 0; q < nb && chosen_[b0 + (size_t) q] < e1; ++q) {
+                const uint8_t*& at = swept_addr_[(size_t) chosen_[b0 + (size_t) q]];
+                if (!whole && at >= swept_blobs_ && at < own) {
+                    uint8_t* const to = own + stride_ * (size_t) q;
+                    const cudaError_t ce = cudaMemcpyAsync(to, at, el.blob_bytes, cudaMemcpyDeviceToDevice, stream_);
+                    if (copied == cudaSuccess) copied = ce;
+                    at = to;
+                }
+                l.w_gu[q] = at;
+                l.w_d[q] = at + down_off;
+            }
+            if (!whole) break;
+            put_words(&l, swept_launch_, (int) (sizeof(Launch) / 4), stream_);
+            products(il, T, nullptr, swept_launch_->w_gu, swept_launch_->w_d, swept_launch_->bounds, nb, pos, rows, max_rows,
+                     clamp);
+            b0 += (size_t) nb;
+            pos += rows;
+        }
+        core::progress_beat();   // the serve watchdog: a group is in, the drive is slow and not stuck
+    }, err);
+    if (ok && copied == cudaSuccess) return finish(il, T, w, out, /*peer=*/false, err);
+    err = "glm5next prompt: " + (ok ? std::string("staging an expert: ") + cudaGetErrorString(copied) : err);
+    close_sweep();
+    return false;
 }
 
 }  // namespace basalt::models::glm5next

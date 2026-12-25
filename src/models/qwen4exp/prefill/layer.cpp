@@ -36,6 +36,8 @@ static bool qsa_reads_fp16_only(const core::LayerView& v) {
 
 bool Prefill::Run::Chunk::layer(int64_t l) {
     core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
+    if (core::FilePlaces* const places = m.src != nullptr ? m.src->file_places() : nullptr)
+        (void) places->follow_ram();   // a long prompt too leaves other programs their RAM
     if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(l, g.n_layers, T, p0);
     core::progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
     const core::LayerView v(*m.wt, l);
@@ -260,6 +262,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                 }
                 break;
             }
+    if (m.stager && m.stager->failed.load(std::memory_order_acquire)) {   // (a slot this layer may have read was not filled)
+        err = "prefill: an expert could not be read from the pack";
+        return false;
+    }
     return true;
 }
 

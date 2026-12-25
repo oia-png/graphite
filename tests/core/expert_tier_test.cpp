@@ -2,6 +2,7 @@
 // stream with an admission threshold exactly as a host model of the rule does, and every resident slot holds the pack's bytes.
 #include "basalt/core/expert_tier.hpp"
 
+#include "basalt/core/expert_cache.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/vmm.hpp"
@@ -15,7 +16,9 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace basalt;
@@ -86,6 +89,7 @@ struct Model {
 
 }  // namespace
 
+// Every tier is on the heap: one is large, and main() holds more of them than its stack has room for.
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
@@ -95,9 +99,10 @@ int main() {
     {
         core::ExpertTierSpec spec;
         spec.peer_reserve_mib = 450;
-        CHECK(core::ExpertTier(spec).peer_reserve_bytes(1) == (450ULL << 20));
+        CHECK(std::make_unique<core::ExpertTier>(spec)->peer_reserve_bytes(1) == (450ULL << 20));
         spec.peer_reserves_mib = {450, 2600, 0};
-        core::ExpertTier tier(spec);
+        const auto heap_tier = std::make_unique<core::ExpertTier>(spec);
+        core::ExpertTier& tier = *heap_tier;
         CHECK(tier.peer_reserve_bytes(0) == (450ULL << 20));
         CHECK(tier.peer_reserve_bytes(1) == (2600ULL << 20));
         CHECK(tier.peer_reserve_bytes(2) == 0);
@@ -132,7 +137,8 @@ int main() {
         spec.diag_tier_ram = kExperts;   // every expert in RAM: the slots are copies the stream moves
         spec.diag_tier_vram = kSlots;
         spec.admit_uses = k;
-        core::ExpertTier tier(spec);
+        const auto heap_tier = std::make_unique<core::ExpertTier>(spec);
+        core::ExpertTier& tier = *heap_tier;
         float* h_rows = nullptr;
         CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
         core::LoadPlan plan;
@@ -242,7 +248,8 @@ int main() {
         spec.admit_uses = 1;
         spec.layer_weights = {1.5f, 1.f, 0.5f};
         spec.lend_segment = 2ull << 20;
-        core::ExpertTier tier(spec);
+        const auto heap_tier = std::make_unique<core::ExpertTier>(spec);
+        core::ExpertTier& tier = *heap_tier;
         float* h_rows = nullptr;
         CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
         core::LoadPlan plan;
@@ -359,13 +366,70 @@ int main() {
             CHECK(tier.slots() == 0);
             CHECK(tier.reclaim(err, /*restore=*/true));
             CHECK(tier.slots() == full);
-            bool same = true;
-            for (int l = 0; l < kLayers; ++l)
-                for (int e = 0; e < kExperts; ++e) same = same && had[(size_t) l * kExperts + e] == (tier.locate(l, e).dev != nullptr);
-            CHECK(same);
+            const auto same = [&] {
+                bool all = true;
+                for (int l = 0; l < kLayers; ++l)
+                    for (int e = 0; e < kExperts; ++e) all = all && had[(size_t) l * kExperts + e] == (tier.locate(l, e).dev != nullptr);
+                return all;
+            };
+            CHECK(same());
+            CHECK(bytes_right());
+            // ... and after a part of it, also those whose slot stayed and took a hotter expert
+            CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+            CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + arena / 2));
+            CHECK(tier.slots() < full && !same());
+            CHECK(tier.reclaim(err, /*restore=*/true));
+            CHECK(tier.slots() == full && same());
             CHECK(bytes_right());
             run(200);   // and the restored tier keeps working
             CHECK(bytes_right());
+        }
+        cudaFreeHost(h_rows);
+    }
+    // a layer whose experts no lookup names (ExpertTierSpec::lookup_layers) has no order of use: a part lent leaves it the
+    // experts its profile ranks first, whichever of them were copied last
+    {
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "test";
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.top_k = 1;
+        spec.n_embd = kDim;
+        spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = kExperts;
+        spec.diag_tier_vram = 24;
+        spec.lend_segment = 2ull << 20;
+        spec.lookup_layers = kLayers - 1;
+        spec.expert_profile = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_test.prof";
+        std::vector<std::pair<int32_t, int32_t>> ranks;   // the last expert of every layer first
+        for (int e = kExperts - 1; e >= 0; --e)
+            for (int l = 0; l < kLayers; ++l) ranks.emplace_back(l, e);
+        std::string err;
+        CHECK(core::write_expert_profile(spec.expert_profile, kLayers, kExperts, ranks, err));
+        const auto heap_tier = std::make_unique<core::ExpertTier>(spec);
+        core::ExpertTier& tier = *heap_tier;
+        float* h_rows = nullptr;
+        CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+        core::LoadPlan plan;
+        core::ExpertTier::Reserve reserve;
+        core::Loader loader;
+        const bool ok = tier.open(reserve, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
+        if (!ok) std::fprintf(stderr, "a layer no lookup names: %s\n", err.c_str());
+        CHECK(ok);
+        if (ok) {
+            size_t free_b = 0, total_b = 0;
+            CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+            CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + (uint64_t) tier.slots() * blob / 2));
+            int held = 0, first = 0;
+            for (int e = 0; e < kExperts; ++e) held += tier.locate(kLayers - 1, e).dev != nullptr;
+            for (int e = kExperts - held; e < kExperts; ++e) first += tier.locate(kLayers - 1, e).dev != nullptr;
+            std::printf("expert_tier_test: a layer no lookup names keeps %d of 24 slots, %d with its first-ranked experts\n", held, first);
+            CHECK(held > 0 && held < 24 && first == held);
         }
         cudaFreeHost(h_rows);
     }
@@ -398,7 +462,8 @@ int main() {
         cudaSetDevice(0);
         const uint64_t keep = (uint64_t) 20 << 20;   // what the card leaves for homes above its own buffers: a few of the 48
         spec.peer_reserve_mib = (int) ((free1 - keep) >> 20);
-        core::ExpertTier tier(spec);
+        const auto heap_tier = std::make_unique<core::ExpertTier>(spec);
+        core::ExpertTier& tier = *heap_tier;
         float* h_rows = nullptr;
         CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
         core::LoadPlan plan;
@@ -516,7 +581,8 @@ int main() {
             spec.fetch_scratch = 4;
             spec.admit_margin = 2;
             spec.victim_half_life = 64;
-            core::ExpertTier tier(spec);
+            const auto heap_tier = std::make_unique<core::ExpertTier>(spec);
+            core::ExpertTier& tier = *heap_tier;
             float* h_rows = nullptr;
             CHECK(cudaHostAlloc((void**) &h_rows, 32 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
             core::LoadPlan plan;
@@ -592,7 +658,8 @@ int main() {
                 s2.admit_margin = 2;
                 s2.victim_half_life = 64;
                 s2.lend_segment = 2ull << 20;
-                core::ExpertTier tier2(s2);
+                const auto heap_tier2 = std::make_unique<core::ExpertTier>(s2);
+                core::ExpertTier& tier2 = *heap_tier2;
                 core::LoadPlan plan2;
                 core::ExpertTier::Reserve res2;
                 bool ok2 = tier2.open(res2, h_rows, plan2, err);
@@ -691,6 +758,53 @@ int main() {
                                 (unsigned long long) actual_vram, (unsigned long long) uniform_vram);
                 }
             }
+            // the same layers where the visits read the file: every expert that leaves the card for a part lent waits in RAM, also
+            // one hotter than some that stay, where no slot kept is large enough for it
+            {
+                core::ExpertTierSpec sv;
+                sv.area = "basalt test";
+                sv.name = "test-v8-visits";
+                sv.n_layers = kV8Layers;
+                sv.n_expert = kExperts;
+                sv.top_k = 4;
+                sv.n_embd = kDim;
+                sv.n_ff = kDim;
+                sv.layers = v8_layers;
+                sv.path = v8_path;
+                sv.fd = v8_fd;
+                sv.range = core::FileRange(v8_path, 0, v8_data.size());
+                sv.diag_tier_ram = 16;   // the rest of the experts stay in the file
+                sv.diag_tier_vram = 24;
+                sv.lend_segment = 2ull << 20;
+                sv.visit_reads = sv.card_back = true;
+                sv.keep_use = 32;
+                const auto heap_visits = std::make_unique<core::ExpertTier>(sv);
+                core::ExpertTier& visits = *heap_visits;
+                core::LoadPlan plan_v;
+                core::Loader loader_v;
+                core::ExpertTier::Reserve res_v;
+                res_v.homes = (uint64_t) 1 << 40;   // no room for homes through a prompt: the slots are copies
+                const bool ok_v = visits.open(res_v, h_rows, plan_v, err) && loader_v.run(plan_v, err) && visits.attach(err);
+                if (!ok_v) std::fprintf(stderr, "v8 visits: %s\n", err.c_str());
+                CHECK(ok_v && visits.visit_reads());
+                if (ok_v) {
+                    const std::vector<int32_t> had = visits.residency_table();
+                    size_t fb = 0, tb = 0;
+                    CHECK(core::gpu_mem_info(&fb, &tb) == cudaSuccess);
+                    CHECK(visits.lend((uint64_t) fb - visits.free_floor() + visits.slots_by_card()[0].bytes / 2));
+                    int small_kept = 0, large_left = 0, lost = 0;
+                    for (size_t o = 0; o < had.size(); ++o) {
+                        if (had[o] < 0) continue;
+                        const bool large = o % kExperts < 16, stays = visits.residency_table()[o] >= 0;
+                        small_kept += stays && !large;
+                        large_left += !stays && large;
+                        lost += !stays && visits.ram_table()[o] < 0;
+                    }
+                    std::printf("expert_tier_test: v8 visits: a part lent keeps %d small experts, %d large ones left, %d of all without "
+                                "a place in RAM\n", small_kept, large_left, lost);
+                    CHECK(small_kept > 0 && large_left > 0 && lost == 0);
+                }
+            }
             // v8 3-class VRAM cache (Q8_0 > Q6_K > Q4_K) with layer_weights, multi-hop keep_hottest() augmenting
             // chains across partial lends, and byte-exact data integrity
             {
@@ -757,7 +871,8 @@ int main() {
                     s3.layer_weights = {1.25f, 1.25f, 1.0f, 1.0f, 0.75f, 0.75f};
                     s3.victim_half_life = 64;
                     s3.lend_segment = 2ull << 20;
-                    core::ExpertTier tier3(s3);
+                    const auto heap_tier3 = std::make_unique<core::ExpertTier>(s3);
+                    core::ExpertTier& tier3 = *heap_tier3;
                     core::LoadPlan plan3;
                     core::ExpertTier::Reserve res3;
                     bool ok3 = tier3.open(res3, h_rows, plan3, err);
@@ -859,7 +974,8 @@ int main() {
                                 sp.gpus.cards.resize(2);
                                 sp.gpus.cards[0].device = 0;
                                 sp.gpus.cards[1].device = 1;
-                                core::ExpertTier tp(sp);
+                                const auto heap_tp = std::make_unique<core::ExpertTier>(sp);
+                                core::ExpertTier& tp = *heap_tp;
                                 core::LoadPlan pl;
                                 core::ExpertTier::Reserve rp;
                                 std::string perr;
@@ -929,7 +1045,9 @@ int main() {
                     sp.gpus.cards.back().device = dev;
                     return sp;
                 };
-                core::ExpertTier t0(make_split_spec(0)), t1(make_split_spec(1));
+                const auto heap_t0 = std::make_unique<core::ExpertTier>(make_split_spec(0));
+                const auto heap_t1 = std::make_unique<core::ExpertTier>(make_split_spec(1));
+                core::ExpertTier &t0 = *heap_t0, &t1 = *heap_t1;
                 core::LoadPlan pl0, pl1;
                 core::ExpertTier::Reserve r0, r1;
                 std::string e0, e1;

@@ -52,6 +52,67 @@ inline bool repeat_miss(uint64_t last, uint64_t token, int window) {
     return last != 0 && token + 1 - last <= (uint64_t) window;
 }
 
+/// What its uses are worth to an expert's RAM place, for the tiers that read file experts into a pool of places. With
+/// `keep` > 0 a place counts as used `keep` tokens later than it was for every doubling of its expert's use count, which
+/// halves every kKeepHalfLife tokens: an expert used often outlives one that was used once a little later. Experts go by
+/// their index; time goes in ticks, `ticks` of them a token.
+class UseWorth {
+public:
+    /// What the uses have left on one expert, for a caller that takes a count back.
+    struct Mark {
+        uint64_t worth = 0, often_at = 0;
+        float often = 0.0f;
+        bool operator==(const Mark&) const = default;
+    };
+    void open(size_t experts, int keep, int ticks) {
+        n_ = experts;
+        ticks_ = ticks > 0 ? ticks : 1;
+        keep_ = keep < kKeepHalfLife ? keep : kKeepHalfLife;   // (worth more, a use could lower a place's age)
+        if (keep_ <= 0) return;
+        worth_.assign(n_, 0);
+        often_.assign(n_, -1e6f);
+        often_at_.assign(n_, 0);
+    }
+    bool counts() const { return !often_.empty(); }
+    int keep() const { return keep_; }
+    /// One more use of expert `o` at `tick`; nothing without `keep`.
+    void use(size_t o, uint64_t tick) {
+        if (often_.empty()) return;
+        often_[o] = std::log2(std::exp2(often(o, tick)) + 1.0f);
+        often_at_[o] = tick;
+        worth_[o] = tick + bonus(o, tick);
+    }
+    /// `o` was nearly chosen at `then`: its place ages from there on, as if it had been, and no use is counted.
+    void near_miss(size_t o, uint64_t then, uint64_t tick) {
+        if (worth_.empty()) worth_.assign(n_, 0);
+        worth_[o] = std::max(worth_[o], then + bonus(o, tick));
+    }
+    /// The tick `o`'s place counts as used at, its last use being `last`.
+    uint64_t age(size_t o, uint64_t last) const { return worth_.empty() ? last : std::max(last, worth_[o]); }
+    Mark mark(size_t o) const { return often_.empty() ? Mark{} : Mark{worth_[o], often_at_[o], often_[o]}; }
+    void restore(size_t o, const Mark& m) {
+        if (often_.empty()) return;
+        worth_[o] = m.worth;
+        often_at_[o] = m.often_at;
+        often_[o] = m.often;
+    }
+
+private:
+    /// log2 of the use count, decayed to `tick`.
+    float often(size_t o, uint64_t tick) const {
+        return often_[o] - (float) (tick - std::min(tick, often_at_[o])) / (float) (kKeepHalfLife * ticks_);
+    }
+    uint64_t bonus(size_t o, uint64_t tick) const {
+        const float doublings = often_.empty() ? 0.0f : often(o, tick);
+        return doublings > 0.0f ? (uint64_t) (doublings * (float) (keep_ * ticks_)) : 0;
+    }
+    size_t n_ = 0;
+    int keep_ = 0, ticks_ = 1;
+    std::vector<uint64_t> worth_;      // [expert] the tick its uses or a near miss give; empty until the first
+    std::vector<float> often_;         // [expert] log2 of the use count at often_at_
+    std::vector<uint64_t> often_at_;   // ... the tick of the last use counted
+};
+
 /// Which CPU lookup the SSD share counts: one whose blob has no RAM place (the CPU reads it from the mapped file), or whose
 /// RAM place a file read is filling for this very lookup (`reading`). A lookup served from a place that an earlier lookup
 /// already filled is a RAM lookup: that read was counted by the lookup that started it. The SSD lookups are a subset of

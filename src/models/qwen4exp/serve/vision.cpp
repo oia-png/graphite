@@ -254,9 +254,8 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive swap failed"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("device: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (!loans_home(e)) return false;
     PfPart& p = pf_parts[0];
-    for (const PfPart& q : pf_parts)
-        if (!q.lent.empty()) { e = "a prompt's loan is still out (transient; the next read returns it)"; return false; }
     const uint64_t need = vis_enc.arena_bytes(tokens);
     // The room: prefer the main card's cache tail down to the first slot whose expert has no RAM copy (or the prompt
     // path's loan), and fall back to the mapped experts file when the live cache holds the encode. A layer split keeps
@@ -334,7 +333,8 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     return true;
 }
 
-// the lent slots get their experts back from RAM or the mapped file, in the same slots, then the table goes up again
+// the lent slots get their experts back from RAM or the file, in the same slots, then the table goes up again. Where a copy
+// fails the loan stays out, the CPU computes its experts, and the next read of a prompt tries again.
 void Engine::vis_detach() {
     if (pf_parts.empty()) return;
     // the refill targets the main card's cache: its own device must be current while the copies are queued
@@ -342,20 +342,17 @@ void Engine::vis_detach() {
     PfPart& p = pf_parts[0];
     if (vis_attached_tokens > 0) vis_enc.detach();
     vis_attached_tokens = 0;
-    std::string e;
-    for (const auto& [i, slot] : p.lent) {
-        const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / g.n_expert, i % g.n_expert);
-        if (b == nullptr || !p.cache->fill_slot_queued(slot, b, e, nb)) {
-            basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
-            return;
-        }
-        host_res[(size_t) i] = slot;
-    }
-    if (!p.lent.empty() && !p.cache->sync_queued(e)) {
+    std::string e, rest;
+    bool ok = true;
+    for (const auto& [i, slot] : p.lent)
+        if (!(ok = basalt::core::fill_slot_queued(*p.cache, slot, *srcp, i / g.n_expert, i % g.n_expert, e))) break;
+    // (after a failure too: no copy may land in a slot that is lent again)
+    if (!p.lent.empty() && !basalt::core::sync_queued(*p.cache, *srcp, ok ? e : rest)) ok = false;
+    if (!ok) {
         basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
         return;
     }
+    for (const auto& [i, slot] : p.lent) host_res[(size_t) i] = slot;   // (only now every slot holds its expert)
     p.lent.clear();
     p.lent_chunk = 0;
     p.first_now = -1;   // the prompt path lays its buffers out again at its next loan

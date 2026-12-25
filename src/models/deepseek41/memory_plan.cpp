@@ -120,6 +120,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.modules = r.modules;
     t.caches = r.caches;
     t.vram_floor = c.reserve;
+    t.lookup_picks = spec.lookup_picks(g.n_expert);
     t.cap = req.expert_cache > 0 ? req.expert_cache / g.n_layers : -1;
     platform::HostMemory hm;
     t.host_available = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;

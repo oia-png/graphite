@@ -1,6 +1,6 @@
-// src/models/mistral5/kernels/peer_exchange_parity.cpp - the second card's exchange (kernels.hpp, PeerLink and PeerChain):
+// tests/kernels/peer_exchange_parity.cpp - the second card's exchange (kernels/moe_bell.hpp, PeerLink and PeerChain):
 // the rows a pair gets back are the rows the second card made, bit for bit. Needs two cards that reach each other.
-#include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/kernels/moe_bell.hpp"
 
 #include <cuda_runtime.h>
 
@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace {
-using namespace basalt::models::mistral5;
+using namespace basalt::kernels;
 
 int g_fail = 0;
 
@@ -145,7 +145,9 @@ void test_peer_exchange() {
                 for (int l = 0; l < kLayers; ++l) {
                     const PeerLink k = link(l);
                     peer_send(k, ids[l], x[l], rows, kK, width, sm);
-                    moe_merge(ids[l], rows, kK, tab, host_rows, merged[l], width, bell, seq, sm, nullptr, 0, k);
+                    MoeMerge how;
+                    how.link = k;
+                    moe_merge(ids[l], rows, kK, tab, host_rows, merged[l], width, bell, seq, sm, how);
                 }
                 cudaStreamSynchronize(sm);
                 cudaSetDevice(1);
@@ -210,6 +212,6 @@ int main() {
         std::printf("FAIL %s\n", cudaGetErrorString(e));
         return 1;
     }
-    std::printf(g_fail ? "mistral5_peer_exchange_parity: %d failed\n" : "mistral5_peer_exchange_parity: all passed\n", g_fail);
+    std::printf(g_fail ? "peer_exchange_parity: %d failed\n" : "peer_exchange_parity: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

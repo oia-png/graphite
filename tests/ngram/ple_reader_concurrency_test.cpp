@@ -172,7 +172,7 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
     for (uint64_t cache : {0ull, 1ull << 14}) {
         ng::PleReader rd;
         std::string err;
-        CHECK(rd.open(path.string(), kHeader, kRows, 64, cache, err, rb), "open: %s", err.c_str());
+        CHECK(rd.open(path.string(), kHeader, kRows, 64, cache, err, rb, /*beside_cached_reads=*/cache > 0), "open: %s", err.c_str());
         for (int it = 0; it < 50; ++it) {
             const size_t T = 1 + rng() % 16;
             const std::vector<uint32_t> rows = window_rows(rng, T);
@@ -197,7 +197,7 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
         for (uint64_t cache : {0ull, 1ull << 14}) {
             ng::PleReader rd;
             std::string err;
-            CHECK(rd.open(path.string(), kHeader, kRows, inflight, cache, err, rb), "open: %s", err.c_str());
+            CHECK(rd.open(path.string(), kHeader, kRows, inflight, cache, err, rb, /*beside_cached_reads=*/cache == 0), "open: %s", err.c_str());
             rd.set_keepalive(1.0, 5.0);
             ids.clear();
             total += hammer(rd, rb, 4, 0.0, ids, "timer ended first");

@@ -7,6 +7,9 @@
 // (gate/up, the clamped SwiGLU, down). With `--gpu-mode peer` the second card computes its own experts and a priced
 // share of the RAM ones over its own link (prefill::PeerShare), beside the main card. Every row is a card row over a
 // q8_1 activation, wherever the tier keeps the expert, and the weighted sum takes a token's picks in k order.
+//
+// Where the tier reads the file's experts around the file cache nothing maps the pack: a chunk's experts then come through
+// core's sweep (core::ExpertSweep), those the card lacks read and copied in a group at a time, the next layer's ahead of it.
 #pragma once
 
 #include <cstdint>
@@ -15,6 +18,7 @@
 
 #include <cuda_runtime.h>
 
+#include "basalt/core/expert_sweep.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/glm5next/pack.hpp"
 
@@ -35,7 +39,8 @@ inline constexpr int kPromptRingLaunch = 16;
 uint64_t prompt_stage_stride(const Pack& p);
 
 /// Whether this build and pack can run prompt chunks this way: the MMQ path is built and covers every layer's formats.
-bool prompt_moe_usable(const Pack& p);
+/// `swept`: over an open sweep, whose experts the products read where they lie.
+bool prompt_moe_usable(const Pack& p, bool swept = false);
 
 /// The device bytes the path keeps for the whole session (its staging), which the pass's footprint counts.
 uint64_t prompt_moe_fixed_bytes(const Pack& p);
@@ -69,7 +74,8 @@ public:
     int cap() const { return cap_; }
 
     /// Overlapped D2H of the router's ids [T * n_used]: start_ids queues the copy on a non-blocking stream right after
-    /// the router so the shared expert can execute on the main stream before wait_ids synchronizes on the copy.
+    /// the router so the shared expert can execute on the main stream before wait_ids synchronizes on the copy. A sweep's
+    /// reads ahead go on during the wait, and after it the tier's RAM places follow what other programs leave.
     bool start_ids(const int32_t* d_ids, int32_t* h_ids, int T, std::string& err);
     bool wait_ids(std::string& err);
 
@@ -83,6 +89,16 @@ public:
     bool ring_on() const { return ring_ != nullptr; }
     /// A chunk of `T` tokens starts: the ring forgets the layers it held and starts copying the first routed layer's.
     void ring_begin(int T);
+
+    /// Whether the chunks' experts come through the sweep, for the whole session: the tier reads around the file cache.
+    /// `open_sweep`: before a chunk, the tier settled; false when it cannot be opened, and the chunk's layers run in the
+    /// decode's blocks. No place or copy of the tier moves until `close_sweep`, which a decode window comes after.
+    bool swept() const { return swept_; }
+    bool sweep_on() const { return sweep_.is_open(); }
+    bool open_sweep();
+    void close_sweep();
+    /// Whether a chunk's experts run here now: not without the sweep they need.
+    bool ready() const { return !swept_ || sweep_.is_open(); }
 
     /// out[t] = sum_k w[t][k] * expert(ids[t][k])(x[t]) over T <= cap() tokens of model layer `layer`: `x` and `w` on
     /// the device, `ids` on the host. Queued on the pass's stream.
@@ -102,6 +118,9 @@ private:
     void ring_start(int il, int T);
     bool routed_ring(int il, int T, const float* x, const int32_t* ids, const float* w, float clamp, float* out,
                      std::string& err);
+    bool routed_sweep(int il, int T, const float* x, const float* w, float clamp, float* out, std::string& err);
+    /// The first layer with experts after layer `il`, -1 when there is none.
+    int routed_after(int il) const;
     /// The second card's share of a layer: `experts` (with rows), its rows from row `at` of rows_ on.
     bool start_peer(int il, int T, const float* x, const std::vector<int>& experts, int64_t& at, float clamp,
                     std::string& err);
@@ -124,6 +143,12 @@ private:
         const void** w_gu_h = nullptr; // pinned: gate/up pointers as uploaded
         const void** w_d_h = nullptr;  // pinned: down pointers as uploaded
         cudaEvent_t copied = nullptr, done = nullptr;
+    };
+    /// What one launch of a sweep reads on the device: its experts' gate/up and down matrices and its row bounds.
+    struct Launch {
+        const void* w_gu[kPromptStageExperts];
+        const void* w_d[kPromptStageExperts];
+        int32_t bounds[kPromptStageExperts + 1];
     };
 
     const GlmModel& m_;
@@ -165,6 +190,13 @@ private:
     const void** rb_w_gu_pin_[2] = {};
     const void** rb_w_d_dev_[2] = {};             // ... and down pointers
     const void** rb_w_d_pin_[2] = {};
+    // the sweep
+    core::ExpertSweep sweep_;
+    bool swept_ = false;
+    uint8_t* swept_blobs_ = nullptr;              // its two groups of kPromptStageExperts, and one launch's
+    Launch* swept_launch_ = nullptr;              // device
+    std::vector<const uint8_t*> swept_addr_;      // [expert] where the layer's products read it on the device
+    std::vector<int32_t> chosen_;                 // the layer's experts with rows
 };
 
 }  // namespace basalt::models::glm5next

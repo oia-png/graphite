@@ -62,6 +62,14 @@ bool Engine::round_begin(int running, std::string& e) {
                               (double) (n1.hits - bt_ds.hits) / (w * L), (double) (n1.pcie - bt_ds.pcie) / (w * L), (double) (n1.peer - bt_ds.peer) / (w * L), link_gbps_);
             bt_ds = n1;
         }
+        if (const basalt::core::FilePlaces* const places = srcp->file_places()) {
+            const basalt::core::FilePlaces::Counts c = places->counts();
+            basalt::log::info("basalt batch", "per window: %.2f file experts from their RAM places, %.2f read; "
+                              "%.2f came home from the card",
+                              (double) (c.served - bt_fp.served) / w, (double) (c.read - bt_fp.read) / w,
+                              (double) (c.came_home - bt_fp.came_home) / w);
+            bt_fp = c;
+        }
         const std::string pr = ver.profile_report();   // --profile: the window's GPU stages
         if (!pr.empty()) basalt::log::raw("basalt batch GPU stages (ms/window):%s\n", pr.c_str());
         basalt::log::info("basalt batch", "per window: %.2f slots, %.2f tokens kept, %.2f drafts offered, %.2f accepted",
@@ -84,6 +92,7 @@ bool Engine::round_begin(int running, std::string& e) {
     Host::mark(-1);
     apply_pending(o.reproducible);   // --reproducible: swaps take their next phase at each round
     Host::mark(Host::kApplyPending);
+    const bool swaps_wait = loan_out();   // a failed return's experts come home to their own slots: no swap gives them others
     if (batch_adapt) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
@@ -118,7 +127,7 @@ bool Engine::round_begin(int running, std::string& e) {
                     }
                 }
                 acted = true;
-            } else if (ba_win % o.adapt_every == 0) {
+            } else if (ba_win % o.adapt_every == 0 && !swaps_wait) {
                 const int64_t np0 = xq_noplace;
                 ok = xq_round();
                 ba_swaps += (int64_t) xq.size();
@@ -143,7 +152,7 @@ bool Engine::round_begin(int running, std::string& e) {
     } else if (multi_gpu && !drive.d.usage.empty() && o.adapt_every > 0) {
         // a layer split: the plain round; each swap stays inside its layer's own stage cache
         const Clock::time_point ta = Clock::now();
-        if (++ba_win % o.adapt_every == 0 && pending.empty()) {
+        if (++ba_win % o.adapt_every == 0 && pending.empty() && !swaps_wait) {
             if (!adapt()) { e = "an adaptive refill failed"; return false; }
             if (!pending.empty()) {
                 res_upload();   // the evicted experts leave every device's table before the next window

@@ -1,10 +1,12 @@
 // src/models/gemma4/model.hpp - a loaded Gemma 4 pack: every weight on the main card (the projections FP8 E4M3 with a
 // scale per matrix, or the MLP's NVFP4 planes, the experts of a layer in one run of NVFP4 blobs, the head FP8 rows with a
-// scale per row), the token embedding in mapped host memory.
+// scale per row), the token embedding in mapped host memory (all of it, or the rows the windows name while experts stay in
+// the file: core::TokenTable).
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/token_table.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -18,7 +20,12 @@
 #include <string>
 #include <vector>
 
+namespace basalt::core {
+class TierExperts;
+}
+
 namespace basalt::models::gemma4 {
+using core::TierExperts;
 
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
@@ -46,11 +53,6 @@ struct LayerWeights {
     int gu_type = 0, d_type = 0;
 };
 
-/// The room of the tier's slots: one in every layer, and the largest (256-byte aligned, as the tier lays them out).
-struct ExpertRoom {
-    uint64_t one_each = 0, slot = 0;
-};
-
 /// One layer of the assistant drafter: its queries read the keys and values of the model's last layer of its kind
 /// (`source`), at the anchor's position.
 struct DrafterLayer {
@@ -73,7 +75,6 @@ struct DrafterWeights {
 };
 
 class PromptPath;
-class TierExperts;
 
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table and experts layout.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
@@ -92,7 +93,8 @@ public:
     const Geometry& geo() const { return pack_.geo; }
     bool mxfp8_experts() const { return mxfp8_experts_; }   ///< some layer's experts are MXFP8
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
-    const uint16_t* embedding() const { return embd_dev_; }   ///< BF16 [n_vocab][n_embd], mapped host memory or VRAM fallback
+    /// The token embedding, BF16 [n_vocab][n_embd]: mapped host memory (or VRAM as a fallback), or its rows on demand.
+    core::TokenTable& embedding() const { return embd_; }
     const Mat& head() const { return head_; }               ///< rows n_vocab, a scale per row
     const float* output_norm() const { return output_norm_; }
     const float* ones() const { return ones_; }               ///< [n_embd] of 1: the router input's unweighted norm
@@ -114,8 +116,12 @@ public:
     /// The routed experts' placement (null for a dense model) and their tables and hand-off (experts.hpp).
     core::ExpertTier* tier() const { return tier_.get(); }
     TierExperts* experts() const { return experts_.get(); }
+    /// The pack, opened through the OS file cache; -1 once the visits read it around the cache.
+    int fd() const { return fd_; }
+    /// The card holds copies only: a prompt's chunks sweep their experts past it a group at a time (prompt.hpp).
+    bool swept() const { return tier_ && tier_->main_card_homes() == 0; }
     /// A prompt's staging of the experts off the card: the experts a layer's buffer holds (0: every expert is on the card)
-    /// and the bytes of each.
+    /// and the bytes of each. A swept prompt's holds two groups instead.
     int stage_experts() const { return stage_experts_; }
     uint64_t stage_slot() const { return stage_slot_; }
     /// A pack served on one card backs every session from a KV pool (model/adapter.hpp kv_back): its full layers' cells as
@@ -125,8 +131,8 @@ public:
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's projection and head bytes (the load log's figure)
     uint64_t embedding_bytes() const { return (uint64_t) pack_.geo.n_vocab * pack_.geo.n_embd * 2; }   ///< the BF16 token embedding
     bool embedding_in_ram() const { return embd_host_ != nullptr; }
-    /// Some routed expert is off the card: a window's pairs then fit the host hand-off (kMoePairs) and a prompt stages the
-    /// experts through the tier, so windows stay at kRows rows and prompt chunks read between windows.
+    /// Some routed expert is off the card: a window's pairs then go through the host hand-off (experts.hpp) and a prompt
+    /// stages the experts through the tier, so windows stay at kRows rows and prompt chunks read between windows.
     bool experts_off() const;
     /// The rows of a batch window (model::batch_window_rows): the sessions' windows of kRows each, at most kBatchRows (kRows
     /// for a pack with experts without the KV pool or with experts off the card).
@@ -146,8 +152,8 @@ private:
     mutable PromptPath* prompt_ = nullptr;
     bool parked_ = false;
     uint64_t card_spare_ = 0;   ///< the free VRAM the plan keeps beside the caches
-    ExpertRoom expert_room() const;
-    bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
+    bool open_tier(const model::LoadRequest& req, uint64_t need, core::LoadPlan& reads, std::string& err);
+    bool open_embedding(const model::LoadRequest& req, uint64_t need, core::LoadPlan& reads, int file, std::string& err);
     std::unique_ptr<core::ExpertTier> tier_;
     int64_t kv_floor_ = 0;   // --kv-pool: the tokens held from start (core::kKvFloorFull: every slot at the whole context)
     core::SharedKvPool kv_pool_;
@@ -156,7 +162,7 @@ private:
     core::KvFloorShape floor_shape_;   // the floor the start holds (kv_floor_shape)
     uint64_t pool_room() const;   ///< the device memory the pool may take now
     std::unique_ptr<TierExperts> experts_;
-    float* tier_rows_ = nullptr;   ///< mapped [kMoePairs][n_embd]: the host's expert rows
+    float* tier_rows_ = nullptr;   ///< mapped [kRows * n_used][n_embd]: the host's expert rows
     int stage_experts_ = 0;
     uint64_t stage_slot_ = 0;
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
@@ -170,8 +176,8 @@ private:
     model::LoadRequest flags_;
     std::vector<LayerWeights> layers_;
     std::vector<void*> dev_;                 ///< every device allocation, freed with the model
-    uint16_t* embd_host_ = nullptr;          ///< pinned, mapped
-    uint16_t* embd_dev_ = nullptr;
+    uint16_t* embd_host_ = nullptr;          ///< pinned, mapped: the whole embedding
+    mutable core::TokenTable embd_;
     Mat head_;
     float* output_norm_ = nullptr;
     float* ones_ = nullptr;

@@ -25,8 +25,15 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_idx_.assign((size_t) n_layers_ * n_expert_, -1);
     spare_.assign((size_t) n_layers_, -1);
     last_miss_.assign((size_t) n_layers_ * n_expert_, 0);
-    std::vector<int32_t> device_home;   // [layer * n_expert + e] the slot of a home on either card, or -1
-    if (homes_.main > 0 || homes_.peer > 0) device_home.assign((size_t) n_layers_ * n_expert_, -1);
+    std::vector<int32_t> device_home;   // [layer * n_expert + e] the slot either card is loaded into, or -1
+    // Where the visits or the lookups read the file experts, the card's copies start as the experts ranked first and the RAM
+    // places hold the next: no expert twice while others are only in the file. With places for all, each has its own.
+    const bool fill_card = visit_ && homes_.main == 0 && homes_.file > 0;
+    if (fill_card && !base_ready()) {
+        err = s_.name + ": the VRAM expert tier failed";
+        return false;
+    }
+    if (fill_card || homes_.main > 0 || homes_.peer > 0) device_home.assign((size_t) n_layers_ * n_expert_, -1);
     if (!peers_.empty()) {   // peer_owner_ keeps the global slot l * homes_.peer + n; each card numbers its own from 0
         peer_owner_.assign((size_t) n_layers_ * homes_.peer, -1);
         for (size_t c = 0; c < peers_.size(); ++c) {
@@ -55,10 +62,12 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (int l = 0; l < n_layers_; ++l) {
         std::vector<int> held;
         int n_main = 0, n_peer = 0;
+        core::policy::Homes at = homes_;
+        if (fill_card) at.main = (int) std::min<int64_t>(base_n(l), n_expert_);
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
             const size_t idx = (size_t) l * n_expert_ + e;
-            switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r)) {
+            switch (core::policy::place_of_rank(at, at.main > 0 ? 0 : (int) base_n(l), r)) {
                 case core::policy::Place::Main: {
                     int32_t slot = -1;
                     if (base_cap_.empty()) {
@@ -134,8 +143,12 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                         r += first;
                         place_owner_[(size_t) r] = (int32_t) (base + (size_t) e);
                     }
-                spare_[(size_t) l] = first + cover_;   // one more RAM place per layer takes the experts on the move
-                place_owner_[(size_t) spare_[(size_t) l]] = -2;
+                // One more RAM place per layer takes the experts on the move between RAM and a card's homes. Where no card
+                // has homes and the visits read, it is a free place like any other.
+                if (!visit_ || homes_.main > 0 || homes_.peer > 0) {
+                    spare_[(size_t) l] = first + cover_;
+                    place_owner_[(size_t) spare_[(size_t) l]] = -2;
+                }
             }
         }
     }
@@ -206,11 +219,12 @@ bool ExpertTier::attach(std::string& err) {
     }
     open_units();
     if (visit_)
-        basalt::log::info(s_.area.c_str(), "file experts: the visits read them (pieces of %u KiB, %s%s); the card's use counts halve "
+        basalt::log::info(s_.area.c_str(), "%s: the visits read them (pieces of %u KiB, %s%s); the card's use counts halve "
                           "every %d tokens, a copy moves for %d more uses, %zu buffers for copies from RAM; down matrices in RAM by %s; "
                           "a doubling of its uses keeps a place %d tokens longer",
-                          reads_.piece() >> 10, reads_.how(), reads_.driven() ? ", issued by the visits" : "", s_.victim_half_life,
-                          s_.admit_margin, free_stages_.size(), units_ ? "hidden unit" : "row", s_.keep_use);
+                          homes_.file > 0 ? "file experts" : "every expert in RAM; those that lose their places", reads_.piece() >> 10, reads_.how(),
+                          reads_.driven() ? ", issued by the visits" : "", s_.victim_half_life, s_.admit_margin, free_stages_.size(),
+                          units_ ? "hidden unit" : "row", worth_.keep());
     if (homes_.main == 0 && !seed_copies(0, /*base_shares=*/true)) {
         err = s_.name + ": failed to seed the VRAM expert tier";
         return false;
@@ -222,6 +236,97 @@ bool ExpertTier::attach(std::string& err) {
     return true;
 }
 
+bool ExpertTier::release_shared_fd(const std::vector<ExpertTier*>& tiers, int& fd) {
+    std::vector<ExpertTier*> read;   // (one with every expert in memory reads nothing any more)
+    for (ExpertTier* t : tiers)
+        if (t->homes_.file > 0 || t->visit_) read.push_back(t);
+    if (fd < 0 || read.empty()) return false;
+    for (const ExpertTier* t : read)
+        if (!t->visit_ || !t->reads_.is_open() || !t->reads_.unbuffered()) return false;
+    platform::close_fd(fd);
+    fd = -1;
+    for (ExpertTier* t : read) t->reads_.reopen();
+    return true;
+}
+
+int64_t ExpertTier::follow_ram() {
+    if (!visit_) return -1;
+    uint64_t avail = 0, floor = 0;
+    (void) platform::ram_guard_level(&avail, &floor);
+    follow_ram(avail, floor, std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch()).count());
+    return (int64_t) evicted_.size();
+}
+
+bool ExpertTier::ram_short() const {
+    if (!visit_ || s_.diag_tier_frozen) return false;
+    uint64_t avail = 0, floor = 0;
+    (void) platform::ram_guard_level(&avail, &floor);
+    return platform::ElasticRam::due(avail, floor);
+}
+
+void ExpertTier::bring_home(std::vector<int32_t> leaving) {
+    if (!visit_ || !s_.card_back) return;
+    if (cpu_batch_active_) finish_cpu();
+    mark_kept(0, nullptr, 0);
+    std::erase_if(leaving, [&](int32_t o) {
+        const bool has = ram_idx_[(size_t) o] >= 0;
+        if (has) keep_[(size_t) o] = 1;   // (its place is its way back)
+        return has || res_[(size_t) o] < 0;
+    });
+    if (leaving.empty()) return;
+    // an expert no lookup names has no other way back to the card: it comes first, whatever was used since
+    const auto unnamed = [&](int32_t o) { return o / n_expert_ >= lookup_layers(); };
+    std::sort(leaving.begin(), leaving.end(), [&](int32_t a, int32_t b) {
+        return unnamed(a) != unnamed(b) ? unnamed(a) : age_of((size_t) a) > age_of((size_t) b);
+    });
+    const auto room_at = [&](int32_t p) { return s_.layers[(size_t) (p / span_places_)].blob_bytes; };
+    victims_.clear();
+    for (int32_t p = 0; p < (int32_t) place_owner_.size(); ++p) {
+        const int32_t o = place_owner_[(size_t) p];
+        if (o == -2 || (o >= 0 && keep_[(size_t) o]) || (!ram_compact_.empty() && ram_compact_[(size_t) (p / span_places_)])) continue;
+        victims_.push_back(p);
+    }
+    std::sort(victims_.begin(), victims_.end(), [&](int32_t a, int32_t b) {   // (of free ones the tightest: the others fit more)
+        const uint64_t x = place_age(a), y = place_age(b);
+        return x != y ? x < y : room_at(a) < room_at(b);
+    });
+    std::vector<std::pair<int32_t, int32_t>> moves;   // an expert, the place it takes
+    cudaError_t ce = cudaSuccess;
+    size_t first = 0;
+    for (const int32_t o : leaving) {
+        const uint64_t bytes = blob_bytes_at(o / n_expert_, o % n_expert_);
+        size_t i = first;
+        while (i < victims_.size() && (victims_[i] < 0 || room_at(victims_[i]) < bytes)) ++i;
+        // (of two as old the card's stays; a frozen tier keeps what the card holds, so the loan's end has to find all of it)
+        if (i == victims_.size() || (!s_.diag_tier_frozen && !unnamed(o) && place_age(victims_[i]) > age_of((size_t) o) + 2)) continue;
+        const int32_t p = victims_[i];
+        victims_[i] = -1;
+        while (first < victims_.size() && victims_[first] < 0) ++first;
+        if (const int32_t old = place_owner_[(size_t) p]; old >= 0) {
+            ram_idx_[(size_t) old] = -1;
+            if (!ahead_.empty() && ahead_[(size_t) old]) {
+                ahead_[(size_t) old] = 0;
+                ++ahead_lost_;
+            }
+        }
+        place_owner_[(size_t) p] = -2;   // nobody's until the bytes are in it
+        if (ce == cudaSuccess) ce = cudaMemcpyAsync(place_ptr(p), slot_ptr(res_[(size_t) o]), bytes, cudaMemcpyDeviceToHost, out_stream_);
+        moves.push_back({o, p});
+    }
+    if (const cudaError_t end = cudaStreamSynchronize(out_stream_); ce == cudaSuccess) ce = end;
+    if (ce != cudaSuccess)   // the places are free and the experts are read from the file when they are chosen
+        basalt::log::error(s_.area.c_str(), "experts leaving the card for RAM: %s", cudaGetErrorString(ce));
+    for (const auto& [o, p] : moves) {
+        if (ce == cudaSuccess) {
+            ram_idx_[(size_t) o] = p;
+            if (units_) units_[(size_t) p].store(0, std::memory_order_release);   // the card has rows
+        }
+        place_owner_[(size_t) p] = ce == cudaSuccess ? o : -1;
+    }
+    if (ce == cudaSuccess) backs_ += (int64_t) moves.size();
+}
+
 // Non-evicting flat byte-packed PCIe fetch scratch, allocated only from headroom left free AFTER base/ext VRAM slots
 // are placed so it never evicts a permanent slot per layer. Before the first prompt loads prefill/cuBLAS modules,
 // keeps free_floor_ + 192 MiB untouched; after reclaim() (modules already resident), keeps free_floor_ + 64 MiB.
@@ -229,6 +334,7 @@ bool ExpertTier::attach(std::string& err) {
 // rather than activating a tiny bank that would starve wide-window fetches.
 void ExpertTier::open_fetch_scratch(bool after_reclaim) {
     if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr) return;
+    if (reads_.is_open()) return;   // (fetch_impl leaves the bus to the reads and the promotions)
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return;

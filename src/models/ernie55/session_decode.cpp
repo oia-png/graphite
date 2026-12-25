@@ -36,6 +36,14 @@ model::Result ErnieSession::draft_end(int32_t* ids, float* conf, int max_n, int&
     return {};
 }
 
+// The picks of the window's rows the session does not keep, a draft's, count as used no more. (No near misses: a router
+// here has two logits an expert.)
+model::Result ErnieSession::decode_kept(model::ModelSession* const* sessions, const int* kept, int n) {
+    for (int c = 0; c < nc_; ++c)
+        if (auto& st = m_.shared_tier(c); st.tier) st.uses.keep(*st.tier, nullptr, sessions, kept, n);
+    return {};
+}
+
 model::Result ErnieSession::decode_window(const model::DecodeRequest& r) {
     EndCall end_call{*this};
     set_card(0);
@@ -72,6 +80,8 @@ model::Result ErnieSession::decode_window(const model::DecodeRequest& r) {
         tiers = tiers && tier != nullptr;
         if (!tier) continue;
         tier->begin_token(r.n_tokens);
+        st.uses.begin();
+        for (int t = 0; t < r.n_tokens; ++t) st.uses.add(this, t);
     }
     bool fwd = stage_rows(r.tokens, r.pos, r.n_tokens, err);
     if (fwd)   // the lossy routing's held slots land on each card ahead of its first MoE layer
@@ -156,6 +166,11 @@ model::Result ErnieSession::decode_window(const model::DecodeRequest& r) {
 
 model::Result ErnieSession::prefill_chunk(const model::PrefillRequest& r) {
     if (r.n_tokens <= 0) return {};
+    struct EndPrompt {   // the prompt's buffers and the slots it borrowed go back after its last chunk and a failed one
+        ErnieSession& s;
+        bool stays = false;
+        ~EndPrompt() { if (!stays) s.release_prompt(); }
+    } end_prompt{*this};
     if (r.pos < 0 || r.pos + r.n_tokens > m_.context())
         return {model::Status::Refused, "ernie55: prefill exceeds context"};
     EndCall end_call{*this};
@@ -214,25 +229,21 @@ model::Result ErnieSession::prefill_chunk(const model::PrefillRequest& r) {
     int done = 0;
     while (done < r.n_tokens) {
         if (r.stop && r.stop()) break;
+        if (prompt_rows_ > 0) (void) follow_ram();   // a long prompt leaves other programs their RAM as the windows do
         const int take = std::min(chunk, r.n_tokens - done);
         const bool use_prompt_moe = prompt_rows_ > 0 && take > kMaxDecodeWindow;   // every card has its buffers
-        if (!forward_rows(r.tokens + done, r.pos + done, take, /*want_logits=*/false, use_prompt_moe, err)) {
-            if (!r.more) release_prompt();
+        if (!forward_rows(r.tokens + done, r.pos + done, take, /*want_logits=*/false, use_prompt_moe, err))
             return {model::Status::Error, err};
-        }
         if (drafter_) {
             const int tap = std::min(take, kDsparkWindow);
             feat_pos0_ = r.pos + done + take - tap;
             feat_n_ = tap;
-            if (!flush_features(r.pos + done + take, err)) {
-                if (!r.more) release_prompt();
-                return {model::Status::Error, err};
-            }
+            if (!flush_features(r.pos + done + take, err)) return {model::Status::Error, err};
         }
         done += take;
         if (r.progress) r.progress(done);
     }
-    if (!r.more) release_prompt();
+    end_prompt.stays = r.more;
     return {};
 }
 

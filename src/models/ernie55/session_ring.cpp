@@ -129,7 +129,8 @@ void ErnieSession::ring_close() {
 // Tier layer `moe_l`'s experts this card computes itself, packed into its slot on ring_stream_ once the layer
 // that last used the slot is done. Peer experts are PeerShare's business, file-only experts stage_[2]'s. When the
 // ring shrunk below the layer's local experts the RAM ones go FIRST: their slow PCIe copies then overlap the
-// attention, and the card-resident ones (a fast D2D) may fall back to staging.
+// attention, and the card-resident ones (a fast D2D) may fall back to staging. False when the driver refused a copy: the
+// slot holds an earlier layer's bytes there, so no launch may read it.
 bool ErnieSession::ring_copy(int moe_l) {
     const int slot = moe_l & 1;
     const int l = moe_l + m_.tier_lo(card_);
@@ -146,6 +147,11 @@ bool ErnieSession::ring_copy(int moe_l) {
         local += (!src.peer && (src.dev || src.pinned)) ? 1 : 0;
     }
     const bool ram_first = local > ring_cap_;
+    cudaError_t copied = cudaSuccess;   // the first copy the driver refused
+    const auto copy = [&](uint8_t* dst, const uint8_t* src, size_t n, cudaMemcpyKind kind) {
+        const cudaError_t ce = cudaMemcpyAsync(dst, src, n, kind, ring_stream_);
+        if (copied == cudaSuccess) copied = ce;
+    };
     int p = 0;
     for (int pass = 0; pass < (ram_first ? 2 : 1) && p < ring_cap_; ++pass) {
         for (int e = 0; e < g_.n_expert && p < ring_cap_; ++e) {
@@ -166,16 +172,16 @@ bool ErnieSession::ring_copy(int moe_l) {
                         break;
                     ++n;
                 }
-                cudaMemcpyAsync(dst, src.pinned, (size_t) n * el.blob_bytes, cudaMemcpyHostToDevice, ring_stream_);
+                copy(dst, src.pinned, (size_t) n * el.blob_bytes, cudaMemcpyHostToDevice);
                 for (int j = 0; j < n; ++j) pos[(size_t) (e + j)] = p + j;
                 e += n - 1;
                 p += n;
                 continue;
             }
             if (src.dev)
-                cudaMemcpyAsync(dst, src.dev, el.blob_bytes, cudaMemcpyDeviceToDevice, ring_stream_);
+                copy(dst, src.dev, el.blob_bytes, cudaMemcpyDeviceToDevice);
             else
-                cudaMemcpyAsync(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice, ring_stream_);
+                copy(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice);
             pos[(size_t) e] = p;
             ++p;
         }
@@ -188,7 +194,10 @@ bool ErnieSession::ring_copy(int moe_l) {
         cudaMemsetAsync(base + (size_t) p * stride_, 0, zero_n, ring_stream_);
     }
     cudaEventRecord(ring_copied_[slot], ring_stream_);
-    return true;
+    if (copied == cudaSuccess) return true;
+    basalt::log::warn("basalt ernie55", "prompt expert ring, layer %d: %s; its experts go through the staging", l,
+                      cudaGetErrorString(copied));
+    return false;
 }
 
 // The copies issue from a thread of their own: hundreds of H2D calls can hold the host thread until the bus has

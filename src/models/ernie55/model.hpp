@@ -1,11 +1,13 @@
 // src/models/ernie55/model.hpp - loaded ERNIE-5.5-Flash model: dense weights on the card that runs their layers,
-// BF16 embeddings in RAM, Q8_0 (or BF16) output head, and shared multi-GPU/RAM MXFP4 ExpertTier. gpu-mode split
+// BF16 embeddings on the host, Q8_0 (or BF16) output head, and shared multi-GPU/RAM MXFP4 ExpertTier. gpu-mode split
 // (model/split_hooks.hpp) divides the layers between two cards: card 0 runs the first layers, card 1 the rest with
 // the output head and the drafter (cards(), card_of(), head_card()).
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/table_rows.hpp"
+#include "basalt/core/window_uses.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/model/split_hooks.hpp"
@@ -46,6 +48,7 @@ constexpr int kMaxSecondCards = 5;
 constexpr int64_t kDefaultContext = 8192;
 constexpr uint64_t kExpertLendSegment = 128ull << 20;
 constexpr uint64_t kEmbdMapAlign = 64ull << 10;   ///< a file view's offset alignment (a page on every system)
+constexpr int kEmbdRows = 2048;   ///< token rows kept in RAM where they are read as they are named (embedding_rows)
 
 /// The device bytes `name` takes as it loads (the tensor loop's own roundings: the Q8_0 head, the BF16 routers).
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t);
@@ -73,8 +76,10 @@ public:
         return tensor("blk." + std::to_string(layer) + "." + suffix);
     }
 
-    /// Reads one BF16 embedding row from host memory into `out` (n_embd floats).
-    bool embedding_row(int32_t token, float* out) const;
+    /// The BF16 embedding rows of `tokens` widened into `out` ([n][n_embd] floats): from the mapped table, or, where the
+    /// expert tiers read the pack around the file cache, from the pack as they are named. False (with `err`) at a token
+    /// outside the vocabulary or a row that cannot be read.
+    bool embedding_rows(const int32_t* tokens, int n, float* out, std::string& err) const;
 
     /// The cards the run splits its layers over: 1, or 2 with gpu-mode split.
     int cards() const { return cut_ > 0 ? 2 : 1; }
@@ -107,6 +112,7 @@ public:
         std::shared_ptr<core::ExpertTier> tier;
         float* h_x = nullptr;
         float* h_rows = nullptr;
+        core::WindowUses uses;   ///< what the rows of the decode window that ran last chose
     };
     /// The expert tier and the pinned rows it shares: one per model card of a layer split, whatever the sessions.
     SharedTier& shared_tier(int card = 0) const { return shared_tier_[(size_t) card]; }
@@ -129,6 +135,9 @@ private:
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
     std::string split_part(size_t card) const override;
 
+    /// After the tiers attached: where their lookups read the file's experts, nothing else keeps the pack mapped or open.
+    bool read_around_cache(std::string& err);
+
     Pack pack_;
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
@@ -140,8 +149,9 @@ private:
     model::GpuCards gpus_;
     model::LoadRequest flags_;
     std::string path_;
-    platform::MappedFile embd_map_;          ///< the file's token_embd.weight
+    platform::MappedFile embd_map_;          ///< the file's token_embd.weight, unless embd_rows_ reads it
     const uint16_t* embd_ = nullptr;         ///< BF16 [n_vocab, n_embd] in that view
+    mutable core::TableRows embd_rows_;      ///< its rows as they are named (read_around_cache)
     int device_ = 0, fd_ = -1;
     int cut_ = 0, second_ = -1;              ///< the split: card 1's first layer and its CUDA device (-1: no split)
     std::vector<uint64_t> split_need_;       ///< the split's bytes on each card, as the cut counted them

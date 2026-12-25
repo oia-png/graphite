@@ -1,6 +1,7 @@
 // src/models/qwen4exp/decode/expert_dispatch.cpp - the pool's side of a layer: which routed experts go where.
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/file_places.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -53,6 +54,53 @@ static void advise_routed(ExpertDispatch& d, const int32_t* ids, int64_t n) {
         if (!seen) want[m++] = e;
     }
     if (m > 0) d.src->advise_cpu(d.layers, want, m);
+}
+
+// The layer's visit to the experts only the pack holds: each distinct one the host computes gets a place, and the reads of
+// those that have none yet go out. A layer without any counts as a visit too: the places age by the layers. The experts the
+// card computes are told as well: their uses decide whether they get a place when they leave it.
+static void visit_file_experts(ExpertDispatch& d, FilePlaces& places, const int32_t* ids, int64_t n) {
+    FileVisit& f = d.file;
+    if (f.of.size() != (size_t) d.n_expert) f.of.assign((size_t) d.n_expert, (int16_t) -1);
+    f.want.clear();
+    f.card.clear();
+    const int32_t* const kind = d.plan != nullptr ? d.plan->ext_kind : nullptr;
+    const int32_t* const slot = d.host_res != nullptr ? d.host_res + (size_t) d.layers * (size_t) d.n_expert : nullptr;
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t e = ids[i];
+        if (e < 0 || e >= d.n_expert || f.of[(size_t) e] >= 0) continue;
+        if (!d.src->file_only(d.layers, e)) continue;
+        if (kind != nullptr ? kind[i] >= 0 : slot != nullptr && slot[e] >= 0) {
+            if (std::find(f.card.begin(), f.card.end(), e) == f.card.end()) f.card.push_back(e);
+            continue;
+        }
+        f.of[(size_t) e] = (int16_t) f.want.size();
+        f.want.push_back(e);
+    }
+    f.host.resize(f.want.size());
+    f.landed.resize(f.want.size());
+    f.done.assign(f.want.size(), 0);
+    (void) places.visit((int) d.layers, f.want.data(), (int) f.want.size(), f.host.data(), f.landed.data());
+    places.drive();
+    places.used((int) d.layers, f.card.data(), (int) f.card.size());
+}
+
+// The visit's experts that got no place ask again, now that the others are computed. False when there is still none.
+static bool visit_again(ExpertDispatch& d, FilePlaces& places) {
+    FileVisit& f = d.file;
+    size_t left = 0;
+    for (size_t w = 0; w < f.want.size(); ++w) {
+        const int32_t e = f.want[w];
+        f.of[(size_t) e] = f.done[w] ? (int16_t) -1 : (int16_t) left;
+        if (!f.done[w]) f.want[left++] = e;
+    }
+    f.want.resize(left);
+    f.host.resize(left);
+    f.landed.resize(left);
+    f.done.assign(left, 0);
+    (void) places.visit((int) d.layers, f.want.data(), (int) left, f.host.data(), f.landed.data(), /*more=*/true);
+    places.drive();
+    return std::any_of(f.host.begin(), f.host.end(), [](const uint8_t* h) { return h != nullptr; });
 }
 
 void expert_pool_dispatch(void* user, const float*, const int32_t*, const float*, int64_t n_embd, int64_t, float*) {
@@ -114,6 +162,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 const int64_t e = ids[i];
                 if (e >= 0 && e < d.n_expert) d.job_of[(size_t) e] = -1;
             }
+            for (const int32_t e : d.file.want) d.file.of[(size_t) e] = -1;
+            d.file.want.clear();
         }
     } job_of_reset{d, ids, n};
     if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) std::max<int64_t>(n_tok, MAXT));
@@ -133,7 +183,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
     // ---- the GPU's share, decided and published FIRST so the GPU starts while the CPU works.  Distinct experts in
     // routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
-    if (n <= kMaxWindowEntries) advise_routed(d, ids, n);
+    FilePlaces* const places = d.src->file_places();
+    if (places != nullptr) visit_file_experts(d, *places, ids, n);
+    else advise_routed(d, ids, n);
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     // the device planned the layer; only its CPU entries are the pool's
     const bool ext = d.plan != nullptr && d.plan->ext_kind != nullptr && n <= kMaxWindowEntries;
@@ -295,10 +347,56 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
     }
     const auto c2 = std::chrono::steady_clock::now();
-    int njobs = 0;
+    int njobs = 0, jobs_run = 0;
     const bool per_exp = native && lay.has_per_expert(d.layers);
     std::vector<NativeFmt> per_fmts;
     if (per_exp) per_fmts.reserve((size_t) n);
+    // an entry's row joins its expert's job; `at`: the expert's bytes, null for the ones the source holds. False: failed
+    const auto add_row = [&](int64_t i, const uint8_t* at) {
+        const int64_t t = i / k, e = ids[i];
+        int16_t& jo = d.job_of[(size_t) e];
+        if (jo >= 0 && d.jobs_multi[(size_t) jo].nt == MAXT) jo = -1;   // a full job: the next entries of the expert start another
+        if (jo < 0) {
+            const uint8_t* b = at != nullptr ? at : d.src->blob(d.layers, e);
+            if (b == nullptr) {
+                d.failed = true;
+                d.fail = "the expert source could not produce a blob";
+                d.fail_layer = d.layers;
+                d.fail_expert = e;
+                ++d.missing;
+                return false;
+            }
+            jo = (int16_t) njobs++;
+            ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
+            nj.blob = b;
+            nj.nt = 0;
+            if (per_exp) {
+                const auto& lf = lay.fmt[(size_t) d.layers];
+                NativeFmt ef;
+                std::string ferr;
+                if (!native_fmt(lay.gu_type(d.layers, e), lay.d_type(d.layers, e), lf.n_embd, lf.n_ff, ef, ferr,
+                                lf.swiglu_limit, lay.up_type(d.layers, e))) {
+                    d.failed = true;
+                    d.fail = "unsupported per-expert format for CPU decode";
+                    d.fail_layer = d.layers;
+                    d.fail_expert = e;
+                    return false;
+                }
+                per_fmts.push_back(ef);
+                nj.fmt = &per_fmts.back();
+            } else {
+                nj.fmt = nullptr;
+            }
+        }
+        ExpertJobMulti& jb = d.jobs_multi[(size_t) jo];
+        jb.act[jb.nt] = &d.act_multi[(size_t) t];
+        jb.nact[jb.nt] = native ? d.nact_multi.data() + (size_t) t * act_stride : nullptr;
+        jb.out[jb.nt] = out + (size_t) i * H;
+        ++jb.nt;
+        ++d.multi_entries;
+        return true;
+    };
+    int64_t waiting = 0;   // the entries whose experts are still being read
     for (int64_t t = 0; t < n_tok; ++t)
         for (int64_t j = 0; j < k; ++j) {
             const int64_t i = t * k + j;
@@ -329,52 +427,58 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 continue;
             }
             ++d.cache_refused;
-            int16_t& jo = d.job_of[(size_t) e];
-            if (jo >= 0 && d.jobs_multi[(size_t) jo].nt == MAXT) jo = -1;   // a full job: the next entries of the expert start another
-            if (jo < 0) {
-                const uint8_t* b = d.src->blob(d.layers, e);
-                if (b == nullptr) {
-                    d.failed = true;
-                    d.fail = "the expert source could not produce a blob";
-                    d.fail_layer = d.layers;
-                    d.fail_expert = e;
-                    ++d.missing;
-                    return;
-                }
-                jo = (int16_t) njobs++;
-                ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
-                nj.blob = b;
-                nj.nt = 0;
-                if (per_exp) {
-                    const auto& lf = lay.fmt[(size_t) d.layers];
-                    NativeFmt ef;
-                    std::string ferr;
-                    if (!native_fmt(lay.gu_type(d.layers, e), lay.d_type(d.layers, e), lf.n_embd, lf.n_ff, ef, ferr,
-                                    lf.swiglu_limit, lay.up_type(d.layers, e))) {
-                        d.failed = true;
-                        d.fail = "unsupported per-expert format for CPU decode";
-                        d.fail_layer = d.layers;
-                        d.fail_expert = e;
-                        return;
-                    }
-                    per_fmts.push_back(ef);
-                    nj.fmt = &per_fmts.back();
-                } else {
-                    nj.fmt = nullptr;
-                }
+            const int w = places != nullptr ? d.file.of[(size_t) e] : -1;
+            if (w >= 0 && !d.file.landed[(size_t) w]) {
+                ++waiting;
+                continue;
             }
-            ExpertJobMulti& jb = d.jobs_multi[(size_t) jo];
-            jb.act[jb.nt] = &d.act_multi[(size_t) t];
-            jb.nact[jb.nt] = native ? d.nact_multi.data() + (size_t) t * act_stride : nullptr;
-            jb.out[jb.nt] = row;
-            ++jb.nt;
-            ++d.multi_entries;
+            if (!add_row(i, w >= 0 ? d.file.host[(size_t) w] : nullptr)) return;
         }
     const auto c3 = std::chrono::steady_clock::now();
-    // the pool takes at most kMaxSplitMulti jobs a batch
-    for (int j0 = 0; j0 < njobs; j0 += ExpertPool::kMaxSplitMulti)
-        d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data() + j0,
-                                       std::min(ExpertPool::kMaxSplitMulti, njobs - j0), !d.prompt);
+    // the pool takes at most kMaxSplitMulti jobs a batch; while reads are out, this thread sends on what is queued of them
+    // as the batch starts
+    const auto run_jobs = [&] {
+        for (int j0 = 0; j0 < njobs; j0 += ExpertPool::kMaxSplitMulti) {
+            ExpertJobMulti* const jobs = d.jobs_multi.data() + j0;
+            const int nj = std::min(ExpertPool::kMaxSplitMulti, njobs - j0);
+            if (waiting == 0) {
+                d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], jobs, nj, !d.prompt);
+                continue;
+            }
+            const bool running = d.pool->start_split_multi_native(lay.fmt[(size_t) d.layers], jobs, nj);
+            places->drive();
+            if (running) d.pool->finish_split_multi_native();
+        }
+        jobs_run += njobs;
+        njobs = 0;
+    };
+    const bool read = waiting > 0;
+    if (places != nullptr) std::copy(d.file.landed.begin(), d.file.landed.end(), d.file.done.begin());
+    run_jobs();
+    while (waiting > 0) {   // the experts of the file, as they land
+        FileVisit& f = d.file;
+        const auto w0 = std::chrono::steady_clock::now();
+        std::string rerr;
+        const int got = places->await(f.landed.data(), /*all=*/false, rerr);
+        d.ms_read_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
+        if (got < 0 || (got == 0 && !visit_again(d, *places))) {
+            basalt::log::error("basalt", "%s (layer %lld)", got < 0 ? rerr.c_str() : "every place is in use", (long long) d.layers);
+            d.failed = true;
+            d.fail = got < 0 ? "an expert could not be read from the pack" : "no RAM place for an expert of the pack";
+            d.fail_layer = d.layers;
+            return;
+        }
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t e = ids[i];
+            if (kind[i] >= 0 || e < 0) continue;
+            const int w = f.of[(size_t) e];
+            if (w < 0 || !f.landed[(size_t) w] || f.done[(size_t) w]) continue;
+            --waiting;
+            if (!add_row(i, f.host[(size_t) w])) return;
+        }
+        std::copy(f.landed.begin(), f.landed.end(), f.done.begin());
+        run_jobs();
+    }
     if (peer_ok && !ext) {         // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;
         if (!d.peer->finish(out, perr)) {
@@ -391,8 +495,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     d.ms_actq += ms(c1, c2);
     d.ms_jobs += ms(c2, c3);
     d.ms_run += ms(c3, c4);
-    if (njobs > 0 && n_tok > 12 && !d.fixed_costs) d.cpu_us_expert += 0.02 * (1e3 * ms(c3, c4) / (double) njobs - d.cpu_us_expert);   // (what the pool took a job: a wide window's)
-    d.multi_misses += njobs;
+    if (jobs_run > 0 && n_tok > 12 && !read && !d.fixed_costs)   // (what the pool took a job: a wide window's)
+        d.cpu_us_expert += 0.02 * (1e3 * ms(c3, c4) / (double) jobs_run - d.cpu_us_expert);
+    d.multi_misses += jobs_run;
     ++d.layers;
     d.experts += n_tok * k;
 }
@@ -425,17 +530,18 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                     ++d.cache_refused;
                     continue;
                 }
-                // `blob` is asked ONLY for an expert about to be filled, so the source's read counter stays a
+                // the source is asked ONLY for an expert about to be filled, so its read counter stays a
                 // count of distinct experts moved rather than of looks.
-                const uint8_t* b = d.src->blob(d.layers, e);
                 std::string ferr;
-                if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) basalt::kernels::cpu::expert_layout().blob_size(d.layers, e))) {
+                if (!d.src->queue_card_copy(d.layers, e, d.cache->device_slot(cand), cs, ferr) ||
+                    !d.src->flush_card_copies(ferr)) {
                     d.failed = true;
                     d.fail = "the expert cache could not fill a slot";
                     d.fail_layer = d.layers;
                     d.fail_expert = e;
                     return;
                 }
+                d.cache->note_filled(1);
                 ++d.cache_admitted;
                 slot = cand;
             } else {

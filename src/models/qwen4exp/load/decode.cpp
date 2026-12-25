@@ -197,16 +197,16 @@ int decode(Context& context) {
             for (const Swap& s : swaps) {
                 const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
                 const int32_t slot = host_res[out];
-                const uint8_t* b = srcp->blob(s.layer, s.in);
+                std::string cerr;
+                if (slot >= 0) (void) src.bring_home(s.layer, s.out, xcache.device_slot(slot), adapt_stream);
                 // asynchronous: the copies run while the MTP drafts; the next window waits for them
-                if (slot < 0 || b == nullptr ||
-                    cudaMemcpyAsync(xcache.device_slot(slot), b, (size_t) basalt::kernels::cpu::expert_layout().blob_size(s.layer, s.in),
-                                    cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
+                if (slot < 0 || !srcp->queue_card_copy(s.layer, s.in, xcache.device_slot(slot), adapt_stream, cerr)) {
                     if (!pending.empty()) {
+                        (void) srcp->flush_card_copies(cerr);
                         cudaEventRecord(adapt_ev, adapt_stream);
                         adapt_ev_live = true;
                     }
-                    basalt::log::error("basalt generate", "an adaptive refill failed");
+                    basalt::log::error("basalt generate", "an adaptive refill failed (%s)", cerr.c_str());
                     return false;
                 }
                 host_res[out] = basalt::core::kNotResident;   // evicted now: the CPU computes it meanwhile
@@ -214,8 +214,14 @@ int decode(Context& context) {
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
             }
             if (!swaps.empty()) {
+                std::string cerr;
+                const bool out = srcp->flush_card_copies(cerr);
                 cudaEventRecord(adapt_ev, adapt_stream);
                 adapt_ev_live = true;
+                if (!out) {
+                    basalt::log::error("basalt generate", "an adaptive refill failed (%s)", cerr.c_str());
+                    return false;
+                }
             }
             for (float& v : drive.d.usage) v *= o.adapt_decay;
             swaps_total += (int64_t) swaps.size();

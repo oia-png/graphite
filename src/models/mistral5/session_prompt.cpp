@@ -181,7 +181,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
     }
     head_rows_ = 0;
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
+    if (!finish_window(err)) return {model::Status::Error, "mistral5: the prompt: " + err};
     if (done == r.n_tokens) stale_ = false;
     return {};
 }
@@ -258,7 +258,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         t0 += n;
     }
     head_rows_ = 0;
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the picture failed"};
+    if (!finish_window(err)) return {model::Status::Error, "mistral5: the picture: " + err};
     stale_ = false;
     return {};
 }

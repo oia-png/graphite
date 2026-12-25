@@ -106,6 +106,10 @@ public:
     /// The RAM the expert tiers of this start have planned into pinned memory: each tier adds its estimate when it
     /// plans, the split's tiers one after another, so the sum is what the load will commit against one machine's RAM.
     uint64_t planned_ram_bytes = 0;
+    /// ... and the layers of the tiers planned so far, for a split's stages to divide the RAM by.
+    int planned_expert_layers = 0;
+    /// ... and whether one of them has RAM places it gives back when the system runs short (ExpertTier::follow_ram).
+    bool ram_gives = false;
 
 private:
     std::vector<File> files_;
@@ -133,6 +137,10 @@ public:
     bool run(const LoadPlan& plan, std::string& err);
     /// Frees the staging buffers (pinned when the plan wrote a card); the next run allocates them again.
     void release_staging();
+    /// Closes the files it opened by their path; the next run opens them again. One of the two descriptors it keeps of a file
+    /// reads through the file cache, beside which Windows completes the unbuffered reads of others one at a time
+    /// (platform::DirectFile::open): a start whose experts are read around the cache afterwards leaves none behind.
+    void close_files();
     /// Whether every byte read so far came around the file cache (a file that would not open that way, or a read that
     /// fell back, says no).
     bool unbuffered() const;

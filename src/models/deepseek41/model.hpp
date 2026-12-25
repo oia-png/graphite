@@ -5,8 +5,11 @@
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/near_misses.hpp"
+#include "basalt/core/window_uses.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/ram_table.hpp"
+#include "basalt/core/table_rows.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -104,12 +107,17 @@ public:
     void* vhead_proxy() const { return vhead_proxy_; }
     void* vhead_ws() const { return vhead_ws_; }
     /// One token-embedding row, dequantised into `out` (n_embd floats).
-    bool embedding_row(int32_t token, float* out, std::string& err) const;
+    bool embedding_row(int32_t token, float* out, std::string& err) const { return embedding_rows(&token, 1, out, 0, err); }
+    /// The rows of `n` tokens, row i into out + i * stride (floats).
+    bool embedding_rows(const int32_t* tokens, int n, float* out, size_t stride, std::string& err) const;
     /// Asks the OS file cache for the whole token embedding: a window reads a row per token, the drafter's anchor
     /// first, and a row the cache lacks waits for the disk.
     void warm_token_table() const;
     ngram::PleReader& engram_reader() const { return *engram_; }
+    /// Reads the experts through the OS file cache; -1 once the expert tiers read theirs around it (read_around_cache).
     int experts_fd() const { return experts_fd_; }
+    /// The same of the token table, whose rows the core reads then.
+    int embd_fd() const { return embd_fd_; }
     const std::string& path() const { return path_; }
     /// Diagnostics (off by default): replay recorded expert outputs; dump per-layer tensors.
     const std::string& diag_dump() const { return diag_dump_; }
@@ -123,6 +131,8 @@ public:
         std::shared_ptr<core::ExpertTier> tier;
         float* h_x = nullptr;
         float* h_rows = nullptr;
+        core::NearMisses near;   ///< what its layers' routers almost chose, where its lookups read the file (else off)
+        core::WindowUses uses;   ///< what the rows of the window that ran last chose (one card alone)
     };
     SharedTier& shared_tier(int card = 0) const { return shared_tier_[(size_t) card]; }
     /// Card `card`'s decode indexer workspace (it grows with the context): one call's scratch, so every session's ops share it
@@ -216,6 +226,15 @@ private:
 
     /// Opens the pack and allocates every dense tensor, their reads queued in `reads`.
     bool load(core::LoadPlan& reads, bool ple_ram, std::string& err);
+    /// The Engram rows read from the file (closes the reader first).
+    bool open_engram(bool beside_cached_reads, std::string& err);
+    /// Once the tiers have attached, where each of them that leaves experts in the file reads those around the OS file
+    /// cache: the token rows and the Engram rows are read so too and both descriptors close, as the pack's unbuffered reads
+    /// run side by side only while nothing holds it open through that cache. Changes nothing where a tier does not.
+    bool read_around_cache(std::string& err);
+    /// The near misses of card `card`'s routers, where its tier's lookups read the file (one card alone: a split's first one
+    /// starts a window before the last one's kept rows are known).
+    bool open_near(int card, std::string& err);
 
     core::LoadPlan* planning_ = nullptr;
     CacheFormat cache_format_ = CacheFormat::Fp8;
@@ -254,6 +273,7 @@ private:
     static int64_t ctxp_default();
     int embd_fd_ = -1;
     int experts_fd_ = -1;
+    mutable core::TableRows token_rows_;   // the token table's rows in place of embd_fd_ (read_around_cache)
     core::RamTable engram_ram_;   // --ple-io ram: the table whole in memory, which the reader below reads
     std::unique_ptr<ngram::PleReader> engram_;
 };

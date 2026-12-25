@@ -36,6 +36,7 @@ Result ModelAdapter::start(const LoadRequest& req, Started& out) const {
     core::LoadProgress::planning();
     if (Result r = m->plan(req, reads, sessions); !r.ok()) return r;
     if (!core::place_start(loader, reads, err)) return {Status::Error, std::string(arch()) + ": reading the model failed: " + err};
+    loader.close_files();   // (reads around the file cache run side by side only with no cached descriptor of the pack open)
     if (Result r = m->attach(req, sessions); !r.ok()) return r;
     // a model whose slots fill the memory left may make fewer than asked, never none or more
     if (sessions.empty() || sessions.size() > (size_t) std::max(req.sessions, 1))

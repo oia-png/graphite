@@ -46,13 +46,8 @@ bool ErnieSession::forward_part(const int32_t* tokens, int64_t pos0, int T, bool
     if (!staged_ && l0 == 0) {   // a decode window stages its rows before its graph (stage_rows)
         if ((int) h_pos_.size() < T) h_pos_.resize(T);
         if ((int) h_emb_.size() < T * H) h_emb_.resize((size_t) T * H);
-        for (int t = 0; t < T; ++t) {
-            h_pos_[(size_t) t] = (int32_t) (pos0 + t);
-            if (!m_.embedding_row(tokens[t], h_emb_.data() + (size_t) t * H)) {
-                err = "ernie55: token id out of vocabulary range";
-                return false;
-            }
-        }
+        for (int t = 0; t < T; ++t) h_pos_[(size_t) t] = (int32_t) (pos0 + t);
+        if (!m_.embedding_rows(tokens, T, h_emb_.data(), err)) return false;
         cudaMemcpyAsync(p_pos, h_pos_.data(), (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
         cudaMemcpyAsync(p_x_in, h_emb_.data(), (size_t) T * (size_t) H * sizeof(float), cudaMemcpyHostToDevice,
                         stream_);

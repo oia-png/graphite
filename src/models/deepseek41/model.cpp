@@ -111,6 +111,13 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
 }
 
 DsModel::~DsModel() {
+    for (size_t c = 0; c < shared_tier_.size(); ++c) {
+        core::NearMisses& near = shared_tier_[c].near;
+        if (!near.on()) continue;
+        basalt::log::info("basalt deepseek41", "near misses: the ages of %lld rows noted", (long long) near.noted());
+        core::OnDevice here(card_device((int) c));
+        near.close();
+    }
     if (vhead_proxy_ || vhead_ws_) {
         core::OnDevice here(card_device(head_card()));
         if (vhead_proxy_) cudaFree(vhead_proxy_);
@@ -172,11 +179,16 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
             if (!engram_ram_.open(e.path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
                 return false;
-        } else if (!engram_->open(e.path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
+        } else if (!open_engram(/*beside_cached_reads=*/true, err)) {
             return false;
         }
     }
     return true;
+}
+
+bool DsModel::open_engram(bool beside_cached_reads, std::string& err) {
+    const EngramInfo& e = pack_.engram;
+    return engram_->open(e.path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes, beside_cached_reads);
 }
 
 int64_t DsModel::ctxp_default() { return ctxp::kLegacyContext; }
@@ -294,6 +306,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
     s.ring_pieces = prefillp::kRingPieces;
     s.share_max_tokens = prefillp::kMaxChunk;
+    s.lookup_rows = batch_rows();
+    s.read_file_experts(/*lookups=*/true, batch_rows());
     // EXL3/STQ packs skip MMQ PeerShare and instead run parallel STQ peer prefill when a peer card has headroom.
     bool has_stq_layer = false;
     uint64_t max_stq_blob = 0;
@@ -377,6 +391,8 @@ prefillp::Dims DsModel::prompt_dims() const {
     }
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
     d.attn_token_bytes = attn_batch_token_bytes();
+    for (const SharedTier& s : shared_tier_)
+        if (s.tier && s.tier->visit_reads()) d.ring = false;   // the tier reads the file's experts, a chunk's group by group
     return d;
 }
 
@@ -443,38 +459,91 @@ const DevTensor* DsModel::tensor(const std::string& name) const {
     return it == dev_.end() ? nullptr : &it->second;
 }
 
-bool DsModel::embedding_row(int32_t token, float* out, std::string& err) const {
-    const TensorRef* t = pack_.find("token_embd.weight");
-    if (!t || (t->type != 14 && t->type != 13 && t->type != 8 && t->type != 30) || t->shape.size() != 2) {
-        err = "token_embd.weight is missing or not Q5_K, Q6_K, Q8_0 or BF16";
-        return false;
-    }
-    const uint64_t n_embd = t->shape[0];
-    if (token < 0 || (uint64_t) token >= t->shape[1]) {
-        err = "token id out of range";
-        return false;
-    }
-    const bool q8 = t->type == 8, bf16 = t->type == 30;
-    const uint64_t q5_block = 176;
-    const uint64_t row_bytes = bf16 ? n_embd * 2 : q8 ? n_embd / 32 * 34 : n_embd / 256 * (t->type == 13 ? q5_block : 210);
-    std::vector<uint8_t> row(row_bytes);
-    if (!platform::pread_all(embd_fd_, row.data(), row_bytes, t->offset + (uint64_t) token * row_bytes)) {
-        err = "cannot read the embedding row";
-        return false;
-    }
-    if (bf16) {
-        for (uint64_t i = 0; i < n_embd; ++i) {
+// The token table where its rows can be read, null otherwise.
+static const TensorRef* token_table(const Pack& pack) {
+    const TensorRef* t = pack.find("token_embd.weight");
+    return t && (t->type == 14 || t->type == 13 || t->type == 8 || t->type == 30) && t->shape.size() == 2 ? t : nullptr;
+}
+
+static uint64_t token_row_bytes(const TensorRef& t) {
+    const uint64_t n = t.shape[0];
+    return t.type == 30 ? n * 2 : t.type == 8 ? n / 32 * 34 : n / 256 * (t.type == 13 ? 176 : 210);
+}
+
+static void token_row_f32(const TensorRef& t, const uint8_t* row, float* out) {
+    const uint64_t n = t.shape[0];
+    if (t.type == 30) {
+        for (uint64_t i = 0; i < n; ++i) {
             const uint32_t bits = (uint32_t) (row[2 * i] | (uint32_t) row[2 * i + 1] << 8) << 16;
             std::memcpy(out + i, &bits, 4);
         }
-    } else if (q8) {
-        for (uint64_t b = 0; b < n_embd / 32; ++b) dequantize_q8_0(row.data() + b * 34, out + b * 32);
-    } else if (t->type == 13) {
-        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q5_K(row.data() + b * q5_block, out + b * 256);
+    } else if (t.type == 8) {
+        for (uint64_t b = 0; b < n / 32; ++b) dequantize_q8_0(row + b * 34, out + b * 32);
+    } else if (t.type == 13) {
+        for (uint64_t b = 0; b < n / 256; ++b) dequantize_q5_K(row + b * 176, out + b * 256);
     } else {
-        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q6_K(row.data() + b * 210, out + b * 256);
+        for (uint64_t b = 0; b < n / 256; ++b) dequantize_q6_K(row + b * 210, out + b * 256);
+    }
+}
+
+bool DsModel::embedding_rows(const int32_t* tokens, int n, float* out, size_t stride, std::string& err) const {
+    const TensorRef* t = token_table(pack_);
+    if (!t) {
+        err = "token_embd.weight is missing or not Q5_K, Q6_K, Q8_0 or BF16";
+        return false;
+    }
+    for (int i = 0; i < n; ++i)
+        if (tokens[i] < 0 || (uint64_t) tokens[i] >= t->shape[1]) {
+            err = "token id out of range";
+            return false;
+        }
+    if (token_rows_.is_open())
+        return token_rows_.read(
+            tokens, n, [&](int i, const uint8_t* row) { token_row_f32(*t, row, out + (size_t) i * stride); }, err);
+    const uint64_t row_bytes = token_row_bytes(*t);
+    std::vector<uint8_t> row(row_bytes);
+    for (int i = 0; i < n; ++i) {
+        if (!platform::pread_all(embd_fd_, row.data(), row_bytes, t->offset + (uint64_t) tokens[i] * row_bytes)) {
+            err = "cannot read the embedding row";
+            return false;
+        }
+        token_row_f32(*t, row.data(), out + (size_t) i * stride);
     }
     return true;
+}
+
+bool DsModel::read_around_cache(std::string& err) {
+    std::vector<core::ExpertTier*> tiers;
+    for (const SharedTier& s : shared_tier_)
+        if (s.tier) tiers.push_back(s.tier.get());
+    if (!core::ExpertTier::release_shared_fd(tiers, experts_fd_)) return true;
+    constexpr int kKeep = 4096;   // token rows in memory: a prompt names prefillp::kEmbedRows at a time
+    const TensorRef* t = token_table(pack_);
+    if (t && !token_rows_.open(pack_.gguf_path, t->offset, (int64_t) t->shape[1], token_row_bytes(*t), kKeep, err))
+        return false;
+    // the Engram reader holds the pack open through the cache too: it closes ahead of the last descriptor, after which the
+    // tiers' reads open the file again, and its own after them
+    const bool direct = engram_ && engram_->ram_bytes() == 0;
+    if (direct) engram_->close();
+    (void) core::ExpertTier::release_shared_fd(tiers, embd_fd_);
+    return !direct || open_engram(/*beside_cached_reads=*/false, err);
+}
+
+bool DsModel::open_near(int card, std::string& err) {
+    SharedTier& s = shared_tier_[(size_t) card];
+    if (cards() > 1 || !s.tier->visit_reads()) return true;
+    const Geometry& g = pack_.geo;
+    core::NearMisses::Gates gates;
+    gates.layers = tier_layers(card);
+    gates.n_expert = g.n_expert;
+    gates.n_embd = (int) g.n_embd;
+    gates.k = g.n_used;
+    gates.gate = kernels::RouterGate::SqrtSoftplus;
+    for (int l = 0; l < gates.layers; ++l) {
+        const DevTensor* bias = tensor(tier_lo(card) + l, "exp_probs_b.bias");
+        gates.bias.push_back(bias ? (const float*) bias->ptr : nullptr);
+    }
+    return s.near.open(gates, err);
 }
 
 void DsModel::warm_token_table() const {
@@ -843,8 +912,9 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers
         if (!shared_tier_[c].tier) continue;
         core::OnDevice here(card_device((int) c));
-        if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, err};
+        if (!shared_tier_[c].tier->attach(err) || !open_near((int) c, err)) return {model::Status::Error, err};
     }
+    if (!read_around_cache(err)) return {model::Status::Error, "deepseek41: " + err};
     // Allocate and pack the optional 2-bit Q6_K verify-head proxy strictly after expert-tier attachment so zero
     // expert slots are ever displaced and tight or partially GPU-resident cards pay 0 bytes.
     const DevTensor* head = tensor("output.weight");

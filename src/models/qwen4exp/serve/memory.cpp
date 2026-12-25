@@ -121,8 +121,6 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
     }
     if (peer.valid() && !for_sleep) { e = "VRAM: not with a peer card (gpu-mode peer)"; return false; }
     if (!finish_loan_return(true, e)) return false;
-    for (const PfPart& p : pf_parts)
-        if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
     if (!ver.wait_commit(e)) return false;
     apply_pending(true);                     // the adaptive tier's swaps in flight land first
     if (!xq_drain()) { e = "VRAM: an adaptive swap failed"; return false; }
@@ -130,6 +128,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         e = std::string("VRAM: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    if (!loans_home(e)) { e.insert(0, "VRAM: "); return false; }
     const auto t0 = Clock::now();
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
@@ -207,8 +206,9 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
                 }
             }
             if (pick < 0) continue;
-            const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
-            if (b == nullptr) {
+            const bool in_file = srcp->file_only(layer, pick % g.n_expert);   // (its bytes come with its copy below)
+            const uint8_t* b = in_file ? nullptr : srcp->blob(layer, pick % g.n_expert);
+            if (b == nullptr && !in_file) {
                 e = "VRAM: refilling the cache failed: an expert has no RAM copy";
                 release_quota_homes();
                 return false;
@@ -222,18 +222,20 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             std::sort(fills.begin(), fills.end(),
                       [](const Fill& x, const Fill& y) { return std::less<const uint8_t*>()(x.b, y.b); });
         for (const Fill& f : fills) {
-            if (repinning && !src.repin_wait(f.b, (uint64_t) f.bytes)) {
+            if (repinning && f.b != nullptr && !src.repin_wait(f.b, (uint64_t) f.bytes)) {
                 e = "VRAM: the RAM copy could not be registered again";
                 release_quota_homes();
                 return false;
             }
-            if (!xcache.fill_slot_queued(f.slot, f.b, ferr, f.bytes)) {
+            if (!(f.b != nullptr ? xcache.fill_slot_queued(f.slot, f.b, ferr, f.bytes)
+                                 : basalt::core::fill_slot_queued(xcache, f.slot, *srcp, f.pick / g.n_expert,
+                                                                  f.pick % g.n_expert, ferr))) {
                 e = "VRAM: refilling the cache failed: " + ferr;
                 release_quota_homes();
                 return false;
             }
         }
-        if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; release_quota_homes(); return false; }
+        if (!basalt::core::sync_queued(xcache, *srcp, ferr)) { e = "VRAM: " + ferr; release_quota_homes(); return false; }
         for (const Fill& f : fills) {
             host_res[(size_t) f.pick] = f.slot;
             xcache.restore(f.pick / g.n_expert, f.pick % g.n_expert, f.slot);   // the shrink retired the cache's entry
@@ -301,7 +303,11 @@ int Engine::init_memory() {
         basalt::log::info("basalt serve", "RAM: %.2f GiB held for host buffers not made, given back",
                           (double) held / 1073741824.0);
     if (g.dense()) return 0;   // no experts: no RAM copy to top up, no tiers to report
-    if (srcp == &src && src.complement_ready() && o.resident_budget == 0) {
+    if (std::string e; !engine_local::open_file_places(src, ple_table, profile, host_res, g.n_expert, e)) {
+        basalt::log::error("basalt", "%s", e.c_str());
+        return 1;
+    }
+    if (srcp == &src && src.complement_ready() && o.resident_budget == 0 && src.file_places() == nullptr) {
         int64_t n_top = 0;
         const uint64_t add = src.top_up(stages.empty() ? profile : profile_all, [&](int32_t l, int32_t e) {
             return host_res[(size_t) l * g.n_expert + (size_t) e] >= 0 || (peer.valid() && peer.has(l, e));

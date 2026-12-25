@@ -683,11 +683,11 @@ private:
             float* const emb = host_->embed.data();
             for (int t0 = 0; t0 < T; t0 += rows) {
                 const int nt = std::min(rows, T - t0);
+                if (!embd && !m_.embedding_rows(tokens + t0, nt, emb, (size_t) kHcMult * n, err)) return fail(err);
                 for (int i = 0; i < nt; ++i) {
                     const int t = t0 + i;
                     float* row = emb + (size_t) i * kHcMult * n;
                     if (embd) std::copy(embd + (size_t) t * n, embd + (size_t) (t + 1) * n, row);
-                    else if (!m_.embedding_row(tokens[t], row, err)) return fail(err);
                     for (int s = 1; s < kHcMult; ++s) std::copy(row, row + n, row + (size_t) s * n);
                 }
                 DS_CUDA(cudaMemcpyAsync(cd_[0].x + (size_t) t0 * kHcMult * n, emb,

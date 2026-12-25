@@ -5,6 +5,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/platform/file.hpp"
+#include "support/tiny_pack.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -419,6 +420,42 @@ int main() {
         const bool solo_ok = sm.open(solo, e2);
         check(solo_ok && sm.part_paths().size() == 1 && sm.range("gguf").path == solo && sm.pack_bytes() == sm.file_bytes(),
               "a one-file pack is a one-part pack: " + e2);
+    }
+
+    std::printf("the pack the models' tests write (support/tiny_pack.hpp)\n");
+    {
+        basalt::testing::TinyPack tp("tiny");
+        tp.key("tiny.block_count", 3);
+        tp.key("tiny.names", "[\"a\",\"b\"]");
+        tp.meta("format", "\"basalt\"");
+        tp.tensor("a.weight", 0, {25}, std::vector<uint8_t>(100, 1));
+        std::vector<uint8_t> b(5000);
+        for (size_t i = 0; i < b.size(); ++i) b[i] = (uint8_t) (i * 3);
+        tp.tensor("a.weight", 0, {5, 250}, b);   // takes the first one's place
+        tp.tensor("b.weight", 0, {2, 5}, std::vector<uint8_t>(40, 7));
+        tp.section("experts.layout", "text");
+        const uint64_t n = basalt::testing::TinyPack::kPiece + 777;   // of two pieces
+        tp.section("experts", n, [](uint64_t off, std::vector<uint8_t>& p) {
+            for (size_t i = 0; i < p.size(); ++i) p[i] = (uint8_t) ((off + i) % 251);
+        });
+        const std::string file = (d.path / "tiny.basalt").string();
+        ModelFile t;
+        std::string e2;
+        check(tp.write(file) && t.open(file, e2) && t.load_meta(e2) && t.register_gguf_view(e2), "written, opened: " + e2);
+        std::vector<uint8_t> exp;
+        bool same = t.read("experts", exp, e2) && exp.size() == n && t.range("experts").offset == tp.offset("experts");
+        for (size_t i = 0; same && i < exp.size(); ++i) same = exp[i] == (uint8_t) (i % 251);
+        check(same, "a section made piece by piece");
+        const basalt::GgufModel g(std::vector<std::string>{file});
+        size_t shard = 0;
+        const basalt::TensorInfo* a = g.find("a.weight", &shard);
+        const basalt::TensorInfo* c2 = g.find("b.weight", &shard);
+        check(a && a->shape.size() == 2 && a->shape[1] == 250 && std::memcmp(g.shard(0).tensor_data(*a), b.data(), b.size()) == 0 &&
+                  c2 && g.shard(0).tensor_data(*c2)[39] == 7,
+              "its tensors");
+        const basalt::MetaValue* k = g.meta().get("tiny.block_count");
+        const basalt::MetaValue* names = g.meta().get("tiny.names");
+        check(k && k->u == 3 && names && names->count == 2, "its keys");
     }
 
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");

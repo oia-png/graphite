@@ -614,6 +614,19 @@ target_include_directories(elementwise_parity PRIVATE ${_gpu_include_directories
 target_link_libraries(elementwise_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME elementwise_parity COMMAND elementwise_parity --selftest)
 
+# a decode window's experts off the card: the ring and the merge against a host that answers the bell, the bus pass's plan
+add_executable(moe_bell_parity tests/kernels/moe_bell_parity.cpp)
+target_include_directories(moe_bell_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(moe_bell_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME moe_bell_parity COMMAND moe_bell_parity)
+set_tests_properties(moe_bell_parity PROPERTIES SKIP_RETURN_CODE 77)
+# ... and their exchange with a second card (two cards that reach each other)
+add_executable(peer_exchange_parity tests/kernels/peer_exchange_parity.cpp)
+target_include_directories(peer_exchange_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(peer_exchange_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME peer_exchange_parity COMMAND peer_exchange_parity)
+set_tests_properties(peer_exchange_parity PROPERTIES SKIP_RETURN_CODE 77)
+
 # the device layernorm of a row, and the fused rms_norm_rows + q8_1, against the host loop and the two calls they
 # replace (bitwise; a one-ULP layernorm difference is reported with its distance)
 add_executable(row_norm_parity tests/kernels/row_norm_parity.cpp)
@@ -680,6 +693,12 @@ add_executable(kvtc_gram_parity tests/kernels/kvtc_gram_parity.cpp)
 target_include_directories(kvtc_gram_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kvtc_gram_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kvtc_gram_parity COMMAND kvtc_gram_parity)
+# MXFP4 down matrices by hidden unit back to rows on the card, against the processor's
+add_executable(mxfp4_units_rows_parity tests/kernels/mxfp4_units_rows_parity.cpp)
+target_include_directories(mxfp4_units_rows_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(mxfp4_units_rows_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
+basalt_gpu_test(NAME mxfp4_units_rows_parity COMMAND mxfp4_units_rows_parity)
+set_tests_properties(mxfp4_units_rows_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 # the decode GEMM on tensor cores against fp32 and fp64 (the coefficients' fp16 rounding bound)
 add_executable(kvtc_gemm_parity tests/kernels/kvtc_gemm_parity.cpp)
 target_include_directories(kvtc_gemm_parity PRIVATE ${_gpu_include_directories})

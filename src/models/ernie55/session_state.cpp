@@ -281,7 +281,8 @@ bool ErnieSession::ensure_positions(int64_t positions, std::string& err) {
             if (!tier) continue;
             ToCard tc{*this, c};
             std::string r;
-            if (!tier->reclaim(r))
+            // where the lookups read the file the card's experts came home for the loan: they go back to it, not to the file
+            if (!tier->reclaim(r, /*restore_lent=*/tier->visit_reads()))
                 basalt::log::warn("basalt ernie55", "elastic KV grow: card %d tier reclaim: %s", c, r.c_str());
         }
     };
@@ -409,6 +410,20 @@ std::string ErnieSession::info_words() const {
     const std::string kv = m_.cache_fp8() ? "kv=fp8" : "kv=fp16";
     const std::string words = core::tier_info_words(tiers(), kv);
     return words.empty() ? kv + " " + program::spill_words({}) : words;
+}
+
+// The RAM places of every tier whose lookups read the file (core::ExpertTier::follow_ram): no window is in flight, and
+// an open prompt's copies out of the places are over first. -1: no tier reads.
+int64_t ErnieSession::follow_ram() {
+    int64_t gave = -1;
+    for (int c = 0; c < nc_; ++c) {
+        core::ExpertTier* tier = m_.shared_tier(c).tier.get();
+        if (!tier || !tier->visit_reads()) continue;
+        const ToCard there{*this, c};
+        if (prompt_rows_ > 0) cudaStreamSynchronize(copy_stream_);
+        gave = std::max<int64_t>(gave, 0) + std::max<int64_t>(tier->follow_ram(), 0);
+    }
+    return gave;
 }
 
 model::Result ErnieSession::set_low_memory(bool low, int64_t& expert_slots) {

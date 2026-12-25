@@ -16,7 +16,9 @@ namespace {
 constexpr int kReaders = 8;              // threads issuing the reads
 constexpr int kDrivenReaders = platform::DirectFile::kWorkersOnlyIssue ? 1 : kReaders;   // (a driven stream's callers issue them)
 constexpr uint64_t kAlign = platform::DirectFile::alignment();
-constexpr std::chrono::seconds kStuck{20};   // a driven stream's reads that long without one landing: broken down
+constexpr std::chrono::seconds kStuck{20};   // reads out that long without one landing: broken down
+constexpr std::chrono::seconds kLong{2};     // nothing landed that long for one who waits: told of, the first kLongTold times
+constexpr int kLongTold = 8;
 
 }  // namespace
 
@@ -52,9 +54,9 @@ bool FileReads::open(const std::string& path, int fd, std::string& err, bool map
     path_ = path;
     fd_ = fd;
     cached_ = mapped_elsewhere;
+    piece_ = piece > 0 ? std::max<uint32_t>(std::min(piece, kMaxPiece) / (uint32_t) kAlign, 1) * (uint32_t) kAlign : kPiece;
     // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
-    depth_ = depth > 0 ? std::min(depth, kMaxDepth) : kMaxDepth;
-    piece_ = piece > 0 ? std::max<uint32_t>(std::min(piece, kMaxPiece) / (uint32_t) kAlign, 1) * (uint32_t) kAlign : kMaxPiece;
+    depth_ = std::min({depth > 0 ? depth : kMaxDepth, kMaxDepth, (int) (kMaxFlight / piece_)});
     later_cap_ = std::max((int) ((later > 0 ? later : kLaterBytes) / piece_), 1);
     stage_bytes_ = (size_t) piece_ + kAlign;
     std::string why;
@@ -126,17 +128,37 @@ FileReads::State FileReads::state(uint64_t ticket) const {
 
 template <class In>
 void FileReads::await(Lock& lk, const In& in) {
+    if (in()) return;
     if (!driven_) {
         landed_cv_.wait(lk, in);
         return;
     }
-    while (!in()) {
+    clock::time_point at = clock::now(), last = at, moved = moved_;   // the last look at the reads; the last landing seen
+    clock::duration still{0}, call{0};                                // the longest time without a landing, and between two looks
+    for (;;) {
         turn(lk);
-        if (in()) return;
+        const bool there = in();
+        const clock::time_point now = clock::now();
+        still = std::max(still, now - last);
+        call = std::max(call, now - at);
+        if (moved_ != moved) {   // (by this caller's turn or another's)
+            moved = moved_;
+            last = now;
+        }
+        at = now;
+        if (there) break;
         lk.unlock();
         for (int i = 0; i < 16; ++i) platform::cpu_relax();
         lk.lock();
     }
+    if (still >= kLong) held_up(still, call);
+}
+
+// The text stands still meanwhile, which looks like a fault of the engine.
+void FileReads::held_up(clock::duration still, clock::duration call) {
+    if (long_waits_++ >= kLongTold) return;
+    basalt::log::warn("basalt", "no read of %s landed for %.1f s: the drive or another program held it up (%.1f s of it in one call)",
+                      path_.c_str(), std::chrono::duration<double>(still).count(), std::chrono::duration<double>(call).count());
 }
 
 bool FileReads::wait_for(uint64_t ticket, std::string& err) {
@@ -215,7 +237,8 @@ bool FileReads::next_piece(Piece& p) {
             const uint64_t stop = (hi + kAlign - 1) / kAlign * kAlign;
             uint8_t* dst = j.b.dst + (lo - j.b.off);
             // the O_DIRECT contract holds: land the piece in its slot, no staging copy
-            const bool in_place = at == lo && stop == hi && (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0;
+            const bool whole = j.b.around || (at == lo && stop == hi);
+            const bool in_place = whole && (reinterpret_cast<uintptr_t>(dst) - (uintptr_t) (lo - at)) % kAlign == 0;
             p = Piece{t, at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), dst, in_place, later};
             j.cursor = at + piece_;
             if (j.cursor >= end) lane.pop_front();
@@ -241,12 +264,21 @@ void FileReads::piece_done(const Piece& p, bool ok) {
 
 bool FileReads::by_cache(const Piece& p, Lock& lk) {
     if (!driven_) lk.unlock();   // (the stream's thread alone comes here then)
+    const clock::time_point from = clock::now();
     if (fd_ < 0) {
         fd_ = platform::open_fd_utf8(path_);
         own_fd_ = true;
     }
     const bool ok = fd_ >= 0 && platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip);
-    if (!driven_) lk.lock();
+    if (own_fd_ && direct_.is_open()) {   // a cached handle left open would slow every unbuffered read to come (DirectFile::open)
+        platform::close_fd(fd_);
+        fd_ = -1;
+    }
+    if (!driven_) {   // (await and drive time a driven stream's turns)
+        const clock::duration took = clock::now() - from;
+        lk.lock();
+        if (took >= kLong) held_up(took, took);
+    }
     return ok;
 }
 
@@ -260,7 +292,7 @@ void FileReads::send_pieces(Lock& lk) {
         }
         Piece p;
         if (!next_piece(p)) break;
-        uint8_t* into = p.direct ? p.dst : stage_ + (size_t) buf * stage_bytes_;
+        uint8_t* into = p.direct ? p.dst - p.skip : stage_ + (size_t) buf * stage_bytes_;
         slot_[buf] = p;
         active_[buf] = true;
         ++in_flight_;
@@ -284,14 +316,13 @@ void FileReads::take_pieces(const platform::Completion* done, int n, Lock& lk) {
         if (done[c].tag >= (uint64_t) depth_ || !active_[done[c].tag]) continue;   // (a wake)
         const int buf = (int) done[c].tag;
         const Piece p = slot_[buf];
-        bool ok = done[c].ok && p.direct && done[c].bytes == p.length;
-        if (!ok && done[c].ok && done[c].bytes >= p.skip + p.copy) {
+        bool ok = done[c].ok && done[c].bytes >= p.skip + p.copy;   // (the file's last page comes short)
+        if (!ok) {
+            ok = by_cache(p, lk);
+        } else if (!p.direct) {
             lk.unlock();
             std::memcpy(p.dst, stage_ + (size_t) buf * stage_bytes_ + p.skip, p.copy);
             lk.lock();
-            ok = true;
-        } else if (!ok) {
-            ok = by_cache(p, lk);
         }
         active_[buf] = false;
         --in_flight_;
@@ -320,7 +351,9 @@ void FileReads::break_down(Lock& lk) {
 void FileReads::drive() {
     if (!driven_) return;
     Lock lk(mu_);
+    const clock::time_point from = clock::now();
     turn(lk);
+    if (const clock::duration took = clock::now() - from; took >= kLong) held_up(took, took);
 }
 
 void FileReads::turn(Lock& lk) {
@@ -362,8 +395,11 @@ void FileReads::run() {
             continue;
         }
         lk.unlock();
-        const int n = direct_.wait(done, depth_, -1);
+        const clock::time_point from = clock::now();
+        const int n = direct_.wait(done, depth_, (int) std::chrono::milliseconds(kStuck).count());
+        const clock::duration still = clock::now() - from;
         lk.lock();
+        if (still >= kLong) held_up(still, still);
         if (n > 0) take_pieces(done, n, lk);
         else break_down(lk);
     }

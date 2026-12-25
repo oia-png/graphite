@@ -80,6 +80,11 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
     namespace mmq = basalt::prefill::mmq;
     const int K = g_.n_used, L = g_.n_latent, F = g_.n_ff_exp;
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
+    if (tier_ && tier_->ram_short()) {   // a long chunk too leaves other programs their RAM; the ring's copies out of it are over first
+        ring_wait_idle();
+        cudaStreamSynchronize(copy_);
+        (void) tier_->follow_ram();
+    }
     if (layer_fp4_prompt(l, R)) {
         const bool ringed = ring_ && R >= kRingRows && tier_ && ring_ready(tl, R);
         const int slot = tl & 1;
@@ -99,6 +104,7 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
             ptrs[e] = p;
         }
         if (all_gpu) {
+            m_.shared_tier(card_).ringed += ringed;
             moe_prompt_fp4(l, tl, R, lay, ptrs, ringed);
             return true;
         }
@@ -139,6 +145,7 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
     for (size_t p = 0; p < n_pairs; ++p) by_pairs_[(size_t) by_cur_[(size_t) hids[p]]++] = (int32_t) p;
     auto by_count = [&](int e) -> int64_t { return (int64_t) (by_off_[(size_t) e + 1] - by_off_[(size_t) e]); };
     bool ringed = ring_ && R >= kRingRows && tier_ && ring_ready(tl, R);
+    m_.shared_tier(card_).ringed += ringed;
     // the second card's experts: in a ringed chunk the ones planned with the ring copy (their staging may have started), else
     // the ones its link prices lower for this routing
     prefill::PeerShare* share = tier_ ? tier_->share_for(tl) : nullptr;
@@ -395,28 +402,33 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
             ++nb;
         }
         Stage& B = stage_[launch_++ & 1];
-        cudaStreamWaitEvent(copy_, B.done, 0);   // the device buffers of the launch before last are free
+        cudaError_t ce = cudaStreamWaitEvent(copy_, B.done, 0);   // the device buffers of the launch before last are free
         std::vector<std::pair<int, uint8_t*>> file;   // only the pack holds them
-        for (int q = 0; q < nb; ++q) {
+        for (int q = 0; q < nb && ce == cudaSuccess; ++q) {
             const int e = used[b0 + (size_t) q];
             uint8_t* dst = B.blobs + stride_ * (size_t) q;
             const core::ExpertTier::Source src = tier_->locate(tl, e);
             if (src.dev) {
-                cudaMemcpyAsync(dst, src.dev, el.blob_bytes, cudaMemcpyDeviceToDevice, copy_);
+                ce = cudaMemcpyAsync(dst, src.dev, el.blob_bytes, cudaMemcpyDeviceToDevice, copy_);
                 ++n_stage_dev_;
             } else if (src.pinned) {
-                cudaMemcpyAsync(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
+                ce = cudaMemcpyAsync(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
                 ++n_stage_bus_;
             } else if (src.peer) {
                 ++n_stage_peer_;
                 core::PeerExperts* pe = tier_->peer_for(tl);
-                cudaMemcpyPeerAsync(dst, m_.device(), src.peer, pe->device(), el.blob_bytes, copy_);
+                ce = cudaMemcpyPeerAsync(dst, m_.device(), src.peer, pe->device(), el.blob_bytes, copy_);
             } else {
                 file.emplace_back(e, dst);
             }
         }
-        if (!file.empty() && !copy_from_file(tl, file, copy_, err)) return false;
-        cudaEventRecord(B.copied, copy_);
+        if (ce == cudaSuccess && !file.empty() && !copy_from_file(tl, file, copy_, err)) return false;
+        if (ce == cudaSuccess) ce = cudaEventRecord(B.copied, copy_);
+        if (ce != cudaSuccess) {
+            cudaGetLastError();
+            err = "copying the experts of layer " + std::to_string(l) + " to the card failed: " + cudaGetErrorString(ce);
+            return false;
+        }
         int32_t* tok_h = pinned_host ? (h_tok_[buf] + pos) : nullptr;
         int32_t* bnd_h = pinned_host ? (h_bnd_[buf] + bnd_off) : nullptr;
         int32_t tok_n = 0;
@@ -575,6 +587,7 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     pd.on = true;
     pend_card_ = card_;   // its joiner binds to the device this layer ran on
     pd.tl = tl;
+    pd.rows = G;
     pd.tier = tier_.get();   // the joiner reads these as they are here, not as a later set_card leaves them
     pd.stream = stream_;
     pd.words = h_words_;
@@ -629,6 +642,7 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
         }
     }
     core::ExpertTier::Lookup& lk = pd.lk;
+    m_.shared_tier(card_).uses.before(*tier_, tl, h_ids_, G, K, uniq, nu);
     if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
     const int n_fetched = G > kMaxWindow ? tier_->fetch_rows(tl, lk, start) : tier_->fetch(tl, lk);
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land
@@ -698,9 +712,12 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     if (pd.word) wait_word_mark(d_words_ + 1, pd.word, ra_mark_, st);
     const float* const* rows = (const float* const*) ((uint8_t*) ex_plan_ + offsetof(Put, rows));
     weighted_sum_window(rows, rw_ + (size_t) g0 * K, G, K, L, lat_out_ + (size_t) g0 * L, st);
+    // the promotions' copies start behind the sum, using the next layer's attention/head gap. Where the lookups read the
+    // file, the joiner has its layer first: such a copy may be filled from a RAM place on this thread, while the card waits
+    const bool fills = tier_->visit_reads();
     if (!pd.reading) {
-        tier_->mark_gap(st);   // the promotions' copies start behind the sum, using the next layer's attention/head gap
-        tier_->pump(-1, 2 + G);
+        tier_->mark_gap(st);
+        if (!fills) tier_->pump(-1, 2 + G);
     }
     // the rows land and the word is written on the joiner thread, while this thread queues the next layer's work: the
     // card goes on as soon as the CPU's and the second card's rows are in, not once the next launches are out
@@ -714,6 +731,7 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
         pd.joiner = true;
         jcv_.notify_one();
     }
+    if (!pd.reading && fills) tier_->pump(-1, 2 + G);
     return true;
 }
 

@@ -93,6 +93,23 @@ std::string Session::info_words() const {
     return words.empty() ? kv + " " + program::spill_words({}) : words;   // no tier: every expert is on the card, none read from the file
 }
 
+// The RAM places of the experts the lookups read (core::ExpertTier::follow_ram), one card's tier after the other's. No
+// window is in flight; an open prompt's copies out of the places are over first. -1: no tier reads.
+int64_t Session::follow_ram() {
+    const core::OnDevice on(m_.device());
+    int64_t gave = -1;
+    for (int c = 0; c < (split_ ? 2 : 1); ++c) {
+        core::ExpertTier* const t = tier_of(c);
+        if (!t || !t->visit_reads()) continue;
+        ToCard tc(*this, c);
+        ring_wait_idle();
+        cudaStreamSynchronize(copy_);
+        cudaStreamSynchronize(stream_);
+        gave = std::max<int64_t>(gave, 0) + std::max<int64_t>(t->follow_ram(), 0);
+    }
+    return gave;
+}
+
 // SLEEP / WAKE: the tiers' card slots go back to each card (every expert keeps its RAM copy and its slot is remembered), and
 // return at the wake. The latent caches, the rings and the drafter's rows are conversation state and stay.
 model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {

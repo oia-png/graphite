@@ -175,6 +175,9 @@ struct PleTable::Impl {
     // from an SSD read into `raw` (see PleReader).
     PleIo mode = PleIo::Mmap;
     basalt::ngram::PleReader reader;
+    std::string path;             // Direct mode: what reopen() opens the reader with again
+    uint64_t table_offset = 0;
+    PleIoOptions io;
     basalt::core::RamTable ram;   // --ple-io ram: the table whole in memory
     // `ring_mu` guards the single-token slot (ticket, pending, rows) and the prefetch ring (n_prefetch,
     // prefetch_tickets, prefetch_keys). It is held only to read or change those fields, never across a reader
@@ -357,6 +360,9 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         }
         impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
         impl_->n_rows = n_rows;
+        impl_->path = gguf_path;
+        impl_->table_offset = table_offset;
+        impl_->io = io;
     }
     if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
         // --ple-io ram: the table whole in anonymous memory on 2 MiB pages, held in RAM (core::RamTable, as
@@ -385,6 +391,16 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->locked = impl_->ram.held();
     }
     impl_->mode = io.mode;
+    return true;
+}
+
+bool PleTable::reopen(bool beside_cached_reads, std::string& err) {
+    if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return true;
+    wait_prefetches();
+    Impl& m = *impl_;
+    if (!m.reader.open(m.path, m.table_offset, m.n_rows, m.io.max_inflight, m.io.cache_rows, err, m.rb, beside_cached_reads))
+        return false;
+    m.reader.set_keepalive(m.io.keepalive_ms, m.io.keepalive_window_s);
     return true;
 }
 

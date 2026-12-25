@@ -26,7 +26,10 @@ bool Session::join_body(std::string& err) {
         std::atomic_thread_fence(std::memory_order_release);   // the rows before the word
         *(volatile uint32_t*) ((pd.words ? pd.words : h_words_) + 1) = pd.word;
     }
-    if (pd.reading) tier.mark_gap(st);
+    if (pd.reading) {
+        tier.mark_gap(st);
+        if (tier.visit_reads()) tier.pump(-1, 2 + pd.rows);
+    }
     return ok;
 }
 
@@ -36,9 +39,15 @@ bool Session::run_rows(const int32_t* tokens, int R, int64_t pos0, int head_rows
     set_card(0);
     bool ok = run_rows_impl(tokens, R, pos0, head_rows, err);
     if (!join_moe(err)) ok = false;
-    if (!ok) {   // a failed call must leave no kernel running on either card
+    if (!ok) {   // a failed call must leave no kernel running on either card, nor a copy that reads the experts' places
+        ring_wait_idle();
+        cudaStreamSynchronize(copy_);
         core::window_sync::host_sync(stream_);
-        if (split_) cudaStreamSynchronize(cs_[(size_t) (card_ == 0 ? 1 : 0)].stream);
+        if (split_) {
+            const CardState& other = cs_[(size_t) (card_ == 0 ? 1 : 0)];
+            cudaStreamSynchronize(other.copy);
+            cudaStreamSynchronize(other.stream);
+        }
     }
     return ok;
 }
@@ -79,13 +88,10 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
     hc.rms_eps = g_.rms_eps;
     hc.hc_eps = g_.hc_eps;
     hc.magnitude = g_.hc_magnitude;
-    for (int t = 0; t < R; ++t)
-        if (emb_rows_) {   // [vision] an image row stands in for the token's embedding
-            std::memcpy(h_e_ + (size_t) t * E, emb_rows_ + (size_t) t * E, (size_t) E * 4);
-        } else if (!m_.embedding_row(tokens[t], h_e_ + (size_t) t * E)) {
-            err = "no embedding row";
-            return false;
-        }
+    if (emb_rows_)   // [vision] image rows stand in for the tokens' embeddings
+        std::memcpy(h_e_, emb_rows_, (size_t) R * E * 4);
+    else if (!m_.embedding_rows(tokens, R, h_e_, err))
+        return false;
     put_f32(e_, h_e_, d_e_, (int64_t) R * E);
     if (graphs_) {   // the window's first position, for the graphs' row spans (sliding-window layers)
         *pos_h_ = (int32_t) pos0;
@@ -96,6 +102,7 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
     ring_wait_idle();
     ring_layer_[0] = ring_layer_[1] = -1;
     const bool prefill = big_.rows != 0;
+    uses_open(prefill ? 0 : R);
     for (int l = 0; l < g_.n_layers; ++l) {
         if (prefill) {
             core::progress_at("hy4flash prefill: layer", l, pos0);
@@ -162,6 +169,7 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
         }
         last_rows_ = head_rows;
     }
+    if (!prefill) m_.shared_tier(card_).near.end_window(R, stream_);
     const cudaError_t ce = cudaGetLastError();
     if (ce != cudaSuccess) {
         err = std::string("CUDA: ") + cudaGetErrorString(ce);
@@ -217,11 +225,7 @@ bool Session::run_body_stage0(const int32_t* tokens, int R, int64_t pos0, std::s
     if (tier_) tier_->begin_token(R);
     if (lossy_) lossy_->publish_held(stream_);
     const int E = g_.n_embd;
-    for (int t = 0; t < R; ++t)
-        if (!m_.embedding_row(tokens[t], h_e_ + (size_t) t * E)) {
-            err = "no embedding row";
-            return false;
-        }
+    if (!m_.embedding_rows(tokens, R, h_e_, err)) return false;
     put_f32(e_, h_e_, d_e_, (int64_t) R * E);
     if (graphs_) {
         *pos_h_ = (int32_t) pos0;
@@ -230,11 +234,15 @@ bool Session::run_body_stage0(const int32_t* tokens, int R, int64_t pos0, std::s
     fill_streams(e_, E, R, X_, stream_);
     ring_wait_idle();
     ring_layer_[0] = ring_layer_[1] = -1;
+    uses_open(0);
     if (!run_layers_range(tokens, R, pos0, 0, cut_, err)) {
         (void) join_moe(err);
         return false;
     }
-    if (!hand_off_out(R, err)) return false;
+    if (!hand_off_out(R, err)) {
+        (void) join_moe(err);
+        return false;
+    }
     if (tier_) tier_->pump(-1, core::ExpertTier::kAllPieces);
     const cudaError_t ce = cudaGetLastError();
     if (ce != cudaSuccess) {
@@ -351,6 +359,7 @@ bool Session::hand_off(int R, int64_t pos0, std::string& err) {
     hand_.slot ^= 1;
     const bool copy_out = cudaMemcpyAsync(slot, X_, (size_t) floats * 4, cudaMemcpyDeviceToHost, stream_) == cudaSuccess;
     if (!join_moe(err)) return false;                    // card 0's last layer's MoE closes on its own card
+    if (!big_.rows) m_.shared_tier(card_).near.end_window(R, stream_);
     ring_join();                                         // its ring threads read card 0's tier: in before the swap
     if (ra_st_) cudaStreamSynchronize(ra_st_);           // ... and its read-ahead with it
     if (!copy_out || cudaStreamSynchronize(stream_) != cudaSuccess) {
@@ -421,7 +430,9 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
                 for (int c = 0; c < cards; ++c) {
                     ToCard tc(*this, c);
                     std::string r;
-                    if (!tier_->reclaim(r)) basalt::log::warn("basalt hy4flash", "the latent caches took expert slots on card %d at %lld positions: %s", c, (long long) positions, r.c_str());
+                    if (!tier_->reclaim(r, /*restore=*/tier_->visit_reads()))   // (its experts came home for the loan)
+                        basalt::log::warn("basalt hy4flash", "the latent caches took expert slots on card %d at %lld "
+                                          "positions: %s", c, (long long) positions, r.c_str());
                 }
             }
             return true;
@@ -431,7 +442,7 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
                 for (int c = 0; c < cards; ++c) {
                     ToCard tc(*this, c);
                     std::string r;
-                    tier_->reclaim(r);
+                    tier_->reclaim(r, /*restore=*/tier_->visit_reads());
                 }
             }
             err = "the latent caches cannot grow to " + std::to_string(positions) + " positions: " + e + "; a smaller --max-context leaves more for the expert tier";

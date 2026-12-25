@@ -340,10 +340,15 @@ struct Loader::Impl {
             }
         if (had) (void) cudaSetDevice(prev);   // the caller's device is as it was
         free_staging();
+        close_files();
+    }
+
+    void close_files() {
         for (auto& [path, f] : files) {
             if (f.direct >= 0) platform::close_fd(f.direct);
             if (f.buffered >= 0 && f.owns_buffered) platform::close_fd(f.buffered);
         }
+        files.clear();
     }
 
     void free_staging() {
@@ -487,6 +492,8 @@ void Loader::release_staging() {
     impl_->free_staging();
     impl_->pinned_unavailable = false;
 }
+
+void Loader::close_files() { impl_->close_files(); }
 bool Loader::unbuffered() const { return impl_->all_direct && impl_->buffered_bytes.load() == 0; }
 bool Loader::staging_pinned() const { return !impl_->workers.empty() && impl_->pinned; }
 void Loader::set_fail_pinned_staging(bool fail) { impl_->fail_pinned = fail; }

@@ -223,6 +223,10 @@ public:
 
     /// Starts the SSD keep-alive window again from now (see PleReader::rearm_keepalive).
     void rearm_keepalive();
+    /// Direct mode, no read under way: opens the file again, to read the rows around the file cache once the model file is
+    /// neither mapped nor read through it any more (`beside_cached_reads` false), or through it as open() does
+    /// (PleReader::open).
+    bool reopen(bool beside_cached_reads, std::string& err);
 
     /// Maps the ORIGINAL second GGUF shard read-only.  The tensor's data does NOT start at file offset 0:
     /// the manifest's `shard2_tensor.offset` is relative to the GGUF's DATA SECTION, and the header before it

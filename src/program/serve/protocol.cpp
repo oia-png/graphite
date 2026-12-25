@@ -569,6 +569,7 @@ int Runtime::announce() {
                 basalt::core::Progress& p = basalt::core::progress();
                 uint64_t last = p.beats.load(), ticks_at = p.ticks.load();
                 auto since = std::chrono::steady_clock::now(), prev = since;
+                MemSample was = mem_sample();
                 for (;;) {
                     std::this_thread::sleep_for(std::chrono::seconds(1));
                     const auto now = std::chrono::steady_clock::now();
@@ -576,6 +577,15 @@ int Runtime::announce() {
                     // Windows). That time is no stall: a machine woken from sleep must not end a healthy engine on
                     // its first look
                     const bool woke = now - prev > std::chrono::seconds(10);
+                    // a second that took two and more within a request: not even this thread ran, so the whole process was
+                    // stopped from outside (another program suspended it, or the system had no time for it)
+                    const MemSample mem = mem_sample();
+                    if (!woke && p.busy.load() && now - prev > std::chrono::seconds(2))
+                        basalt::log::warn("basalt serve", "the whole engine was stopped from outside for %.1f s (%s; %llu page faults in it, "
+                                          "%llu MiB resident before and %llu MiB after)",
+                                          std::chrono::duration<double>(now - prev).count() - 1, stage_text().c_str(),
+                                          mem.faults - was.faults, was.rss_mib, mem.rss_mib);
+                    was = mem;
                     prev = now;
                     if (woke) {
                         since = now;

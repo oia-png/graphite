@@ -44,13 +44,6 @@ constexpr uint64_t kModuleRoom = 256ull << 20;
 constexpr int kAdmitUses = 2;
 constexpr int kClaimsPerRow = 128;
 constexpr int kVictimHalfLife = 256;
-// where the doorbell's visits read the file experts (ExpertTierSpec::visit_reads):
-constexpr int kFilePath = 4;          // --exp file-path
-constexpr int kVisitHalfLife = 32;    // the card's use counts forget sooner: its copies leave to RAM, not to the file
-constexpr int kVisitMargin = 4;       // ... and a copy moves for a clearer gain, as it reads a RAM place and writes another
-constexpr int kCardStages = 16;       // copies to the card from places the driver does not know, at a time
-constexpr int kKeepTokens = 32;       // what a near miss's gap of 1 costs, what a doubling of an expert's uses is worth
-constexpr int kReadPieceKib = 512;    // one expert alone fills the drive's queue with these
 constexpr int kWordRows = 16384;      // rows of the token table in memory while experts stay on the SSD
 constexpr int kAdmitMargin = 2;
 // The main card's copies by layer (core::ExpertTierSpec::layer_weights): the 28 routed layers, then the MTP block. The early
@@ -449,7 +442,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
 // Whether RAM will hold less than every expert beside the whole token table (`table` bytes), as far as the start can tell
 // before the tier sizes itself: the table's RAM then goes to experts that would stay in the file.
 bool Mistral5Model::reads_experts(const model::LoadRequest& req, uint64_t table) const {
-    if (core::exp_flag("file-path", kFilePath) < 1 || req.resident_budget > 0 || req.gpus.cards.size() > 1) return false;
+    if (core::exp_flag("file-path", 1) < 1 || req.resident_budget > 0 || req.gpus.cards.size() > 1) return false;
     bool known = false;
     const uint64_t ram = platform::ram_budget(&known);   // (above the reserve)
     uint64_t one = 0;   // an expert of every layer
@@ -517,34 +510,13 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
     s.claims_per_row = kClaimsPerRow;
-    // --exp card-half=TOKENS,card-margin=N,card-uses=N: how fast the card's copies forget. Several slots' windows count an
-    // expert once whatever their rows: a half-life of many such windows.
+    // --exp card-half=TOKENS,card-margin=N,card-uses=N: how fast the card's copies forget
     s.admit_uses = (int) core::exp_flag("card-uses", kAdmitUses);
     s.victim_half_life = (int) core::exp_flag("card-half", kVictimHalfLife);
-    s.visit_half_life = (int) core::exp_flag("card-half", std::max(kVisitHalfLife, 8 * batch_rows_));
     s.admit_margin = (int) core::exp_flag("card-margin", kAdmitMargin);
-    s.visit_margin = (int) core::exp_flag("card-margin", kVisitMargin);
-    // The doorbell's visits read their file experts into RAM places. --exp file-path=0: the pool faults them in from the
-    // mapped file; =1 the visits read, with the file cache's floor still kept and each layer's own places; =2 without the
-    // floor; =3 the places as one pool; =4 (the default) the places of the experts the card holds go first
-    const double path = core::exp_flag("file-path", kFilePath);
-    s.visit_reads = path >= 1;
-    s.diag_keep_cache_floor = path < 2;
-    s.diag_layer_places = path < 3;
-    s.diag_card_places = path < 4;
-    // ... with these (the tier leaves them alone where the lookups read). --exp card-back=0: an expert leaving the card
-    // goes to the file, not back to RAM; card-stages=N: copies to the card through a buffer, at a time
-    s.card_back = core::exp_flag("card-back", 1) != 0;
-    s.card_stages = (int) core::exp_flag("card-stages", kCardStages);
-    s.read_depth = (int) core::exp_flag("read-depth", 0);
-    s.read_piece = (uint32_t) std::max(core::exp_flag("read-piece", kReadPieceKib), 0.0) * 1024u;   // --exp read-piece=KIB
-    s.read_later = (uint32_t) std::max(core::exp_flag("read-later", 0), 0.0) * 1024u;   // --exp read-later=KIB
-    s.read_own = core::exp_flag("read-own", 1) > 0;
-    // --exp down-units=0: the down matrices of the RAM places by rows (as beside the bus's own copies from them)
-    s.down_by_unit = core::exp_flag("down-units", 1) > 0 && core::exp_flag("expert-bus") == 0;
-    s.keep_use = (int) core::exp_flag("keep-use", kKeepTokens);   // --exp keep-use=TOKENS (with keep-near)
-    // (ExpertTierSpec::reads_after_window stays off: the doorbell's layer locks keep the old path's late reads off the
-    // window's places, and its issue_copies holds tier_mu, which a host wait for a merge there must not)
+    s.read_file_experts(/*lookups=*/false, batch_rows_);   // the doorbell's visits read them
+    s.lookup_layers = g.n_moe;   // (the MTP block's experts are the layer after them)
+    s.down_by_unit = s.down_by_unit && core::exp_flag("expert-bus") == 0;   // (the bus copies the places' rows as they are)
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
         s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
     if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
@@ -579,7 +551,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
 
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
-    if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
+    if (!tier_->attach(err) || !(experts_ = make_experts(*this, *tier_, tier_rows_, err)))
         return {model::Status::Error, "mistral5: " + err};
     embd_.beside_cached_reads(!tier_->visit_reads());   // (the visits' reads leave the pack neither mapped nor cached)
     // With homes on the card nothing can be lent, so the KV growth keeps the prompt's room free beside them. Copies-only,

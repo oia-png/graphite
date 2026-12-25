@@ -60,7 +60,8 @@ public:
     /// pack. The window cap spends the free memory after it, and the expert tier's reserve keeps the card's share of it.
     uint64_t footprint_bytes() const { return footprint_; }
     const std::string& path() const { return path_; }
-    /// The open file descriptor for reading tensors that stay on disk (token_embd.weight).
+    /// The open file descriptor for reading tensors that stay on disk (token_embd.weight); -1 once the tiers read the file's
+    /// experts around the file cache, which no cached descriptor of the pack may stand beside.
     int read_fd() const { return read_fd_; }
     /// The tier the routed experts live in: pinned RAM places read from the pack's experts section, their rows computed
     /// by the CPU pool. Null until the start's plan opens it (plan() does, so a session always finds one).
@@ -108,6 +109,8 @@ private:
     /// The drafter's tier: its spec, and the tier, which is nothing at all when the pack carries no next-n block.
     core::ExpertTierSpec draft_spec() const;
     bool ensure_draft_tier(core::LoadPlan& reads, std::string& err);
+    /// The bytes of one of the drafter's experts, 0 when the start asks for no drafts or the block cannot run.
+    uint64_t draft_expert_bytes() const;
     /// Every routed layer's expert layout, checked against the pack's blob sizes and the grouped kernels' types.
     bool check_expert_layouts(std::string& err);
     /// The drafter's block, checked weight by weight against the geometry, so a pack that carries half a block says so
@@ -119,7 +122,7 @@ private:
     std::map<std::string, DevTensor> dev_;
     std::string path_;
     int device_ = 0;
-    int read_fd_ = -1;   ///< kept open for the loader's reads of the dense tensors
+    int read_fd_ = -1;   ///< the loader's reads of the dense tensors, then read_fd()
     model::LoadRequest req_;   ///< the cards, the tier's flags and the session count the start asked for
     uint64_t cache_bytes_ = 0;  ///< one session's caches, which the tier leaves room for beside its places
     uint64_t footprint_ = 0;    ///< what the forward pass holds on the card outside a window, this pack's measure

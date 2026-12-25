@@ -374,7 +374,8 @@ float* GlmForward::dequantized(const DevTensor& t, std::string& err, float* reus
 /// The embedding: token_embd rows read straight from the pack, which is where that tensor deliberately stays. GGUF
 /// order puts dim 0 - the embedding width - first, so a token's row is one contiguous run of the type's blocks, and
 /// one read of that row is all it costs. The release pack does not store it in fp32, so the row comes out quantized
-/// and is dequantized here, into the [T][E] block the streams want: the same trade deepseek41's embedding makes.
+/// and is dequantized here, into the [T][E] block the streams want: the same trade deepseek41's embedding makes. Where the
+/// expert tier reads the pack around the file cache the model keeps no descriptor of it, and the rows come that way too.
 bool GlmForward::embed(const int32_t* tokens, int T, float* out, std::string& err) {
     const int E = geo_.n_embd;
     const TensorRef* te = model_.pack().find("token_embd.weight");
@@ -406,21 +407,11 @@ bool GlmForward::embed(const int32_t* tokens, int T, float* out, std::string& er
         return false;
     }
     std::vector<float> host((size_t) T * E);
-    std::vector<uint8_t> buf(te->type == kF32 ? 0 : row);
-    for (int t = 0; t < T; ++t) {
-        const int32_t v = tokens[t];
-        if (v < 0 || v >= (int32_t) geo_.n_vocab) {
-            err = "glm5next forward: token id " + std::to_string(v) + " is outside the pack's vocab";
-            return false;
-        }
+    const auto put = [&](int t, const uint8_t* p) {
         float* dst = host.data() + (size_t) t * E;
-        void* raw = te->type == kF32 ? (void*) dst : (void*) buf.data();
-        if (!platform::pread_all(model_.read_fd(), raw, row, te->offset + (uint64_t) v * row)) {
-            err = "glm5next forward: cannot read the embedding of token " + std::to_string(v);
-            return false;
-        }
-        const uint8_t* p = buf.data();
-        if (te->type == kQ8_0)
+        if (te->type == kF32)
+            std::memcpy(dst, p, row);
+        else if (te->type == kQ8_0)
             for (int b = 0; b < E / 32; ++b) dequantize_q8_0(p + b * 34, dst + b * 32);
         else if (te->type == kQ4_K)
             for (int b = 0; b < E / 256; ++b) dequantize_q4_K(p + b * 144, dst + b * 256);
@@ -428,6 +419,29 @@ bool GlmForward::embed(const int32_t* tokens, int T, float* out, std::string& er
             for (int b = 0; b < E / 256; ++b) dequantize_q5_K(p + b * 176, dst + b * 256);
         else if (te->type == kQ6_K)
             for (int b = 0; b < E / 256; ++b) dequantize_q6_K(p + b * 210, dst + b * 256);
+    };
+    for (int t = 0; t < T; ++t)
+        if (tokens[t] < 0 || tokens[t] >= (int32_t) geo_.n_vocab) {
+            err = "glm5next forward: token id " + std::to_string(tokens[t]) + " is outside the pack's vocab";
+            return false;
+        }
+    if (model_.read_fd() < 0) {
+        // a chunk's rows stay in memory: the drafter's block names them again
+        if ((!embd_.is_open() &&
+             !embd_.open(model_.path(), te->offset, (int64_t) te->shape[1], (size_t) row, prefillp::kMaxChunk, err)) ||
+            !embd_.read(tokens, T, put, err)) {
+            err = "glm5next forward: the tokens' embeddings: " + err;
+            return false;
+        }
+    } else {
+        std::vector<uint8_t> buf(row);
+        for (int t = 0; t < T; ++t) {
+            if (!platform::pread_all(model_.read_fd(), buf.data(), row, te->offset + (uint64_t) tokens[t] * row)) {
+                err = "glm5next forward: cannot read the embedding of token " + std::to_string(tokens[t]);
+                return false;
+            }
+            put(t, buf.data());
+        }
     }
     return ck(cudaMemcpyAsync(out, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice,
                               session_.stream()), "embedding", err);

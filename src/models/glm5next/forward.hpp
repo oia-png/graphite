@@ -12,11 +12,16 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
 #include <cuda_runtime.h>
 
+#include "basalt/core/expert_tier.hpp"
+#include "basalt/core/near_misses.hpp"
+#include "basalt/core/window_uses.hpp"
+#include "basalt/core/table_rows.hpp"
 #include "models/glm5next/pack.hpp"
 
 namespace basalt::prefill::mmq {
@@ -56,7 +61,19 @@ public:
     /// The model over `n_tokens` tokens at positions `pos .. pos + n_tokens - 1` of sequence `seq`. `logit_rows` is how
     /// many of the window's last rows get logits: 1, the pick after the window, is what a plain decode asks for; more is
     /// what a drafted window needs, one pick per row.
+    /// A pass that fails, or is stopped, leaves the caches' layers at different rows: only position 0 or a restored
+    /// conversation runs after it.
     bool run(int seq, const int32_t* tokens, int n_tokens, int64_t pos, std::string& err, int logit_rows = 1);
+    /// `stop` (null: nobody asks) is asked before every layer of the passes to come; after a yes the pass ends there,
+    /// `run` returns true and none of its rows are in.
+    void stop_on(const std::function<bool()>* stop) {
+        stop_ = stop;
+        stopped_ = false;
+    }
+    bool stopped() const { return stopped_; }
+    /// The engine keeps the last decode window's first `rows` rows. Where the tier's lookups read the file the picks of the
+    /// others count as used no more, and the experts the kept rows almost chose keep their RAM places longer.
+    void kept(int rows);
 
     /// The session's device logits into host `out` (n_vocab floats).
     bool copy_logits(float* out, std::string& err);
@@ -164,8 +181,9 @@ private:
     /// The drafter's block over T rows: `h[t]` is the model's collapsed hidden at position `first_pos - 1 + t` and
     /// `emb_next[t]` the embedding of the token that follows it. Its latents land at positions `first_pos + t` in its
     /// own cache, read back through the model's indexer's cells; the block's hidden comes back in `s->cur`.
+    /// `latents_only`: it ends once the latents are in the cache, and gives no hidden.
     bool mtp_block(const float* h, const float* emb_next, int T, int64_t first_pos, const int32_t* ids, int n_sel,
-                   std::string& err);
+                   std::string& err, bool latents_only = false);
     /// The drafter's cache rows a window completes: every position whose next token the window carries, plus the one
     /// the pass kept from the window before. Without these the block's attention would read cache it never wrote.
     bool mtp_rows(const int32_t* tokens, int T, int64_t pos, std::string& err);
@@ -213,6 +231,9 @@ private:
     float* big_val_ = nullptr;           ///< its fp32 rows; the next big weight uploads over them
     uint64_t big_values_ = 0;            ///< values big_val_ can hold
 
+    core::TableRows embd_;             ///< the token rows where the model keeps no descriptor of the pack
+    core::WindowUses uses_;            ///< what the rows of the decode window that ran last chose, for `kept`
+    core::NearMisses near_;            ///< what its routers almost chose, where the tier's lookups read the file
     std::vector<int32_t> host_pos_;    ///< this window's positions and cache lengths, in the int32 the kernels read
     std::vector<int32_t> host_len_;
     /// The router's per-token expert choice, read back to drive the tier's lookup, and the window's activations, which
@@ -248,6 +269,9 @@ private:
     bool first_row_back(std::string& err);
     int64_t kda_first_pos_ = -1;       ///< the position the saved state continues at, -1 when none is saved
     int64_t kda_end_ = -1;             ///< the position after the last window, where the KDA caches stand
+    static constexpr int64_t kNowhere = -2;   ///< kda_end_ after a pass that did not reach its end
+    const std::function<bool()>* stop_ = nullptr;
+    bool stopped_ = false;
     uint64_t row_bytes_ = 0;
     int logit_rows_ = 1;               ///< the rows the last run left there
     /// The bytes this pass has taken for the copies it keeps - the fp32 rows of packed weights and the padded MMQ

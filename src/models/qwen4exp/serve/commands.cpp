@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/commands.cpp - the protocol commands that reach Flash-Next's tiers.
+#include "basalt/core/file_places.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/decode/kv_tiers.hpp"
 #include "basalt/program/qwen_forms.hpp"
@@ -44,6 +45,7 @@ bool Engine::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector
     if (!m.is_open()) m.open((int) g.n_layers, (int) g.n_expert);
     total = m.total();
     const bool ram_ok = srcp == &src && src.complement_ready(), arena = srcp != &src;
+    const basalt::core::FilePlaces* const places = srcp->file_places();
     std::vector<uint8_t> pair_home((size_t) total);
     for (int l = 0; l < (int) g.n_layers; ++l)
         for (int e = 0; e < (int) g.n_expert; ++e) {
@@ -53,7 +55,8 @@ bool Engine::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector
             bool on_peer = peer.valid() && peer.has(l, e);
             for (const auto& xpe : xpeers) on_peer = on_peer || (xpe->valid() && xpe->has(l, e));
             pair_home[(size_t) p] = (uint8_t) (on_gpu ? basalt::core::ExpertHome::Vram : on_peer ? basalt::core::ExpertHome::Peer
-                                               : arena || (ram_ok && src.has_resident(l, e)) ? basalt::core::ExpertHome::Ram
+                                               : arena || (ram_ok && src.has_resident(l, e)) || (places != nullptr && places->holds(l, e))
+                                                     ? basalt::core::ExpertHome::Ram
                                                                                              : basalt::core::ExpertHome::File);
         }
     std::vector<uint32_t> lookups;
@@ -269,8 +272,10 @@ std::string Engine::info_words() {
                   (long long) o.conversation_cache_mib, o.conversation_cache_slots,
                   (long long) o.conversation_cache_min_free_mib, o.conversation_cache_min_tokens, (long long) o.tail_role_token,
                   o.vram_elastic && xcache.segmented() ? 1 : 0,
-                  // the experts held in RAM: the pinned copy, or the arena of all of them; none when the file's pages are read
-                  (long long) ((srcp == &src ? (src.complement_ready() ? src.resident_bytes() : 0)
+                  // the experts held in RAM: the pinned copy and the file experts' places, or the arena of all of them;
+                  // none when the file's pages are read
+                  (long long) ((srcp == &src ? (src.complement_ready() ? src.resident_bytes() : 0) +
+                                                   (src.file_places() != nullptr ? src.file_places()->bytes() : 0)
                                              : basalt::kernels::cpu::expert_layout().total) >> 20));
     return line + kv_room_info;
 }

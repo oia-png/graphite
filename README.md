@@ -27,6 +27,11 @@ tables below were measured on the older version (the branch `qwen-1m`) unless th
 
 ## What graphite adds
 
+- **Experts from the SSD, for every model with routed experts.** Experts that fit neither the card nor RAM stay in the pack,
+  and the engine reads them itself, around the system's file cache, into one pool of RAM places that follows the text; when
+  other programs need RAM, it gives places back ([how](docs/design/expert-executor.md)). On the laptop below, without drafts:
+  Mistral 5 Nano (95B) at 26 to 32 tok/s with one 32 GB memory module and 51 to 53 with two, Qwen3.8-Flash-Next (a 123 GiB
+  pack) at 24 to 28 with two. ERNIE, GLM, DeepSeek, Hy4-flash and Gemma 4 run on it too, tested on small random packs only.
 - **Qwen4-35B-A3B to a million tokens on an 8 GB card.** The newest window of K/V stays exact on the card; older blocks
   go to RAM and disk, coded with KVTC (about 1 bit a value) when a codec file is given, and at a read's first and last
   chunk and every 8K tokens between, a magnifier scores the archived blocks with the model's own indexer and brings the

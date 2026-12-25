@@ -9,6 +9,7 @@
 #include "basalt/log.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstring>
 
@@ -25,7 +26,7 @@ uint8_t* tile_buffer(size_t bytes) {
 }  // namespace
 
 void ExpertTier::open_units() {
-    if (!s_.down_by_unit || !visit_) return;
+    if (!s_.down_by_unit || !visit_ || lookups_read_) return;   // (a visit names the layout of each place it computes from)
     const kernels::cpu::NativeFmt* first = nullptr;
     bool fits = peers_.empty() && pool_->groups() == 0 && !free_stages_.empty();   // (a promotion copies from a buffer)
     for (int l = 0; l < n_layers_ && fits; ++l) {
@@ -63,18 +64,16 @@ void ExpertTier::turn_later(int32_t o) {
     turn_want_.push_back(o);
 }
 
-bool ExpertTier::turn_start() {
-    constexpr size_t kMost = 96;   // tiles: more than the workers turn in one wait
-    turn_jobs_.clear();
-    turn_now_.clear();
-    for (size_t left = turn_want_.size(); left > 0 && turn_jobs_.size() < kMost; --left) {
+int32_t ExpertTier::next_turn(size_t& looks) {
+    for (; looks > 0; --looks) {
         const int32_t o = turn_want_.front();
         turn_want_.pop_front();
         // still being read, or a read that failed: the visit that waits for it has to hear of it
         const bool filling = landing_[(size_t) o] != 0 && !reads_.landed(landing_[(size_t) o]);
         if (!filling) end_read(o, /*wait=*/false);
         const int32_t p = ram_idx_[(size_t) o];
-        if (p < 0 || place_owner_[(size_t) p] != o || place_turned(p)) {   // it lost its place since, or was turned
+        // it lost its place since, or was turned, or the card computes it now (a visit asks again once the card gives it up)
+        if (p < 0 || place_owner_[(size_t) p] != o || place_turned(p) || res_[(size_t) o] >= 0) {
             turn_noted_[(size_t) o] = 0;
             continue;
         }
@@ -86,6 +85,31 @@ bool ExpertTier::turn_start() {
             turn_want_.push_back(o);
             continue;
         }
+        --looks;
+        return o;
+    }
+    return -1;
+}
+
+void ExpertTier::turn_one() {
+    size_t looks = std::min<size_t>(turn_want_.size(), 8);
+    const int32_t o = next_turn(looks);
+    if (o < 0) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    turn_places({ram_idx_[(size_t) o]});
+    turn_noted_[(size_t) o] = 0;
+    ++turned_;
+    turn_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+bool ExpertTier::turn_start() {
+    constexpr size_t kMost = 96;   // tiles: more than the workers turn in one wait
+    turn_jobs_.clear();
+    turn_now_.clear();
+    for (size_t looks = turn_want_.size(); turn_jobs_.size() < kMost;) {
+        const int32_t o = next_turn(looks);
+        if (o < 0) break;
+        const int32_t p = ram_idx_[(size_t) o];
         turning_[(size_t) p].store(1, std::memory_order_release);
         turn_now_.emplace_back(o, p);
         for (uint32_t m = units_full_ & ~place_units(p), t = 0; m != 0; m >>= 1, ++t)
@@ -120,27 +144,35 @@ void ExpertTier::turn_all() {
     if (!units_) return;
     settle();
     const auto t0 = std::chrono::steady_clock::now();
+    std::vector<int32_t> places;
+    for (int32_t p = 0; p < (int32_t) place_owner_.size(); ++p)
+        if (place_owner_[(size_t) p] >= 0 && !place_turned(p)) places.push_back(p);
+    turn_places(places);
+    basalt::log::info(s_.area.c_str(), "RAM expert tier: the down matrices of %zu experts by hidden unit in %.2f s", places.size(),
+                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
+
+void ExpertTier::turn_places(const std::vector<int32_t>& places, bool to_units) {
+    if (!units_ || places.empty()) return;
     struct All {
         ExpertTier* tier;
-        std::vector<int32_t> places;
+        const std::vector<int32_t>& places;
+        bool to_units;
+        size_t tiles;
         std::atomic<size_t> next{0};
-    } all{this, {}, {}};
-    for (int32_t p = 0; p < (int32_t) place_owner_.size(); ++p)
-        if (place_owner_[(size_t) p] >= 0 && !place_turned(p)) all.places.push_back(p);
+    } all{this, places, to_units, (size_t) std::bit_width(units_full_), {}};
     const kernels::cpu::ExpertPool::IdleFn run = [](void* ctx, int, int, const std::atomic<bool>&) {
         All& a = *static_cast<All*>(ctx);
-        for (size_t i = 0; (i = a.next.fetch_add(1, std::memory_order_relaxed)) < a.places.size();) {
-            const int32_t p = a.places[i];
-            for (uint32_t m = a.tier->units_full_ & ~a.tier->place_units(p), t = 0; m != 0; m >>= 1, ++t)
-                if (m & 1u) a.tier->turn_tile(p, (int) t, /*to_units=*/true, nullptr);
+        for (size_t i = 0; (i = a.next.fetch_add(1, std::memory_order_relaxed)) < a.places.size() * a.tiles;) {
+            const int32_t p = a.places[i / a.tiles];
+            const int t = (int) (i % a.tiles);
+            if (p >= 0 && ((a.tier->place_units(p) >> t & 1u) != 0) != a.to_units) a.tier->turn_tile(p, t, a.to_units, nullptr);
         }
     };
-    pool_->idle_start(run, &all);   // every worker and this thread take places until none is left
+    pool_->idle_start(run, &all);   // every worker and this thread take tiles until none is left
     static const std::atomic<bool> never{false};
     run(&all, 0, 1, never);
     pool_->idle_stop();
-    basalt::log::info(s_.area.c_str(), "RAM expert tier: the down matrices of %zu experts by hidden unit in %.2f s", all.places.size(),
-                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 
 bool ExpertTier::read_host(int layer, int e, uint8_t* out) const {
@@ -149,6 +181,11 @@ bool ExpertTier::read_host(int layer, int e, uint8_t* out) const {
     if (units_ && pinned(layer, e)) kernels::cpu::native_blob_rows(fmt_[(size_t) layer], b, place_units(place_of(layer, e)), out);
     else std::memcpy(out, b, (size_t) blob_bytes_at(layer, e));
     return true;
+}
+
+ExpertTier::DownPart ExpertTier::down_part(int layer) const {
+    const auto& f = fmt_[(size_t) layer];
+    return {f.down_off, (uint64_t) f.n_embd * f.d_row, (int) f.n_ff, (int) f.n_embd};
 }
 
 }  // namespace basalt::core

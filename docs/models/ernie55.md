@@ -65,6 +65,16 @@ residuals, and hybrid attention:
   support (~`169 MB` on disk/RAM for a 35K-token FP8 conversation); DSpark sliding rings reset/rewind cleanly on restore.
 - **Shipped profile:** `data/profiles/ernie55-43x512.prof` (180-request decode routing profile) places the hottest experts on the
   GPUs at start.
+- **Experts in the file:** experts that fit neither a GPU nor RAM stay in the pack, and the RAM tier is a cache of it too, one
+  pool of places for all layers ([how](../design/expert-executor.md)). A decode window reads the ones its tokens route to around
+  the OS file cache into the places of experts used longest ago, while the CPU computes those already in RAM; the CPU then
+  computes the ones read. The GPU holds copies of the experts used most. A prompt chunk reads each file expert it needs once,
+  through two pinned buffers of 16 experts straight to the GPU; a long prompt rereads them every chunk, so it reads slower than
+  with every expert in RAM. Nothing maps the pack or keeps it open through the cache meanwhile (2,048 rows of the token embedding
+  stay in RAM, the others are read as they are named), and no other program should: on Windows an open copy slows every read.
+  When other programs need RAM, the tier gives back places that the driver has not pinned and takes them again once there is
+  room. In peer mode, or with a `--resident-budget-gib` that leaves the OS file cache room for the rest, the pack is mapped
+  instead; the start's `file experts:` line says which, and why.
 - **Prefill scratch:** temporary `R = 8192` aliased `PromptBufs` are lent from `ExpertTier` via `lend()` / `reclaim()`,
   preserving warm decode VRAM experts after each prompt.
 

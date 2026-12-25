@@ -536,6 +536,18 @@ int main() {
         t.host_available = 4096 * kMiB + 400 * kMiB;   // RAM for a few places past the reserve: the rest in the file
         f = plan_tier(t);
         CHECK(f.main == 38 && f.ram + f.file == 26 && f.file > 0);
+        t.free = 2816 * kMiB;
+        t.host_total = 6656 * kMiB;   // places for 61 a layer: short of the 64 and these few homes again
+        f = plan_tier(t);
+        CHECK(f.main == 6 && f.file > 0);
+        const int beside_cache = f.ram;
+        t.lookup_picks = 64;   // the lookups read them: copies on the card, no floor for the file cache
+        f = plan_tier(t);
+        CHECK(f.main == 0 && f.room == 6 && f.ram + f.file == 64 && f.ram >= beside_cache && f.base == (2816 - 512) / 40);
+        t.host_available = 4096 * kMiB + 280 * kMiB;   // fewer places than a lookup's picks: the homes stay
+        f = plan_tier(t);
+        CHECK(f.main == 6 && f.file > 0);
+        t.lookup_picks = 0;
         t.host_total = 1ull << 40;   // a machine with room for every expert twice over: the card holds copies
         t.host_available = 1ull << 40;
         t.free = 2048 * kMiB;

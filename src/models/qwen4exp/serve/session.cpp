@@ -960,6 +960,11 @@ Session::ExpertCounts Session::expert_counts() const {
 
 std::vector<Session::CardExperts> Session::experts_by_card() const { return e_.cards_experts(); }
 
+int64_t Session::follow_ram() {
+    basalt::core::FilePlaces* const places = e_.srcp->file_places();
+    return places != nullptr ? places->follow_ram() : -1;
+}
+
 bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
     return e_.expert_map(total, homes, routed);
 }

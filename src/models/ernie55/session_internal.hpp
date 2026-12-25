@@ -163,10 +163,15 @@ struct MmqStage {
     cudaEvent_t done = nullptr;
 };
 
-// Persistent parallel file reader for spilled prompt experts (overlaps QD=8 reads with PCIe H2D + GPU MMQ).
+// The reader of a launch's file experts, whose reads overlap the PCIe H2D and the GPU MMQ of the launch before it. The pack
+// comes through the tier's own reads where its lookups read the file (any other reader there would slow both), else through
+// the file cache by kWorkers persistent threads.
 struct PromptFileReader {
     struct Job { int e; int q; };
     static constexpr int kWorkers = 8;
+
+    core::FileReads* tier_reads = nullptr;   ///< the tier's stream has the jobs out, by these tickets; null: the workers
+    uint64_t ticket[kStageExperts]{};
 
     std::vector<std::thread> workers;
     std::mutex mu;
@@ -188,7 +193,9 @@ struct PromptFileReader {
     void ensure_started();
     void start(int fd_, uint64_t base_off_, size_t blob_bytes_, size_t stride_, uint8_t* dst_,
                const Job* job_list, int count);
-    bool wait(std::string& err);
+    void start(core::FileReads& reads, uint64_t base_off_, size_t blob_bytes_, size_t stride_, uint8_t* dst_,
+               const Job* job_list, int count);
+    bool wait(std::string& err);   ///< the jobs out are done: none writes to the staging any more, also when one failed
     void shutdown();
 
     ~PromptFileReader() { shutdown(); }
@@ -359,6 +366,7 @@ public:
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
     model::Result decode_window(const model::DecodeRequest& r) override;
+    model::Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result set_logit_bias(const float* bias) override;
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
@@ -425,6 +433,7 @@ public:
     std::vector<CardKv> kv_unmapped_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
+    int64_t follow_ram() override;
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;
     model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override;
 private:

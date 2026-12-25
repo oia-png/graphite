@@ -63,15 +63,12 @@ bool ErnieDsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_o
     const auto& win = p_->windows[(size_t) w];
 
     // Prepare block input tokens [anchor, noise, ..., noise] and positions [pos, pos+1, ..., pos+B-1]
-    int32_t h_pos[kDsparkBlock];
+    int32_t h_pos[kDsparkBlock], h_tok[kDsparkBlock];
     for (int r = 0; r < B; ++r) {
-        const int32_t tok = (r == 0) ? anchor : p_->dp.noise_token_id;
+        h_tok[r] = (r == 0) ? anchor : p_->dp.noise_token_id;
         h_pos[r] = (int32_t) (pos + r);
-        if (!p_->main->embedding_row(tok, p_->h_emb + (size_t) r * H)) {
-            err = "ernie55 dspark: token id out of range";
-            return false;
-        }
     }
+    if (!p_->main->embedding_rows(h_tok, B, p_->h_emb, err)) return false;
     cudaMemcpyAsync(p_->d_pos, h_pos, (size_t) B * sizeof(int32_t), cudaMemcpyHostToDevice, p_->stream);
     cudaMemcpyAsync(p_->d_x_in, p_->h_emb, (size_t) B * (size_t) H * sizeof(float), cudaMemcpyHostToDevice, p_->stream);
     broadcast_streams(p_->d_x_in, B, H, p_->d_res_a, p_->stream);

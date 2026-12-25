@@ -64,6 +64,13 @@ int resident_load(Context& context) {
         // host buffer the engine takes later is allocated or held by now, so the copy takes what is above that, less
         // the driver's tracking of its own pages.
         src.set_file_cache(*context.file_cache);
+        // More experts are left than the RAM holds beside everything else: there is no copy, and the engine reads them
+        // itself, into RAM places that serve whichever experts are in use (open_file_places, once the start has all its
+        // other memory). No file cache is kept free then. --resident-budget-gib bounds the places; where it leaves the
+        // system's file cache room for half of the rest, the copy takes the budget and the rest stays with that cache,
+        // as in core::ExpertTier.
+        bool places = false;
+        uint64_t budget = o.resident_budget;   // the copy's bytes, 0: every expert no GPU tier holds
         {
             const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
             const uint64_t complement = expert_total_bytes - gpu_held;
@@ -77,7 +84,19 @@ int resident_load(Context& context) {
             const uint64_t total = basalt::platform::total_physical_memory();
             const uint64_t cgroup = have_hm ? hm.cgroup_limit : ~0ull;
             const uint64_t physical = std::min(total > 0 ? total : avail, cgroup);
-            uint64_t cache_keep = fixed ? 0 :
+            const uint64_t free = fixed ? avail : hm.available, room = file_places_room(free);
+            const uint64_t both = budget > 0 ? std::min(budget, room) : room;
+            places = srcp == &src && o.gpus.mode == basalt::program::GpuMode::One && avail > 0 &&
+                     basalt::core::exp_flag("file-path", 1) >= 1 && complement > both &&
+                     !(budget > 0 && basalt::platform::file_cache_keeps(free, both, (complement - both) / 2));
+            if (places) {
+                src.plan_places(budget);
+                // --exp places-copy=S: a fixed copy of the hottest experts in that share of the room, for comparisons
+                budget = (uint64_t) (std::clamp(basalt::core::exp_flag("places-copy", 0), 0.0, 1.0) * (double) both);
+                if (o.resident_pin && (basalt::platform::kBoundHostRegistration || basalt::platform::gpu_memory_pages()))
+                    budget = basalt::core::detail::pinned_arena_roof(budget, total);
+            }
+            uint64_t cache_keep = fixed || places ? 0 :
                 basalt::core::file_cache_keep(avail, resident_headroom, o.resident_pin, complement, *context.file_cache);
             if (o.resident_pin && !fixed) cache_keep = basalt::core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);
             resident_headroom += cache_keep;
@@ -96,10 +115,13 @@ int resident_load(Context& context) {
                                   gib_text(o.resident_budget).c_str(), gib_text(avail).c_str(),
                                   gib_text(resident_headroom).c_str(), gib_text(room_avail).c_str());
                 o.resident_budget = room_avail;
+                budget = places ? std::min(budget, room_avail) : room_avail;
             }
             const uint64_t requested = o.resident_budget > 0 ? std::min(o.resident_budget, complement) : 0;
-            const uint64_t copy = o.resident_budget > 0 ? requested : std::min({auto_resident_bytes, complement, room_avail});
+            const uint64_t copy = places ? std::min(budget, room_avail)
+                                  : o.resident_budget > 0 ? requested : std::min({auto_resident_bytes, complement, room_avail});
             const uint64_t file_bytes = complement - std::min(copy, room_total);
+            const uint64_t in_places = places ? std::min(file_bytes, both - std::min(both, copy)) : 0;
             if (o.resident_budget > 0 && requested > room_avail) {
                 constexpr double kGiB = 1073741824.0;
                 basalt::log::warn("basalt generate", "--resident-budget-gib %s exceeds available-room estimate %s (%.1f GiB "
@@ -111,9 +133,9 @@ int resident_load(Context& context) {
             if (avail > 0) {
                 constexpr double kGiB = 1073741824.0;
                 basalt::log::info("basalt generate", "RAM floor %.1f GiB (%.1f file cache) of %.1f GiB free, %.1f GiB "
-                                     "experts on SSD, RAM copy target %.1f GiB",
+                                     "experts on SSD, RAM copy target %.1f GiB, RAM places %.1f GiB",
                                   (double) (avail - room_avail) / kGiB, (double) cache_keep / kGiB, (double) avail / kGiB,
-                                  (double) file_bytes / kGiB, (double) copy / kGiB);
+                                  (double) (file_bytes - in_places) / kGiB, (double) copy / kGiB, (double) in_places / kGiB);
             }
         }
         std::vector<std::pair<int32_t, int32_t>> gpu_only = peer_only;
@@ -160,12 +182,13 @@ int resident_load(Context& context) {
             // incoming expert, so the reserve validity is unproven there; stay quota-free.
             if (uniform_capacity) victim_quota_ptr = &victim_quota;
         }
-        bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
-                                                     resident_headroom, o.resident_budget, &rank,
-                                                     false, o.gpus.mode != basalt::program::GpuMode::One,
-                                                     victim_quota_ptr, prompt_lend_from, prompt_lend_hi);
+        const bool copy = !places || budget > 0;
+        bool resident_ok = copy && src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
+                                                             resident_headroom, budget, &rank,
+                                                             false, o.gpus.mode != basalt::program::GpuMode::One,
+                                                             victim_quota_ptr, prompt_lend_from, prompt_lend_hi);
         std::string whole_err;
-        if (!resident_ok && o.resident_soft) {
+        if (copy && !resident_ok && o.resident_soft) {
             whole_err = err;
             resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, -1, resident_headroom,
                                                     basalt::core::FileExpertSource::kResidentWhatFits, &rank, o.serve);
@@ -177,7 +200,7 @@ int resident_load(Context& context) {
                 err = whole_err + "; " + err;
         }
         if (o.serve) basalt::platform::start_memory_watchdog(o.resident_budget > 0 ? 0 : (1ull << 30));
-        if (resident_ok && o.prefill_auto_fit && lend_from >= 0) {
+        if ((resident_ok || !copy) && o.prefill_auto_fit && lend_from >= 0) {
             // A lent slot whose expert the complement holds is refilled from RAM; the others are read from the file.
             // Allow the backed slots plus a fixed amount of file reading per prompt.  Those reads are evictable page
             // cache that the refill passes through once, so two chunks' worth are funded; the read-time cap
@@ -210,7 +233,9 @@ int resident_load(Context& context) {
                                  100.0 * basalt::prefill::Prefill::pinned_share());
                 return true;
             });
-        } else if (o.resident_soft) {
+        } else if (!copy) {
+            // (the places say themselves what they hold)
+        } else if (o.resident_soft || places) {
             basalt::log::warn("basalt generate", "the resident RAM mode does not fit (%s)", err.c_str());
         } else if (o.resident_budget > 0) {
             // a RAM budget that cannot be kept is not a reason to stop - the experts it would have held are read from

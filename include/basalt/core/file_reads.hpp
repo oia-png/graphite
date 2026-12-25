@@ -35,10 +35,13 @@ namespace basalt::core {
 
 class FileReads {
 public:
-    /// `bytes` of the file at `off` go to `dst`.
+    /// `bytes` of the file at `off` go to `dst`. `around`: the caller's memory reaches from the page start below dst to the
+    /// page end above dst + bytes and those ends may be written, so where dst lies in its page as `off` does in its own
+    /// every piece lands in place, however the blob is aligned.
     struct Blob {
         uint64_t off = 0, bytes = 0;
         uint8_t* dst = nullptr;
+        bool around = false;
     };
 
     FileReads() = default;
@@ -50,8 +53,9 @@ public:
     /// the process also maps the pack, so Windows reads it through the file cache, concurrently
     /// (platform::DirectFile::open); false reads it around the cache there too, which NTFS runs one read at a time, for a
     /// tier whose RAM is sized to what the machine has left.
-    /// `depth`: unbuffered pieces in flight, 1 to kMaxDepth (0: the default). `piece`: the bytes of one, rounded down to
-    /// the alignment, up to kMaxPiece (0: the default, kMaxPiece). `later`: the later lane's bytes in flight (0: kLaterBytes).
+    /// `depth`: unbuffered pieces in flight, 1 to kMaxDepth (0: the default) and kMaxFlight bytes at most. `piece`: the
+    /// bytes of one, rounded down to the alignment, up to kMaxPiece (0: the default, kPiece). `later`: the later lane's bytes in
+    /// flight (0: kLaterBytes).
     /// `driven`: the callers read, in drive() and in their waits (a file that refuses the asynchronous reads gets the
     /// thread all the same).
     bool open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere = true, int depth = 0,
@@ -62,7 +66,8 @@ public:
     /// reads run side by side. A piece that fails is still read through the file cache, by a descriptor opened then.
     void reopen();
     static constexpr int kMaxDepth = 32;
-    static constexpr uint32_t kMaxPiece = 1u << 20;
+    static constexpr uint32_t kPiece = 1u << 20, kMaxPiece = 4u << 20;
+    static constexpr uint64_t kMaxFlight = 32ull << 20;
     /// The later lane's bytes in flight (at least one piece): what an urgent blob may find ahead of it. The default.
     static constexpr uint32_t kLaterBytes = 2u << 20;
     int depth() const { return depth_; }
@@ -120,7 +125,7 @@ private:
         uint32_t skip = 0;        ///< bytes of the read before the wanted ones
         uint32_t copy = 0;        ///< wanted bytes
         uint8_t* dst = nullptr;
-        bool direct = false;      ///< lands in dst without a staging copy (offset, length and dst are 4096-aligned)
+        bool direct = false;      ///< lands in place (from dst - skip on) without a staging copy
         bool later = false;       ///< went out from the later lane
     };
     using clock = std::chrono::steady_clock;
@@ -140,6 +145,8 @@ private:
     void turn(Lock& lk);
     template <class In>
     void await(Lock& lk, const In& in);
+    /// Under mu_: no read landed for `still`, `call` of it inside one call to the system.
+    void held_up(clock::duration still, clock::duration call);
 
     platform::DirectFile direct_;
     std::string path_;
@@ -149,13 +156,14 @@ private:
     uint8_t* stage_ = nullptr;    ///< depth_ aligned buffers of one piece each
     size_t stage_bytes_ = 0;      ///< one buffer: a piece and the alignment its ends round out to
     int depth_ = kMaxDepth;
-    uint32_t piece_ = kMaxPiece;
+    uint32_t piece_ = kPiece;
     int later_cap_ = 1;           ///< pieces of the later lane in flight at most
     int later_out_ = 0;           ///< ... and now, under mu_
     bool driven_ = false;
     Piece slot_[kMaxDepth];       ///< [buffer] the piece out, under mu_
     bool active_[kMaxDepth] = {};
     int in_flight_ = 0;
+    int long_waits_ = 0;          ///< times nothing landed for seconds, under mu_
     clock::time_point busy_from_{}, moved_{};   ///< the stream's first read out; the last one that landed
     std::atomic<int64_t> blobs_read_{0};
     std::atomic<uint64_t> bytes_read_{0};

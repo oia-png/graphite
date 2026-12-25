@@ -123,7 +123,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
         }
     if (tier_) {
         std::string e;
-        tier_->reclaim(e);
+        tier_->reclaim(e, /*restore=*/tier_->visit_reads());
         tier_->grow();
     }
     lent_ = false;
@@ -253,6 +253,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     prefill_live_ = r.live ? &r.live : nullptr;
     for (int t0 = 0; t0 < r.n_tokens; t0 += chunk) {
         if (r.stop && r.stop()) break;
+        // a long prompt leaves other programs their RAM as the windows do: between its chunks, and in a split, whose second
+        // card runs a chunk behind the first, once the RAM is short
+        if (t0 > 0 && (!split_ || platform::ram_guard_level() != platform::RamLevel::Ok)) (void) follow_ram();
         const int n = std::min(chunk, r.n_tokens - t0);
         prefill_t0_ = t0;
         prefill_n_ = n;

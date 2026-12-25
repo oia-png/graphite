@@ -1,14 +1,13 @@
-// src/models/mistral5/kernels/peer_flags.cuh - the waits and flags of the card-to-card exchange (kernels.hpp, PeerLink): 64-bit
+// src/kernels/cuda/peer_flags.cuh - the waits and flags of the card-to-card exchange (kernels/moe_bell.hpp, PeerLink): 64-bit
 // words in device memory that a kernel on the other card stores into, read through volatile loads.
 #pragma once
 
-#include "basalt/models/mistral5/kernels.hpp"
-
 #include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/moe_bell.hpp"
 
 #include <cstdint>
 
-namespace basalt::models::mistral5 {
+namespace basalt::kernels {
 namespace {
 
 __device__ __forceinline__ unsigned long long timer_ns() {
@@ -49,4 +48,4 @@ __device__ bool wait_flag(const unsigned long long* flag, unsigned long long wan
 }
 
 }  // namespace
-}  // namespace basalt::models::mistral5
+}  // namespace basalt::kernels

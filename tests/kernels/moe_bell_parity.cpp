@@ -1,0 +1,303 @@
+// tests/kernels/moe_bell_parity.cpp - a window's experts off the card (kernels/moe_bell.hpp) against a host that answers the
+// bell: a layer with such a pair rings once with its rows, its choices and the inputs of the rows that need them, the merge
+// takes the host's rows bit for bit and leaves the card's, a layer without one never rings; the pairs a second card or the
+// bus pass computes stay out of the host's rows; an aborted bell releases every wait.
+#include "basalt/kernels/moe_bell.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+using namespace basalt::kernels;
+
+int g_fail = 0;
+
+void expect(bool ok, const std::string& what) {
+    if (ok) return;
+    if (++g_fail <= 20) std::printf("FAIL %s\n", what.c_str());
+}
+
+template <class T>
+T* device(size_t n, int fill = 0) {
+    T* p = nullptr;
+    cudaMalloc(&p, std::max<size_t>(n * sizeof(T), 16));
+    cudaMemset(p, fill, std::max<size_t>(n * sizeof(T), 16));
+    return p;
+}
+template <class T>
+struct Mapped {   // host memory the card reads and writes in place
+    T* h = nullptr;
+    T* d = nullptr;
+    explicit Mapped(size_t n) {
+        cudaHostAlloc((void**) &h, n * sizeof(T), cudaHostAllocMapped | cudaHostAllocPortable);
+        cudaHostGetDevicePointer((void**) &d, h, 0);
+        std::memset((void*) h, 0, n * sizeof(T));
+    }
+    ~Mapped() { cudaFreeHost(h); }
+};
+
+constexpr int kExperts = 64, kLayers = 5, kGroups = 3;
+
+struct Case {
+    int rows, k, width;
+    bool scaled, early, warm;
+    int off;            // of 100 experts, those off the card
+    bool peer, bus;     // some of them a second card's; some computed from bus copies
+};
+
+// What the host saw at one ring.
+struct Visit {
+    int layer = 0, rows = 0;
+    uint32_t ticket = 0, mode = 0;
+    std::vector<int32_t> ids;
+    std::vector<float> x;
+};
+
+// The host's answer for a pair: a function of the row it was given and of the expert.
+float answer(float x, int e) { return x * (float) (e + 3) + 0.25f; }
+
+void run(const Case& c, cudaStream_t s) {
+    const std::string name = std::to_string(c.rows) + " rows x " + std::to_string(c.k) + ", width " + std::to_string(c.width) +
+                             (c.scaled ? ", scaled" : "") + (c.early ? ", early" : "") + (c.peer ? ", beside a second card" : "") +
+                             (c.bus ? ", with the bus" : "") + ", " + std::to_string(c.off) + "% off the card";
+    const int n = c.rows * c.k, W = c.width;
+    std::mt19937 rng((unsigned) (n * 31 + W + c.off * 7 + c.early));
+    Mapped<MoeBell> bell(1);
+    Mapped<float> x_m((size_t) c.rows * W), host((size_t) n * W);
+    Mapped<int32_t> ids_m((size_t) n);
+    uint32_t* const seq = device<uint32_t>(1);
+    std::vector<float> scale((size_t) W, 1.f);
+    if (c.scaled)
+        for (float& v : scale) v = (float) (rng() % 1000) / 500.f;
+    float* const d_scale = device<float>((size_t) W);
+    cudaMemcpy(d_scale, scale.data(), scale.size() * 4, cudaMemcpyHostToDevice);
+
+    // the layers: which experts are on the card (a non-zero address), at a second card, their rows and choices
+    std::vector<std::vector<unsigned long long>> tab(kLayers);
+    std::vector<std::vector<uint8_t>> has(kLayers);
+    std::vector<std::vector<int32_t>> ids(kLayers);
+    std::vector<std::vector<float>> x(kLayers);
+    unsigned long long* const d_tab = device<unsigned long long>((size_t) kLayers * kExperts);
+    uint8_t* const d_has = device<uint8_t>((size_t) kLayers * kExperts);
+    int32_t* const d_ids = device<int32_t>((size_t) kLayers * n);
+    float* const d_x = device<float>((size_t) kLayers * c.rows * W);
+    float* const d_out = device<float>((size_t) kLayers * n * W, 0x41);   // the card's own rows, already there
+    float card_row = 0;
+    std::memset(&card_row, 0x41, 4);
+    for (int l = 0; l < kLayers; ++l) {
+        tab[l].resize(kExperts);
+        has[l].assign(kExperts, 0);
+        for (int e = 0; e < kExperts; ++e) {
+            const bool off = l != 2 && (int) (rng() % 100) < c.off;   // (layer 2: every expert on the card)
+            tab[l][e] = off ? 0 : 0x1000u + (unsigned) e;
+            has[l][e] = off && c.peer && rng() % 3 == 0;
+        }
+        ids[l].resize((size_t) n);
+        for (int i = 0; i < n; ++i) ids[l][i] = rng() % 16 == 0 ? -1 : (int32_t) (rng() % kExperts);
+        x[l].resize((size_t) c.rows * W);
+        for (float& v : x[l]) v = (float) ((int) (rng() % 4001) - 2000) / 300.f;
+        cudaMemcpy(d_tab + (size_t) l * kExperts, tab[l].data(), kExperts * 8, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_has + (size_t) l * kExperts, has[l].data(), kExperts, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ids + (size_t) l * n, ids[l].data(), (size_t) n * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_x + (size_t) l * c.rows * W, x[l].data(), x[l].size() * 4, cudaMemcpyHostToDevice);
+    }
+    const auto off_card = [&](int l, int i) { return ids[l][i] >= 0 && !tab[l][ids[l][i]]; };
+    const auto at_peer = [&](int l, int i) { return ids[l][i] >= 0 && has[l][ids[l][i]] != 0; };
+    const auto hosts = [&](int l, int i) { return off_card(l, i) && !at_peer(l, i); };
+
+    // the second card's rows and flags, raised before the window: its part of the exchange has its own test
+    unsigned long long* const flags = device<unsigned long long>(3 * kPeerFlagStride);
+    float* const d_back = device<float>((size_t) n * W);
+    Mapped<int32_t> lost(1);
+    std::vector<float> back((size_t) n * W);
+    for (size_t i = 0; i < back.size(); ++i) back[i] = (float) (i % 977);
+    cudaMemcpy(d_back, back.data(), back.size() * 4, cudaMemcpyHostToDevice);
+
+    // the bus: the plan's arrays, and what the pass leaves on the card
+    Mapped<MoeBusPlan> plan(1);
+    Mapped<unsigned long long> h_ptr(kBusSlots);
+    Mapped<int32_t> h_start(kBusSlots + 1), h_dst((size_t) n), h_tok((size_t) n);
+    Mapped<uint8_t> bus_pair((size_t) n);
+    Mapped<uint32_t> landed(1);
+    MoeBusWires w;
+    w.gate = device<uint32_t>(1);
+    w.plan = plan.d, w.h_ptr = h_ptr.d, w.h_start = h_start.d, w.h_dst = h_dst.d, w.h_tok = h_tok.d, w.h_pair = bus_pair.d;
+    w.landed = landed.d;
+    w.ptr = device<unsigned long long>(kBusSlots);
+    w.start = device<int32_t>(kBusSlots + 2);
+    w.n_groups = device<int32_t>(1);
+    w.dst = device<int32_t>((size_t) n);
+    w.tok = device<int32_t>((size_t) n);
+    int32_t* const took = device<int32_t>((size_t) kLayers * (1 + kBusSlots + 1 + 2 * (size_t) n));   // each layer's plan, kept
+
+    std::vector<Visit> visits;
+    std::atomic<bool> stop{false};
+    std::thread server([&] {
+        std::atomic_ref<uint32_t> ring(bell.h->ring), ticket(bell.h->ticket), done(bell.h->done);
+        while (!stop.load()) {
+            const uint32_t r = ring.load(std::memory_order_acquire);
+            if (!r) continue;
+            Visit v;
+            v.ticket = ticket.load();
+            v.mode = r & 0xffu;
+            v.layer = (int) (r >> 8 & 0xffu);
+            v.rows = (int) (r >> 16);
+            ring.store(0);
+            v.ids.assign(ids_m.h, ids_m.h + (size_t) v.rows * c.k);
+            v.x.assign(x_m.h, x_m.h + (size_t) v.rows * W);
+            int groups = 0, entries = 0;
+            for (int i = 0; i < v.rows * c.k; ++i) bus_pair.h[i] = 0;
+            if (c.bus)   // the first pairs off the card, one a group, from the bus
+                for (int i = 0; i < v.rows * c.k && groups < kGroups; ++i)
+                    if (v.ids[i] >= 0 && !tab[v.layer][v.ids[i]]) {
+                        h_ptr.h[groups] = 0x5000u + (unsigned) (v.layer * 100 + i);
+                        h_start.h[groups++] = entries;
+                        h_dst.h[entries] = i;
+                        h_tok.h[entries++] = i / c.k;
+                        bus_pair.h[i] = 1;
+                    }
+            h_start.h[groups] = entries;
+            plan.h->groups = (uint32_t) groups;
+            plan.h->entries = (uint32_t) entries;
+            std::atomic_ref<uint32_t>(plan.h->decided).store(v.ticket, std::memory_order_release);
+            for (int i = 0; i < v.rows * c.k; ++i)
+                if (v.ids[i] >= 0 && !tab[v.layer][v.ids[i]])
+                    for (int j = 0; j < W; ++j) host.h[(size_t) i * W + j] = answer(v.x[(size_t) (i / c.k) * W + j], v.ids[i]);
+            std::atomic_ref<uint32_t>(landed.h[0]).store(v.ticket, std::memory_order_release);
+            done.store(v.ticket, std::memory_order_release);
+            visits.push_back(std::move(v));
+        }
+    });
+    for (int l = 0; l < kLayers; ++l) {
+        const unsigned long long* const t = d_tab + (size_t) l * kExperts;
+        MoeRing ring;
+        ring.scale = c.scaled ? d_scale : nullptr;
+        ring.early = c.early;
+        ring.peer_has = c.peer ? d_has + (size_t) l * kExperts : nullptr;
+        ring.gate = c.bus ? w.gate : nullptr;
+        moe_ring(d_ids + (size_t) l * n, c.rows, c.k, t, d_x + (size_t) l * c.rows * W, W, l, x_m.d, ids_m.d, bell.d, seq, s, ring);
+        if (c.bus) {
+            moe_bus_take(w, bell.d, s);
+            int32_t* const keep = took + (size_t) l * (1 + kBusSlots + 1 + 2 * (size_t) n);
+            cudaMemcpyAsync(keep, w.n_groups, 4, cudaMemcpyDeviceToDevice, s);
+            cudaMemcpyAsync(keep + 1, w.start, (kBusSlots + 1) * 4, cudaMemcpyDeviceToDevice, s);
+            cudaMemcpyAsync(keep + kBusSlots + 2, w.dst, (size_t) n * 4, cudaMemcpyDeviceToDevice, s);
+            cudaMemcpyAsync(keep + kBusSlots + 2 + n, w.tok, (size_t) n * 4, cudaMemcpyDeviceToDevice, s);
+        }
+        MoeMerge merge;
+        merge.early = c.early;
+        if (c.warm) merge.warm = d_x, merge.warm_bytes = (size_t) c.rows * W * 4;
+        merge.bus_pair = c.bus ? bus_pair.d : nullptr;
+        if (c.peer) {
+            merge.link.sent = flags;
+            merge.link.done = flags + kPeerFlagStride;
+            merge.link.rows = d_back;
+            merge.link.has = d_has + (size_t) l * kExperts;
+            merge.link.lost = lost.d;
+        }
+        moe_merge(d_ids + (size_t) l * n, c.rows, c.k, t, host.d, d_out + (size_t) l * n * W, W, bell.d, seq, s, merge);
+    }
+    expect(cudaStreamSynchronize(s) == cudaSuccess, name + ": the window runs");
+    stop.store(true);
+    server.join();
+
+    size_t at = 0;
+    std::vector<float> out((size_t) n * W);
+    std::vector<int32_t> plan_h(1 + kBusSlots + 1 + 2 * (size_t) n);
+    for (int l = 0; l < kLayers; ++l) {
+        bool any = false;
+        for (int i = 0; i < n; ++i) any = any || hosts(l, i);
+        cudaMemcpy(out.data(), d_out + (size_t) l * n * W, out.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(plan_h.data(), took + (size_t) l * plan_h.size(), plan_h.size() * 4, cudaMemcpyDeviceToHost);
+        const Visit* const v = any && at < visits.size() ? &visits[at] : nullptr;
+        std::vector<uint8_t> by_bus((size_t) n, 0);
+        if (any) {
+            expect(v != nullptr, name + ": a layer with a pair off the card rings");
+            if (!v) continue;
+            expect(v->layer == l && v->rows == c.rows && v->mode == 1u && v->ticket == (uint32_t) ++at,
+                   name + ": the ring names its layer and rows, its ticket is the next");
+            bool same = true, rows_ok = true;
+            for (int i = 0; i < n; ++i) same = same && v->ids[i] == (at_peer(l, i) ? -1 : ids[l][i]);
+            for (int r = 0; r < c.rows; ++r) {
+                bool need = false;
+                for (int i = r * c.k; i < (r + 1) * c.k; ++i) need = need || hosts(l, i);
+                for (int j = 0; j < W && need; ++j) rows_ok = rows_ok && v->x[(size_t) r * W + j] == x[l][(size_t) r * W + j] * scale[j];
+            }
+            expect(same, name + ": the choices reach the host");
+            expect(rows_ok, name + ": the rows with a pair off the card reach the host");
+        }
+        if (c.bus) {   // the plan the host chose, or none where the layer did not ring
+            int groups = 0;
+            for (int i = 0; i < n && groups < kGroups && any; ++i)
+                if (hosts(l, i)) by_bus[(size_t) i] = 1, ++groups;
+            bool ok = plan_h[0] == groups;
+            for (int i = 0, g = 0; i < n && ok; ++i)
+                if (by_bus[(size_t) i]) {
+                    ok = plan_h[1 + g] == g && plan_h[kBusSlots + 2 + g] == i && plan_h[kBusSlots + 2 + n + g] == i / c.k;
+                    ++g;
+                }
+            expect(ok, name + ": the bus pass takes the host's plan");
+        }
+        int wrong = 0;
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < W; ++j) {
+                const float want = hosts(l, i) && !by_bus[(size_t) i] ? answer(x[l][(size_t) (i / c.k) * W + j] * scale[j], ids[l][i])
+                                   : off_card(l, i) && at_peer(l, i) ? back[(size_t) i * W + j]
+                                                                     : card_row;
+                wrong += std::memcmp(&out[(size_t) i * W + j], &want, 4) != 0;
+            }
+        expect(wrong == 0, name + ": layer " + std::to_string(l) + ": " + std::to_string(wrong) + " values differ");
+    }
+    expect(at == visits.size(), name + ": a layer without a pair off the card never rings");
+
+    // an aborted bell: the ring stays silent and the merge leaves the rows, at once
+    bell.h->abort = 1;
+    if (c.off > 0 && !c.peer) {
+        moe_ring(d_ids, c.rows, c.k, d_tab, d_x, W, 0, x_m.d, ids_m.d, bell.d, seq, s);
+        moe_merge(d_ids, c.rows, c.k, d_tab, host.d, d_out, W, bell.d, seq, s);
+        expect(cudaStreamSynchronize(s) == cudaSuccess && bell.h->ring == 0, name + ": an aborted bell releases the window");
+    }
+    for (void* p : {(void*) seq, (void*) d_scale, (void*) d_tab, (void*) d_has, (void*) d_ids, (void*) d_x, (void*) d_out, (void*) flags,
+                    (void*) d_back, (void*) w.gate, (void*) w.ptr, (void*) w.start, (void*) w.n_groups, (void*) w.dst, (void*) w.tok,
+                    (void*) took})
+        cudaFree(p);
+}
+
+}  // namespace
+
+int main() {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < 1) {
+        std::printf("moe_bell_parity: no GPU, skipped\n");
+        return 77;
+    }
+    cudaStream_t s = nullptr;
+    cudaStreamCreate(&s);
+    int cases = 0;
+    try {
+        for (const Case& c : {Case{1, 10, 1024, false, false, true, 50, false, false}, Case{4, 10, 1024, false, false, true, 90, false, false},
+                              Case{16, 8, 2560, true, true, false, 40, false, false}, Case{3, 8, 256, true, false, false, 5, false, false},
+                              Case{33, 16, 768, false, true, true, 60, false, false}, Case{128, 16, 512, false, false, true, 30, false, false},
+                              Case{16, 8, 1024, false, false, false, 0, false, false}, Case{8, 10, 1024, false, false, true, 70, true, false},
+                              Case{4, 10, 1024, false, false, true, 70, false, true}, Case{1, 10, 1024, false, false, false, 100, false, true}}) {
+            run(c, s);
+            ++cases;
+        }
+    } catch (const std::exception& e) {
+        std::printf("FAIL %s\n", e.what());
+        ++g_fail;
+    }
+    cudaStreamDestroy(s);
+    std::printf(g_fail ? "moe_bell_parity: %d failed\n" : "moe_bell_parity: all passed (%d windows of %d layers)\n", g_fail ? g_fail : cases,
+                kLayers);
+    return g_fail ? 1 : 0;
+}

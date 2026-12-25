@@ -400,6 +400,9 @@ int elastic_ram_cases() {
     check("not for long enough", e.step(floor + ElasticRam::kTake, floor, 0, t += ElasticRam::kSteadyMs - 1), 0);
     check("room for long enough: takes all but what stays free", e.step(floor + ElasticRam::kTake, floor, 0, t += 1),
           (int64_t) (ElasticRam::kTake - ElasticRam::kKeep));
+    check("due at the same readings as a step back",
+          !ElasticRam::due(0, floor) && !ElasticRam::due(floor, 0) && !ElasticRam::due(floor + ElasticRam::kGive, floor) &&
+              ElasticRam::due(floor + ElasticRam::kGive - 1, floor), 1);
     const uint64_t promised = gib(1.0);
     check("places not filled yet count as taken", e.step(floor + ElasticRam::kTake, floor, promised, t += ElasticRam::kSteadyMs), 0);
     const uint64_t bytes = 8ull << 20;
