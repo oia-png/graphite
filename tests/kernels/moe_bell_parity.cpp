@@ -1,17 +1,20 @@
 // tests/kernels/moe_bell_parity.cpp - a window's experts off the card (kernels/moe_bell.hpp) against a host that answers the
 // bell: a layer with such a pair rings once with its rows, its choices and the inputs of the rows that need them, the merge
 // takes the host's rows bit for bit and leaves the card's, a layer without one never rings; the pairs a second card or the
-// bus pass computes stay out of the host's rows; an aborted bell releases every wait.
+// bus pass computes stay out of the host's rows; an aborted bell releases every wait. Then the hand-off alone (handoff): the
+// host checks each payload the moment it acquires the ring, before any CUDA call that would wait for the card.
 #include "basalt/kernels/moe_bell.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -272,6 +275,118 @@ void run(const Case& c, cudaStream_t s) {
         cudaFree(p);
 }
 
+// Rings one after another, their payload read as the doorbell's thread reads it: every value of the rows the ring names must be
+// there once the ring is acquired, the rows without a pair off the card untouched, over a wrap of the ticket. Then the merge of
+// a few of a window's pairs at an aligned and a shifted address, and a visit nobody answers, which an abort ends.
+void handoff(int W, bool scaled, cudaStream_t s) {
+    const std::string name = "hand-off, width " + std::to_string(W) + (scaled ? ", scaled" : "");
+    constexpr int K = 10, R = kBellRows, kPairs = 4 * K, kVisits = 64;
+    const size_t values = (size_t) std::max(R, kPairs) * W + 1;
+    Mapped<MoeBell> bell(1);
+    Mapped<float> x_m(values);
+    Mapped<int32_t> ids_m((size_t) R * K);
+    std::atomic_ref<uint32_t> ring(bell.h->ring), ticket(bell.h->ticket), done(bell.h->done);
+    std::mt19937 rng((unsigned) W);
+    std::vector<float> x((size_t) 2 * R * W + 1), scale((size_t) W, 1.f);
+    for (float& v : x) v = (float) ((int) (rng() % 4001) - 2000) / 300.f;
+    if (scaled)
+        for (float& v : scale) v = (float) (rng() % 1000) / 500.f;
+    // expert 0 is on the card, 1 and 2 are not; every third row has the first one alone
+    std::vector<int32_t> ids((size_t) 2 * R * K, 0);
+    for (int i = 0; i < 2 * R * K; ++i)
+        if (i / K % R % 3 != 1) ids[(size_t) i] = i / (R * K) + 1;
+    const unsigned long long tab[3] = {1, 0, 0};
+    const uint32_t last = UINT32_MAX;   // the first ring's ticket wraps to 1
+    float* const d_x = device<float>(x.size());
+    float* const d_scale = device<float>((size_t) W);
+    int32_t* const d_ids = device<int32_t>(ids.size());
+    unsigned long long* const d_tab = device<unsigned long long>(3);
+    uint32_t* const seq = device<uint32_t>(1);
+    uint32_t* const gate = device<uint32_t>(1);
+    float* const d_out = device<float>(values);
+    cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_scale, scale.data(), scale.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_tab, tab, sizeof tab, cudaMemcpyHostToDevice);
+    cudaMemcpy(seq, &last, 4, cudaMemcpyHostToDevice);
+    const auto publish = [&](int rows, int layer, int row0) {
+        MoeRing how;
+        how.scale = scaled ? d_scale : nullptr;
+        how.gate = gate;
+        moe_ring(d_ids + (size_t) row0 * K, rows, K, d_tab, d_x + (size_t) row0 * W, W, layer, x_m.d, ids_m.d, bell.d, seq, s, how);
+    };
+    const auto gate_is = [&](uint32_t want) {
+        uint32_t g = ~want;
+        return cudaMemcpy(&g, gate, 4, cudaMemcpyDeviceToHost) == cudaSuccess && g == want;
+    };
+    publish(1, 0, 1);   // a row of the card's own experts: nothing to send
+    expect(cudaStreamSynchronize(s) == cudaSuccess && !ring.load() && !ticket.load() && gate_is(0), name + ": the card's own rows never ring");
+    int late = 0;
+    for (int v = 0; v < kVisits; ++v) {   // each visit changes every value the host reads
+        const int rows = v < kVisits / 2 ? 4 : R, row0 = v % 2 * R;
+        std::fill_n(x_m.h, (size_t) rows * W, -2.f);
+        std::fill_n(ids_m.h, (size_t) rows * K, -1);
+        publish(rows, v, row0);
+        (void) cudaStreamQuery(s);   // a driver that queues launches submits this one; nothing waits for it
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!ring.load(std::memory_order_acquire))
+            if (std::chrono::steady_clock::now() > end) throw std::runtime_error(name + ": no ring");
+        for (int r = 0; r < rows; ++r)
+            for (int c = 0; c < W; ++c)
+                late += x_m.h[(size_t) r * W + c] != (r % 3 == 1 ? -2.f : x[(size_t) (row0 + r) * W + c] * scale[(size_t) c]);
+        late += !std::equal(ids_m.h, ids_m.h + (size_t) rows * K, ids.data() + (size_t) row0 * K);
+        late += ring.load() != (1u | (uint32_t) v << 8 | (uint32_t) rows << 16);
+        late += ticket.load(std::memory_order_relaxed) != (uint32_t) v + 1;
+        ring.store(0, std::memory_order_relaxed);
+        done.store((uint32_t) v + 1, std::memory_order_release);
+    }
+    expect(late == 0, name + ": " + std::to_string(late) + " values were not there when the ring was acquired");
+    expect(gate_is((uint32_t) kVisits), name + ": the gate holds the ticket");
+
+    // the merge reads its rows from the same mapped memory: only the host's pairs may change
+    std::copy_n(x.data(), (size_t) kPairs * W + 1, x_m.h);
+    for (const int n : {1, 4, 16, kPairs}) {
+        std::vector<int32_t> pick((size_t) kPairs);
+        for (int i = 0; i < kPairs; ++i) pick[(size_t) i] = i * 17 % kPairs < n;
+        cudaMemcpy(d_ids, pick.data(), pick.size() * 4, cudaMemcpyHostToDevice);
+        for (const int shift : {0, 1}) {
+            std::vector<float> want((size_t) kPairs * W + 1, -2.f), got(want.size());
+            cudaMemcpy(d_out, want.data(), want.size() * 4, cudaMemcpyHostToDevice);
+            for (int i = 0; i < kPairs; ++i)
+                if (pick[(size_t) i]) std::copy_n(x_m.h + (size_t) i * W + shift, W, want.data() + (size_t) i * W + shift);
+            const auto merge = [&] { moe_merge(d_ids, 4, K, d_tab, x_m.d + shift, d_out + shift, W, bell.d, seq, s); };
+            merge();
+            cudaStreamSynchronize(s);
+            if (!shift) {
+                constexpr int kRuns = 200;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < kRuns; ++i) merge();
+                cudaStreamSynchronize(s);
+                const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kRuns;
+                std::printf("bench moe_merge %d host pairs x %d: %.2f us, %.2f GB/s\n", n, W, us, n * W * 4 / (us * 1000.0));
+            }
+            cudaMemcpy(got.data(), d_out, got.size() * 4, cudaMemcpyDeviceToHost);
+            expect(std::memcmp(got.data(), want.data(), got.size() * 4) == 0,
+                   name + ": the merge of " + std::to_string(n) + " pairs" + (shift ? ", shifted" : ""));
+        }
+    }
+
+    // a visit nobody answers: the abort releases its merge, and the ring after it leaves the payload and the ticket alone
+    cudaMemcpy(d_ids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice);
+    publish(4, 3, 0);
+    expect(cudaStreamSynchronize(s) == cudaSuccess && ring.load() != 0, name + ": the visit left unanswered");
+    std::atomic_ref<uint32_t>(bell.h->abort).store(1, std::memory_order_release);
+    moe_merge(d_ids, 4, K, d_tab, x_m.d, d_out, W, bell.d, seq, s);
+    publish(4, 5, R);
+    expect(cudaStreamSynchronize(s) == cudaSuccess && ticket.load() == (uint32_t) kVisits + 1 && ring.load() == (1u | 3u << 8 | 4u << 16) &&
+               gate_is(0) && std::equal(ids_m.h, ids_m.h + 4 * K, ids.data()),
+           name + ": an aborted bell keeps the visit before it");
+    bool kept = true;
+    for (int c = 0; c < W; ++c) kept = kept && x_m.h[c] == x[(size_t) c] * scale[(size_t) c];
+    expect(kept, name + ": an aborted bell keeps the rows before it");
+    for (void* p : {(void*) d_x, (void*) d_scale, (void*) d_ids, (void*) d_tab, (void*) seq, (void*) gate, (void*) d_out}) cudaFree(p);
+}
+
 }  // namespace
 
 int main() {
@@ -292,6 +407,10 @@ int main() {
             run(c, s);
             ++cases;
         }
+        handoff(768, false, s);
+        handoff(1024, false, s);
+        handoff(2816, true, s);
+        handoff(300, true, s);   // (not whole stripes of the kernel's threads)
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
         ++g_fail;

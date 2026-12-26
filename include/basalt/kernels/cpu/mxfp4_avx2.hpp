@@ -14,36 +14,37 @@ namespace basalt::kernels::cpu {
 /// Whether a layer's geometry fits these kernels (rows a multiple of 64 values, at most 16384).
 bool mxfp4_256_fits(int n_embd, int n_ff) noexcept;
 
-/// ff[t][r] = swiglu(glu, gate_r . a[t], up_r . a[t]) for rows [r0, r1); gate rows at blob, up at blob + up_off.
+/// ff[t][r] = swiglu(glu, gate_r . a[t], up_r . a[t]) for rows [r0, r1); gate rows at blob, up at blob + up_off. `ahead`
+/// here and below: the rows prefetch their weights that many bytes ahead (0: no prefetch); the values are the same.
 void mxfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
-                       const void* const* act, int nt, float* const* ff, int r0, int r1);
+                       const void* const* act, int nt, float* const* ff, int r0, int r1, int ahead = 0);
 
 /// out[t][r] = w_r . a[t] for rows [r0, r1).
 void mxfp4_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
-                         int r0, int r1);
+                         int r0, int r1, int ahead = 0);
 
 /// Explicit ISA rungs (`_base`: AVX2 vpmaddubsw+vpmaddwd; `_vnni`: AVX-VNNI vpdpbusd behind cpu_avxvnni_ok).
 void mxfp4_256_gu_rows_base(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
-                            const void* const* act, int nt, float* const* ff, int r0, int r1);
+                            const void* const* act, int nt, float* const* ff, int r0, int r1, int ahead = 0);
 void mxfp4_256_gu_rows_vnni(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
-                            const void* const* act, int nt, float* const* ff, int r0, int r1);
+                            const void* const* act, int nt, float* const* ff, int r0, int r1, int ahead = 0);
 void mxfp4_256_down_rows_base(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
-                              float* const* out, int r0, int r1);
+                              float* const* out, int r0, int r1, int ahead = 0);
 void mxfp4_256_down_rows_vnni(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
-                              float* const* out, int r0, int r1);
+                              float* const* out, int r0, int r1, int ahead = 0);
 
 #else
 
 inline bool mxfp4_256_fits(int, int) noexcept { return false; }
 inline void mxfp4_256_gu_rows(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int, float* const*,
-                              int, int) {}
-inline void mxfp4_256_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
+                              int, int, int = 0) {}
+inline void mxfp4_256_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, int = 0) {}
 inline void mxfp4_256_gu_rows_base(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int,
-                                   float* const*, int, int) {}
+                                   float* const*, int, int, int = 0) {}
 inline void mxfp4_256_gu_rows_vnni(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int,
-                                   float* const*, int, int) {}
-inline void mxfp4_256_down_rows_base(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
-inline void mxfp4_256_down_rows_vnni(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
+                                   float* const*, int, int, int = 0) {}
+inline void mxfp4_256_down_rows_base(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, int = 0) {}
+inline void mxfp4_256_down_rows_vnni(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, int = 0) {}
 
 #endif
 

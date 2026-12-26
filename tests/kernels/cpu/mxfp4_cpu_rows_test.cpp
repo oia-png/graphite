@@ -27,13 +27,17 @@ namespace cpu = basalt::kernels::cpu;
 
 namespace {
 
-enum class Mode { Avx2Base, Avx2Vnni, Avx2Disp, Avx512, Neon };
+enum class Mode { Avx2Base, Avx2Vnni, Avx2Disp, Avx2BaseAhead, Avx2VnniAhead, Avx512, Neon };
+
+constexpr int kAhead = 2048;   // the bytes the Ahead modes prefetch by
 
 const char* mode_name(Mode m) {
     switch (m) {
         case Mode::Avx2Base: return "AVX2-base";
         case Mode::Avx2Vnni: return "AVX2-vnni";
         case Mode::Avx2Disp: return "AVX2";
+        case Mode::Avx2BaseAhead: return "AVX2-base, prefetching";
+        case Mode::Avx2VnniAhead: return "AVX2-vnni, prefetching";
         case Mode::Avx512: return "AVX512";
         case Mode::Neon: return "NEON";
     }
@@ -47,6 +51,8 @@ void run_mode(Mode m, bool gate, const uint8_t* w, size_t stride, size_t up, int
             case Mode::Avx2Base: cpu::mxfp4_256_gu_rows_base(w, stride, up, n, glu, act, nt, out, r0, r1); break;
             case Mode::Avx2Vnni: cpu::mxfp4_256_gu_rows_vnni(w, stride, up, n, glu, act, nt, out, r0, r1); break;
             case Mode::Avx2Disp: cpu::mxfp4_256_gu_rows(w, stride, up, n, glu, act, nt, out, r0, r1); break;
+            case Mode::Avx2BaseAhead: cpu::mxfp4_256_gu_rows_base(w, stride, up, n, glu, act, nt, out, r0, r1, kAhead); break;
+            case Mode::Avx2VnniAhead: cpu::mxfp4_256_gu_rows_vnni(w, stride, up, n, glu, act, nt, out, r0, r1, kAhead); break;
             case Mode::Avx512: cpu::mxfp4_512_gu_rows(w, stride, up, n, glu, act, nt, out, r0, r1); break;
             case Mode::Neon: cpu::mxfp4_neon_gu_rows(w, stride, up, n, glu, act, nt, out, r0, r1); break;
         }
@@ -55,6 +61,8 @@ void run_mode(Mode m, bool gate, const uint8_t* w, size_t stride, size_t up, int
             case Mode::Avx2Base: cpu::mxfp4_256_down_rows_base(w, stride, n, act, nt, out, r0, r1); break;
             case Mode::Avx2Vnni: cpu::mxfp4_256_down_rows_vnni(w, stride, n, act, nt, out, r0, r1); break;
             case Mode::Avx2Disp: cpu::mxfp4_256_down_rows(w, stride, n, act, nt, out, r0, r1); break;
+            case Mode::Avx2BaseAhead: cpu::mxfp4_256_down_rows_base(w, stride, n, act, nt, out, r0, r1, kAhead); break;
+            case Mode::Avx2VnniAhead: cpu::mxfp4_256_down_rows_vnni(w, stride, n, act, nt, out, r0, r1, kAhead); break;
             case Mode::Avx512: cpu::mxfp4_512_down_rows(w, stride, n, act, nt, out, r0, r1); break;
             case Mode::Neon: cpu::mxfp4_neon_down_rows(w, stride, n, act, nt, out, r0, r1); break;
         }
@@ -380,10 +388,12 @@ void run_bench() {
                     const bool vnni = cpu::cpu_avxvnni_ok(), avx512 = cpu::cpu_avx512_ok();
                     bench_one("AVX2-base", gate, Mode::Avx2Base, nt, 1);
                     if (vnni) bench_one("AVX2-vnni", gate, Mode::Avx2Vnni, nt, 1);
+                    if (vnni) bench_one("... prefetching", gate, Mode::Avx2VnniAhead, nt, 1);
                     if (avx512) bench_one("AVX512", gate, Mode::Avx512, nt, 1);
                     if (threads > 1) {
                         bench_one("AVX2-base", gate, Mode::Avx2Base, nt, threads);
                         if (vnni) bench_one("AVX2-vnni", gate, Mode::Avx2Vnni, nt, threads);
+                        if (vnni) bench_one("... prefetching", gate, Mode::Avx2VnniAhead, nt, threads);
                         if (avx512) bench_one("AVX512", gate, Mode::Avx512, nt, threads);
                     }
                 }
@@ -502,8 +512,8 @@ int main(int argc, char** argv) {
             std::printf("mxfp4_cpu_rows_test SKIPPED: this CPU lacks AVX2\n");
             return 77;
         }
-        modes = {Mode::Avx2Base, Mode::Avx2Disp};
-        if (cpu::cpu_avxvnni_ok()) modes.push_back(Mode::Avx2Vnni);
+        modes = {Mode::Avx2Base, Mode::Avx2Disp, Mode::Avx2BaseAhead};
+        if (cpu::cpu_avxvnni_ok()) modes.push_back(Mode::Avx2Vnni), modes.push_back(Mode::Avx2VnniAhead);
         if (cpu::cpu_avx512_ok()) modes.push_back(Mode::Avx512);
     }
 

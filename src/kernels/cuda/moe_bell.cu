@@ -23,6 +23,22 @@ void check(const char* what) {
 
 constexpr int kRingThreads = 256;
 constexpr int kWarmBlocks = 64;   // a merge's L2-warming blocks
+constexpr int kTogether = 4;      // values of a row a thread loads before it stores the first
+
+// This thread's columns of a row, kRingThreads apart: the loads of up to kTogether of them go out together, then their
+// stores, so a row of mapped memory costs a round trip a group and not one a column.
+template <class Load, class Store>
+__device__ __forceinline__ void move_row(int width, Load load, Store store) {
+    for (int c0 = threadIdx.x; c0 < width; c0 += kTogether * kRingThreads) {
+        float v[kTogether] = {};
+#pragma unroll
+        for (int i = 0; i < kTogether; ++i)
+            if (c0 + i * kRingThreads < width) v[i] = load(c0 + i * kRingThreads);
+#pragma unroll
+        for (int i = 0; i < kTogether; ++i)
+            if (c0 + i * kRingThreads < width) store(c0 + i * kRingThreads, v[i]);
+    }
+}
 
 // One block: the rows with a pair off the card, then (when any) the ticket, the choices, those rows' inputs and the ring.
 __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* __restrict__ ids, int rows, int k,
@@ -35,10 +51,10 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
         pdl_wait();
         pdl_launch_dependents();
     }
-    __shared__ uint32_t off_rows[kBellRows / 32], any, stopped;
+    __shared__ uint32_t off_rows[kBellRows / 32], stopped;
     const int n = rows * k;
     if (threadIdx.x < kBellRows / 32) off_rows[threadIdx.x] = 0;
-    if (threadIdx.x == 0) any = 0;
+    int any = 0;
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += kRingThreads) {
         const int e = ids[i];
@@ -47,8 +63,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
             any = 1;
         }
     }
-    __syncthreads();
-    if (!any) {
+    if (!__syncthreads_or(any)) {
         if (gate && threadIdx.x == 0) *gate = 0;
         return;
     }
@@ -57,8 +72,8 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
         ticket = *seq + 1;
         if (!ticket) ticket = 1;
         *seq = ticket;
-        stopped = doorbell_load_acquire(&bell->abort);
     }
+    if (threadIdx.x == 32) stopped = doorbell_load_acquire(&bell->abort);   // (another warp: the ticket does not wait for it)
     __syncthreads();
     if (gate && threadIdx.x == 0) *gate = stopped ? 0u : ticket;
     if (stopped) return;
@@ -66,14 +81,15 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
         const int e = ids[i];
         ids_m[i] = has && e >= 0 && has[e] ? -1 : e;   // the peer card's pairs are not the host's
     }
-    for (int r = 0; r < rows; ++r)
-        if (off_rows[r / 32] >> (r % 32) & 1)
-            for (int c = threadIdx.x; c < width; c += kRingThreads) {
-                const float v = x[(size_t) r * width + c];
-                x_m[(size_t) r * width + c] = scale ? v * scale[c] : v;
-            }
+    for (int r = 0; r < rows; ++r) {
+        if (!(off_rows[r / 32] >> (r % 32) & 1)) continue;
+        const float* const src = x + (size_t) r * width;
+        float* const dst = x_m + (size_t) r * width;
+        move_row(width, [&](int c) { return scale ? src[c] * scale[c] : src[c]; }, [&](int c, float v) { dst[c] = v; });
+    }
     if (threadIdx.x == 0) doorbell_store_relaxed(&bell->ticket, ticket);
-    __threadfence_system();
+    // The barrier orders every thread's stores before the first thread's release, and the release's system scope shows them
+    // all to the host thread that acquires the ring: no thread needs a fence of its own.
     __syncthreads();
     if (threadIdx.x == 0) doorbell_store_release(&bell->ring, mode | (uint32_t) layer << 8 | (uint32_t) rows << 16);
 }
@@ -110,9 +126,9 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
     }
     __syncthreads();
     if (!taken) return;
-    const float* src = peer ? link.rows : host_rows;
-    float* o = out + (size_t) p * width;
-    for (int c = threadIdx.x; c < width; c += kRingThreads) o[c] = __ldcv(src + (size_t) p * width + c);
+    const float* const src = (peer ? link.rows : host_rows) + (size_t) p * width;
+    float* const o = out + (size_t) p * width;
+    move_row(width, [&](int c) { return __ldcv(src + c); }, [&](int c, float v) { o[c] = v; });
 }
 
 // One block: the layer's bus plan from the host's mapped arrays to the card's, once the host decided and the copies landed.

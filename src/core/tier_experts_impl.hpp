@@ -32,6 +32,13 @@ struct TierExperts::Impl {
     std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by the layer's second card
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
     bool tables = false;
+    // --exp place-time=1: how many of the decode windows rebuilt the tables (place), and the time that took, the look whether
+    // they had to and the copies that landed before it
+    struct PlaceTime {
+        bool on = false;
+        int64_t windows = 0, walks = 0;
+        double walk_ms = 0, most_ms = 0, look_ms = 0, land_ms = 0;
+    } place_time;
     // the tier's own tables as the last rebuild read them. The places an expert has change in them, except the card slots'
     // addresses, which change only where slots are lent or taken back, and the code that does that rebuilds (prompt_begin)
     std::vector<int32_t> seen_res, seen_ram;

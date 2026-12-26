@@ -37,6 +37,13 @@ constexpr int kMaxT = 8;
 constexpr int kMaxHalfBlks = kMaxT * kMaxN / (2 * QK_MXFP4);
 constexpr int kMaxFused2RowT = BASALT_MXFP4_VNNI ? 3 : 2;
 
+// With kAhead a row asks for its bytes `ahead` bytes before the decode reaches them (rows that stream from DRAM); without it
+// the kernels are the plain ones.
+template <bool kAhead>
+inline void row_ahead([[maybe_unused]] const block_mxfp4* p, [[maybe_unused]] int ahead) {
+    if constexpr (kAhead) _mm_prefetch((const char*) p + ahead, _MM_HINT_T0);
+}
+
 // Pre-unpacked Q8_0 block (32 values) per token: quantized bytes and -12 * four-wise byte sums.
 struct alignas(32) TokBlk {
     __m256i y;
@@ -103,8 +110,8 @@ inline void prep_tokens(const block_q8_0* const* y, int npairs, TokBuf* tb) {
 }
 
 // Single-token (NT == 1): single sequential sweep over both blocks per pair, keeping all 2*R accumulators live.
-template <int R>
-inline void rows_dot_1tok(const block_mxfp4* const* w, int npairs, const TokBuf* tb, float (*res)[kMaxT]) {
+template <int R, bool kAhead>
+inline void rows_dot_1tok(const block_mxfp4* const* w, int npairs, const TokBuf* tb, float (*res)[kMaxT], int ahead) {
     const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
@@ -126,6 +133,7 @@ inline void rows_dot_1tok(const block_mxfp4* const* w, int npairs, const TokBuf*
         const __m256i y0 = tke[ip].y;
         const __m256i seed0 = tke[ip].seed;
         const __m256 dv0 = _mm256_broadcast_ss(tde + ip);
+        for (int k = 0; k < R; ++k) row_ahead<kAhead>(wp[k], ahead);
         for (int k = 0; k < R; ++k) {
             const __m256i wu = decode_blk(wp[k], values, m4b, nibble);
             const __m256 sv = _mm256_broadcast_ss(&kE8m0Lut.v[wp[k]->e]);
@@ -154,8 +162,8 @@ inline void rows_dot_1tok(const block_mxfp4* const* w, int npairs, const TokBuf*
     for (int k = 0; k < R; ++k) res[k][0] = hsum8(_mm256_add_ps(acc1[k], acc2[k]));
 }
 
-template <int NT>
-inline void dot_half_1row(const block_mxfp4* p0, int npairs, const TokBlk* tk, const float* td, __m256* acc_out) {
+template <int NT, bool kAhead>
+inline void dot_half_1row(const block_mxfp4* p0, int npairs, const TokBlk* tk, const float* td, __m256* acc_out, int ahead) {
     const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
@@ -166,6 +174,7 @@ inline void dot_half_1row(const block_mxfp4* p0, int npairs, const TokBlk* tk, c
     for (int t = 0; t < NT; ++t) a0[t] = _mm256_setzero_ps();
 
     for (int ip = 0; ip < npairs; ++ip) {
+        row_ahead<kAhead>(p0, ahead);
         const __m256i wu = decode_blk(p0, values, m4b, nibble);
         const __m256 sv = _mm256_broadcast_ss(&kE8m0Lut.v[p0->e]);
         for (int t = 0; t < NT; ++t) {
@@ -185,9 +194,9 @@ inline void dot_half_1row(const block_mxfp4* p0, int npairs, const TokBlk* tk, c
     for (int t = 0; t < NT; ++t) acc_out[t] = a0[t];
 }
 
-template <int NT>
+template <int NT, bool kAhead>
 inline void dot_half_2row(const block_mxfp4* p0, const block_mxfp4* p1, int npairs, const TokBlk* tk, const float* td,
-                          __m256 (*acc_out)[NT]) {
+                          __m256 (*acc_out)[NT], int ahead) {
     const __m256i values = _mm256_load_si256((const __m256i*) kValuesU8);
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i nibble = _mm256_load_si256((const __m256i*) kNibbleShift);
@@ -198,6 +207,8 @@ inline void dot_half_2row(const block_mxfp4* p0, const block_mxfp4* p1, int npai
     for (int t = 0; t < NT; ++t) a0[t] = a1[t] = _mm256_setzero_ps();
 
     for (int ip = 0; ip < npairs; ++ip) {
+        row_ahead<kAhead>(p0, ahead);
+        row_ahead<kAhead>(p1, ahead);
         const __m256i wu0 = decode_blk(p0, values, m4b, nibble);
         const __m256i wu1 = decode_blk(p1, values, m4b, nibble);
         const __m256 sv0 = _mm256_broadcast_ss(&kE8m0Lut.v[p0->e]);
@@ -227,47 +238,47 @@ inline void dot_half_2row(const block_mxfp4* p0, const block_mxfp4* p1, int npai
     }
 }
 
-template <int NT>
+template <int NT, bool kAhead>
 inline void rows_dot_2(const block_mxfp4* w0, const block_mxfp4* w1, int npairs, const TokBuf* tb,
-                       float (*res)[kMaxT]) {
+                       float (*res)[kMaxT], int ahead) {
     if constexpr (NT == 1) {
         const block_mxfp4* w[2] = {w0, w1};
-        rows_dot_1tok<2>(w, npairs, tb, res);
+        rows_dot_1tok<2, kAhead>(w, npairs, tb, res, ahead);
     } else if constexpr (NT <= kMaxFused2RowT) {
         alignas(32) __m256 acc1[2][NT], acc2[2][NT];
-        dot_half_2row<NT>(w0, w1, npairs, tb->even, tb->d_even, acc1);
-        dot_half_2row<NT>(w0 + 1, w1 + 1, npairs, tb->odd, tb->d_odd, acc2);
+        dot_half_2row<NT, kAhead>(w0, w1, npairs, tb->even, tb->d_even, acc1, ahead);
+        dot_half_2row<NT, kAhead>(w0 + 1, w1 + 1, npairs, tb->odd, tb->d_odd, acc2, ahead);
         for (int k = 0; k < 2; ++k)
             for (int t = 0; t < NT; ++t) res[k][t] = hsum8(_mm256_add_ps(acc1[k][t], acc2[k][t]));
     } else {
         // Run both rows on the even half, then both on the odd half: zero accumulator spills in each 1-row pass
         // while keeping the active token half hot in L1D across both rows.
         alignas(32) __m256 acc1[2][NT], acc2[2][NT];
-        dot_half_1row<NT>(w0, npairs, tb->even, tb->d_even, acc1[0]);
-        dot_half_1row<NT>(w1, npairs, tb->even, tb->d_even, acc1[1]);
-        dot_half_1row<NT>(w0 + 1, npairs, tb->odd, tb->d_odd, acc2[0]);
-        dot_half_1row<NT>(w1 + 1, npairs, tb->odd, tb->d_odd, acc2[1]);
+        dot_half_1row<NT, kAhead>(w0, npairs, tb->even, tb->d_even, acc1[0], ahead);
+        dot_half_1row<NT, kAhead>(w1, npairs, tb->even, tb->d_even, acc1[1], ahead);
+        dot_half_1row<NT, kAhead>(w0 + 1, npairs, tb->odd, tb->d_odd, acc2[0], ahead);
+        dot_half_1row<NT, kAhead>(w1 + 1, npairs, tb->odd, tb->d_odd, acc2[1], ahead);
         for (int k = 0; k < 2; ++k)
             for (int t = 0; t < NT; ++t) res[k][t] = hsum8(_mm256_add_ps(acc1[k][t], acc2[k][t]));
     }
 }
 
-template <int NT>
-inline void rows_dot_1(const block_mxfp4* w0, int npairs, const TokBuf* tb, float (*res)[kMaxT]) {
+template <int NT, bool kAhead>
+inline void rows_dot_1(const block_mxfp4* w0, int npairs, const TokBuf* tb, float (*res)[kMaxT], int ahead) {
     if constexpr (NT == 1) {
         const block_mxfp4* w[1] = {w0};
-        rows_dot_1tok<1>(w, npairs, tb, res);
+        rows_dot_1tok<1, kAhead>(w, npairs, tb, res, ahead);
     } else {
         alignas(32) __m256 acc1[NT], acc2[NT];
-        dot_half_1row<NT>(w0, npairs, tb->even, tb->d_even, acc1);
-        dot_half_1row<NT>(w0 + 1, npairs, tb->odd, tb->d_odd, acc2);
+        dot_half_1row<NT, kAhead>(w0, npairs, tb->even, tb->d_even, acc1, ahead);
+        dot_half_1row<NT, kAhead>(w0 + 1, npairs, tb->odd, tb->d_odd, acc2, ahead);
         for (int t = 0; t < NT; ++t) res[0][t] = hsum8(_mm256_add_ps(acc1[t], acc2[t]));
     }
 }
 
-template <int NT>
+template <int NT, bool kAhead>
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu, const void* const* act,
-             float* const* ff, int r0, int r1) {
+             float* const* ff, int r0, int r1, int ahead) {
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int npairs = n / (2 * QK_MXFP4);
@@ -277,13 +288,13 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const Swi
     for (int r = r0; r < r1; ++r) {
         const block_mxfp4* wg = (const block_mxfp4*) (blob + (size_t) r * gu_row);
         const block_mxfp4* wu = (const block_mxfp4*) (blob + up_off + (size_t) r * gu_row);
-        rows_dot_2<NT>(wg, wu, npairs, tb, res);
+        rows_dot_2<NT, kAhead>(wg, wu, npairs, tb, res, ahead);
         for (int t = 0; t < NT; ++t) ff[t][r] = swiglu(glu, res[0][t], res[1][t]);
     }
 }
 
-template <int NT>
-void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
+template <int NT, bool kAhead>
+void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1, int ahead) {
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
     const int npairs = n / (2 * QK_MXFP4);
@@ -294,7 +305,7 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
     for (; r + 2 <= r1; r += 2) {
         const block_mxfp4* rA = (const block_mxfp4*) (w0 + (size_t) r * row_bytes);
         const block_mxfp4* rB = (const block_mxfp4*) (w0 + (size_t) (r + 1) * row_bytes);
-        rows_dot_2<NT>(rA, rB, npairs, tb, res);
+        rows_dot_2<NT, kAhead>(rA, rB, npairs, tb, res, ahead);
         for (int t = 0; t < NT; ++t) {
             out[t][r] = res[0][t];
             out[t][r + 1] = res[1][t];
@@ -302,50 +313,59 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
     }
     if (r < r1) {
         const block_mxfp4* rA = (const block_mxfp4*) (w0 + (size_t) r * row_bytes);
-        rows_dot_1<NT>(rA, npairs, tb, res);
+        rows_dot_1<NT, kAhead>(rA, npairs, tb, res, ahead);
         for (int t = 0; t < NT; ++t) out[t][r] = res[0][t];
+    }
+}
+
+template <bool kAhead>
+void gu_rows_of(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu, const void* const* a, int k,
+                float* const* o, int r0, int r1, int ahead) {
+    switch (k) {
+        case 1: gu_rows<1, kAhead>(blob, gu_row, up_off, n, glu, a, o, r0, r1, ahead); break;
+        case 2: gu_rows<2, kAhead>(blob, gu_row, up_off, n, glu, a, o, r0, r1, ahead); break;
+        case 3: gu_rows<3, kAhead>(blob, gu_row, up_off, n, glu, a, o, r0, r1, ahead); break;
+        case 4: gu_rows<4, kAhead>(blob, gu_row, up_off, n, glu, a, o, r0, r1, ahead); break;
+        case 5: gu_rows<5, kAhead>(blob, gu_row, up_off, n, glu, a, o, r0, r1, ahead); break;
+        case 6: gu_rows<6, kAhead>(blob, gu_row, up_off, n, glu, a, o, r0, r1, ahead); break;
+        case 7: gu_rows<7, kAhead>(blob, gu_row, up_off, n, glu, a, o, r0, r1, ahead); break;
+        case 8: gu_rows<8, kAhead>(blob, gu_row, up_off, n, glu, a, o, r0, r1, ahead); break;
+    }
+}
+
+template <bool kAhead>
+void down_rows_of(const uint8_t* w, size_t row_bytes, int n, const void* const* a, int k, float* const* o, int r0, int r1, int ahead) {
+    switch (k) {
+        case 1: down_rows<1, kAhead>(w, row_bytes, n, a, o, r0, r1, ahead); break;
+        case 2: down_rows<2, kAhead>(w, row_bytes, n, a, o, r0, r1, ahead); break;
+        case 3: down_rows<3, kAhead>(w, row_bytes, n, a, o, r0, r1, ahead); break;
+        case 4: down_rows<4, kAhead>(w, row_bytes, n, a, o, r0, r1, ahead); break;
+        case 5: down_rows<5, kAhead>(w, row_bytes, n, a, o, r0, r1, ahead); break;
+        case 6: down_rows<6, kAhead>(w, row_bytes, n, a, o, r0, r1, ahead); break;
+        case 7: down_rows<7, kAhead>(w, row_bytes, n, a, o, r0, r1, ahead); break;
+        case 8: down_rows<8, kAhead>(w, row_bytes, n, a, o, r0, r1, ahead); break;
     }
 }
 
 }  // namespace
 
 void BASALT_MXFP4_EXPORT(mxfp4_256_gu_rows)(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
-                                            const void* const* act, int nt, float* const* ff, int r0, int r1) {
+                                            const void* const* act, int nt, float* const* ff, int r0, int r1, int ahead) {
     if (nt <= 0 || r0 >= r1) return;
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
         const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
-        const void* const* a = act + t0;
-        float* const* o = ff + t0;
-        switch (k) {
-            case 1: gu_rows<1>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
-            case 2: gu_rows<2>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
-            case 3: gu_rows<3>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
-            case 4: gu_rows<4>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
-            case 5: gu_rows<5>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
-            case 6: gu_rows<6>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
-            case 7: gu_rows<7>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
-            case 8: gu_rows<8>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
-        }
+        if (ahead > 0) gu_rows_of<true>(blob, gu_row, up_off, n, glu, act + t0, k, ff + t0, r0, r1, ahead);
+        else gu_rows_of<false>(blob, gu_row, up_off, n, glu, act + t0, k, ff + t0, r0, r1, 0);
     }
 }
 
 void BASALT_MXFP4_EXPORT(mxfp4_256_down_rows)(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
-                                              float* const* out, int r0, int r1) {
+                                              float* const* out, int r0, int r1, int ahead) {
     if (nt <= 0 || r0 >= r1) return;
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
         const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
-        const void* const* a = act + t0;
-        float* const* o = out + t0;
-        switch (k) {
-            case 1: down_rows<1>(w, row_bytes, n, a, o, r0, r1); break;
-            case 2: down_rows<2>(w, row_bytes, n, a, o, r0, r1); break;
-            case 3: down_rows<3>(w, row_bytes, n, a, o, r0, r1); break;
-            case 4: down_rows<4>(w, row_bytes, n, a, o, r0, r1); break;
-            case 5: down_rows<5>(w, row_bytes, n, a, o, r0, r1); break;
-            case 6: down_rows<6>(w, row_bytes, n, a, o, r0, r1); break;
-            case 7: down_rows<7>(w, row_bytes, n, a, o, r0, r1); break;
-            case 8: down_rows<8>(w, row_bytes, n, a, o, r0, r1); break;
-        }
+        if (ahead > 0) down_rows_of<true>(w, row_bytes, n, act + t0, k, out + t0, r0, r1, ahead);
+        else down_rows_of<false>(w, row_bytes, n, act + t0, k, out + t0, r0, r1, 0);
     }
 }
 

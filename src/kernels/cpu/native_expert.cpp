@@ -2,6 +2,7 @@
 // See the header.  The activation quantizers and the row dot products here are ggml's (src/kernels/cpu/ggml), so an
 // IQ expert computes what llama.cpp's CPU backend computes for it.
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
@@ -31,6 +32,12 @@ namespace {
 const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
 
 SwiGlu glu_of(const NativeFmt& f) { return {f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu}; }
+
+// --exp row-ahead=BYTES: the AVX2 MXFP4 rows prefetch their weights that far ahead (mxfp4_avx2.hpp); without it they do not.
+int row_ahead() {
+    static const int bytes = (int) core::exp_flag("row-ahead");
+    return bytes;
+}
 
 // The gate/up rows through ggml's single-token dot, then the layer's SwiGLU.
 void gu_rows_ggml(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
@@ -388,9 +395,12 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         u.tail = 0;
         native_down_rows(u, blob, act, nt, ff, r0, r1);
         const float c = f.relu2_cap;
+        const bool finite = std::isfinite(c);
         for (int t = 0; t < nt; ++t)
             for (int r = r0; r < r1; ++r) {
-                const float v = std::max(c * std::tanh(ff[t][r] / c), 0.f);
+                // the cap is positive, so tanh keeps the sign: a value that is not positive ends as +0 without it
+                const float x = ff[t][r];
+                const float v = finite && x <= 0.f ? 0.f : std::max(c * std::tanh(x / c), 0.f);
                 ff[t][r] = v * v;
             }
         return;
@@ -496,7 +506,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         return;
     }
     if (avx2 && f.gu_type == GGML_TYPE_MXFP4 && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
-        mxfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, glu_of(f), act, nt, ff, r0, r1);
+        mxfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, glu_of(f), act, nt, ff, r0, r1, row_ahead());
         return;
     }
     if constexpr (platform::kArm64) {
@@ -555,7 +565,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         return;
     }
     if (avx2 && f.d_type == GGML_TYPE_MXFP4 && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
-        mxfp4_256_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        mxfp4_256_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, row_ahead());
         return;
     }
     if constexpr (platform::kArm64) {

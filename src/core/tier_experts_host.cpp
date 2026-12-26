@@ -491,6 +491,14 @@ TierExperts::Impl::~Impl() {
 }
 
 void TierExperts::Impl::report() const {
+    if (const PlaceTime& t = place_time; t.windows > 0) {
+        const double n = (double) t.windows;
+        basalt::log::info(area.c_str(), "expert tables: rebuilt before %lld of %lld decode windows, %.1f ms in all (%.4f ms a rebuild of "
+                          "%zu places, %.4f ms at most, %.4f ms a window); the look whether to %.4f ms a window, the copies' "
+                          "landing before it %.4f ms",
+                          (long long) t.walks, (long long) t.windows, t.walk_ms, t.walks > 0 ? t.walk_ms / (double) t.walks : 0.0, tab_n(),
+                          t.most_ms, t.walk_ms / n, t.look_ms / n, t.land_ms / n);
+    }
     if (n_pairs <= 0) return;
     const auto pct = [&](int64_t x) { return 100.0 * (double) x / (double) n_pairs; };
     basalt::log::info(area.c_str(), "doorbell: %lld pairs: %.1f%% on the card, %.1f%% the pool's (file %.1f%%)",

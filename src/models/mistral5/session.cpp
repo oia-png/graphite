@@ -500,7 +500,9 @@ bool Session::settle(int64_t pos, std::string& err) {
     const GdpShape& gs = g_.gdp;
     const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
     const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
-    if (n == win_rows_) {
+    if (in_place(win_rows_)) {
+        // the window moved the kept states itself
+    } else if (n == win_rows_) {
         cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
     } else {
         for (const BlockWeights& b : m_.blocks())

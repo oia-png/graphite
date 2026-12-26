@@ -301,13 +301,17 @@ void run(const Arm& arm, const Pack& pack, cudaStream_t s) {
         for (int l = 0; l < kLayers; ++l) {
             const float *x = w.x + (size_t) l * kRows * W, *in = w.in + (size_t) l * kRows * W;
             const int32_t* ids = w.ids + (size_t) l * kPairs;
+            if (ex->off_card()) {   // the router's place for them
+                cudaMemcpyAsync(ex->choices(l), ids, (size_t) rows * kTopK * sizeof(int32_t), cudaMemcpyDeviceToDevice, s);
+                ids = ex->choices(l);
+            }
             float* const out = w.out + (size_t) l * kPairs * W;
             if (float* z = ex->near_logits(l, rows))
                 cudaMemcpyAsync(z, w.h_z + (size_t) l * 8 * kExperts, (size_t) rows * kExperts * sizeof(float), cudaMemcpyHostToDevice, s);
             cudaMemcpyAsync(w.tab + (size_t) l * kExperts, ex->tab(l), kExperts * 8, cudaMemcpyDeviceToDevice, s);
-            if (ex->off_card()) ex->ring(l, rows, x, ids, s, arm.scaled ? d_scale : nullptr, arm.early);
+            if (ex->off_card()) ex->ring(l, rows, x, s, arm.scaled ? d_scale : nullptr, arm.early);
             card.run(in, ids, rows, ex->tab(l), out, s);
-            if (ex->off_card()) ex->merge(l, rows, ids, out, s, in, (size_t) rows * W * sizeof(float), arm.early);
+            if (ex->off_card()) ex->merge(l, rows, out, s, in, (size_t) rows * W * sizeof(float), arm.early);
             if (l == kLayers - 2) CHECK(cudaEventRecord(w.late, s) == cudaSuccess);
         }
         ex->issue_copies();

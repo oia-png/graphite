@@ -80,9 +80,26 @@ bool TierExperts::Impl::ready(cudaStream_t stream, std::string& err, bool window
         if (moving >= 0 && !await_merge(moving, err)) return false;
     }
     std::lock_guard<std::mutex> lk(tier_mu);
+    using Clock = std::chrono::steady_clock;
+    const bool timed = window && place_time.on;
+    const auto now = [&] { return timed ? Clock::now() : Clock::time_point{}; };
+    const auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+    const auto t0 = now();
     tier->settle();
-    if (window && tables && unchanged()) return true;   // the tables are what the last rebuild left
-    return place(stream, err);
+    const auto t1 = now();
+    const bool same = window && tables && unchanged();   // the tables are what the last rebuild left
+    const auto t2 = now();
+    const bool ok = same || place(stream, err);
+    if (timed) {
+        const double walk = same ? 0.0 : ms(Clock::now() - t2);
+        ++place_time.windows;
+        place_time.walks += !same;
+        place_time.land_ms += ms(t1 - t0);
+        place_time.look_ms += ms(t2 - t1);
+        place_time.walk_ms += walk;
+        place_time.most_ms = std::max(place_time.most_ms, walk);
+    }
+    return ok;
 }
 
 // The window in flight is past `layer`'s merge (never with tier_mu held: a visit before it may need the lock).
@@ -352,6 +369,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const TierExpertsSpec& s, ExpertT
     p.order.assign(pairs, 0);
     p.want.assign(pairs, 0);
     p.on_landing = exp_flag("read-landed") > 0;
+    p.place_time.on = exp_flag("place-time") > 0;
     p.round_w.assign(pairs, 0);
     p.round_in.assign(pairs, 0);
     p.in_use.assign(pairs, 0);
@@ -433,6 +451,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const TierExpertsSpec& s, ExpertT
 
 bool TierExperts::off_card() const { return impl_->off; }
 const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
+int32_t* TierExperts::choices(int l) const { return impl_->d_log + (size_t) l * impl_->pairs; }
 
 bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
@@ -456,18 +475,14 @@ void TierExperts::peer_send(int l, int rows, const float* x, const int32_t* ids,
     if (p.direct_on && l < p.pd->layers()) kernels::peer_send(p.pd->link(l), ids, x, rows, p.k, p.width, stream);
 }
 
-void TierExperts::ring(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream, const float* scale, bool early) {
+void TierExperts::ring(int l, int rows, const float* x, cudaStream_t stream, const float* scale, bool early) {
     Impl& p = *impl_;
     kernels::MoeRing how;
     how.scale = scale;
     how.peer_has = p.direct_on && l < p.pd->layers() ? p.pd->link(l).has : nullptr;
     how.gate = p.bus_on ? p.wires.gate : nullptr;
     how.early = early;
-    kernels::moe_ring(ids, rows, p.k, tab(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream, how);
-    if (const cudaError_t ce = cudaMemcpyAsync(p.d_log + (size_t) l * p.pairs, ids, (size_t) rows * p.k * sizeof(int32_t),
-                                               cudaMemcpyDeviceToDevice, stream);
-        ce != cudaSuccess)
-        p.fail(std::string("choice log copy: ") + cudaGetErrorString(ce));
+    kernels::moe_ring(choices(l), rows, p.k, tab(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream, how);
 }
 
 bool TierExperts::bus() const { return impl_->bus_on; }
@@ -494,8 +509,7 @@ void TierExperts::merge_peer(int l, int rows, const int32_t* ids, float* out, cu
     kernels::moe_merge(ids, rows, p.k, p.d_tab + p.tab_n() + (size_t) l * p.n_expert, p.out_dev, out, p.width, p.bell_dev, p.seq, stream);
 }
 
-void TierExperts::merge(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream, const void* warm,
-                        size_t warm_bytes, bool early) {
+void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const void* warm, size_t warm_bytes, bool early) {
     Impl& p = *impl_;
     kernels::MoeMerge how;
     how.warm = warm;
@@ -503,7 +517,7 @@ void TierExperts::merge(int l, int rows, const int32_t* ids, float* out, cudaStr
     if (p.direct_on && l < p.pd->layers()) how.link = p.pd->link(l);
     how.bus_pair = p.bus_on ? p.bus_pair_dev : nullptr;
     how.early = early;
-    kernels::moe_merge(ids, rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, how);
+    kernels::moe_merge(choices(l), rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, how);
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(stream, &cs);   // a captured window records the event as its own node
     if (const cudaError_t ce = cudaEventRecordWithFlags(p.done_ev[(size_t) l], stream,

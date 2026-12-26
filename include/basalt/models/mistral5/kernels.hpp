@@ -121,7 +121,7 @@ struct GdpSeg {
     const float* conv_state = nullptr;   // the convolution histories
     float *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;   // the window's records
     const float* state = nullptr;        // the kept states
-    float* state_win = nullptr;          // the window's final states
+    float* state_win = nullptr;          // the window's final states (they may be `state`)
     int row0 = 0, rows = 0;
 };
 struct GdpOff {

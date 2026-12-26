@@ -187,16 +187,17 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
             ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used, ra.weight_scale = 1.f, ra.gate = bk::RouterGate::Softmax;
             TierExperts& ex = *m_.experts();
             float* near_z = ex.near_logits(l, rows);
-            bk::router(x.xr, w.router, nullptr, rows, ra, near_z ? near_z : x.rlog, x.ids, x.rw, stream_);
             const bool off = ex.off_card();
-            if (off) ex.ring(l, rows, x.xr, x.ids, stream_, w.pre_ffw2, /*early=*/true);
-            bk::moe_plan(x.ids, rows, g_.n_used, g_.n_expert, ex.tab(l), x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, stream_);
+            int32_t* const ids = off ? ex.choices(l) : x.ids;
+            bk::router(x.xr, w.router, nullptr, rows, ra, near_z ? near_z : x.rlog, ids, x.rw, stream_);
+            if (off) ex.ring(l, rows, x.xr, stream_, w.pre_ffw2, /*early=*/true);
+            bk::moe_plan(ids, rows, g_.n_used, g_.n_expert, ex.tab(l), x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, stream_);
             bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
             L.gelu = true;
             const int pairs = rows * g_.n_used;
             bk::native_expert_grouped(L, x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, std::min(pairs, g_.n_expert), pairs,
                                       x.xq, x.ex_scr, x.ex_rows, stream_);
-            if (off) ex.merge(l, rows, x.ids, x.ex_rows, stream_, nullptr, 0, /*early=*/true);
+            if (off) ex.merge(l, rows, x.ex_rows, stream_, nullptr, 0, /*early=*/true);
             fe.experts = x.ex_rows, fe.weights = x.rw, fe.k = g_.n_used, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
         }
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm

@@ -82,6 +82,9 @@ public:
     bool off_card() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
+    /// Where layer l's router leaves a window's choices [rows * top_k] when the layer rings: the window's choice log itself,
+    /// so ring and merge read them there and nothing copies them.
+    int32_t* choices(int l) const;
 
     /// Before a window: the copies the one before carried land and the tables are written again (on `stream`) when the
     /// placement moved. The doorbell's thread spins from here.
@@ -93,9 +96,9 @@ public:
     /// After layer l's router and its experts' input rows `x` (before the card's own experts): the choices and `x` to the
     /// second card that holds layer l's experts, when the window runs card to card.
     void peer_send(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream);
-    /// After layer l's router: the rows and choices of the pairs off the card to the host (the experts read `x`, or x *
-    /// `scale` where one is given); and the window's choices into the log. `early`: kernels::MoeRing::early.
-    void ring(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream, const float* scale = nullptr, bool early = false);
+    /// After layer l's router, which wrote choices(l): the rows and choices of the pairs off the card to the host (the experts
+    /// read `x`, or x * `scale` where one is given). `early`: kernels::MoeRing::early.
+    void ring(int l, int rows, const float* x, cudaStream_t stream, const float* scale = nullptr, bool early = false);
     /// A drafter's layer (no log, no CPU pool): only the pairs of the experts a second card holds go through the doorbell,
     /// and merge_peer lays their rows in; the rows of the others off the cards are left as they were (zeroed).
     bool peer() const;
@@ -107,10 +110,9 @@ public:
     /// landed, the card computes their pairs from `exq` (the rows' q8_1 codes) into `out` (row r * k + slot), with the grouped
     /// kernel's `scratch`. A plain launch (no programmatic dependence on the kernels before it).
     void bus_pass(int l, int rows, const void* exq, void* scratch, float* out, cudaStream_t stream);
-    /// After the card's own pairs: the host's rows of layer l into `out` (row r * k + slot); then the layer's event. While
-    /// it waits on the host, `warm_bytes` at `warm` (the next weights the window reads) come into L2.
-    void merge(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream, const void* warm = nullptr,
-               size_t warm_bytes = 0, bool early = false);
+    /// After the card's own pairs of layer l, which rang: the host's rows into `out` (row r * k + slot); then the layer's
+    /// event. While it waits on the host, `warm_bytes` at `warm` (the next weights the window reads) come into L2.
+    void merge(int l, int rows, float* out, cudaStream_t stream, const void* warm = nullptr, size_t warm_bytes = 0, bool early = false);
     /// Once the window is launched: the window before's choices through the tier's lookups and promotions, then each
     /// layer's queued copies go out behind its event.
     void issue_copies();

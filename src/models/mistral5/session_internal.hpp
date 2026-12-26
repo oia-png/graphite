@@ -6,7 +6,8 @@
 // experts compute per (row, slot) entry, the recurrence runs the rows in order with the arithmetic of one row at a time,
 // the attention splits a row's keys by its own key count and the glue runs a block per row. A window does not write the
 // DeltaProduct states: it reads the kept state and leaves its own after its last row beside it, with its rows' inputs;
-// the next call, whose position says how many rows were kept, moves the kept state on by those rows (settle).
+// the next call, whose position says how many rows were kept, moves the kept state on by those rows (settle). A window of
+// one row moves the kept state itself (in_place).
 #pragma once
 
 #include "basalt/core/graph.hpp"
@@ -232,6 +233,10 @@ private:
     static model::Result stale() {
         return {model::Status::Error, "mistral5: a failed read left the conversation's state unknown: start it over"};
     }
+    /// Whether a window of `rows` rows moves the kept DeltaProduct states itself: no later call can drop its only row (settle
+    /// refuses the position before it). A window that failed or was stopped leaves the session stale: only a new conversation,
+    /// which clears the states, or a restored one, which writes them, runs after it.
+    static constexpr bool in_place(int rows) { return rows == 1; }
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
     bool settle(int64_t pos, std::string& err);
@@ -272,9 +277,8 @@ private:
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
-    void moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
-    void decode_send(Work& w, const MoeWeights& mw, int rows, bool ring);
-    void decode_own(Work& w, const MoeWeights& mw, int rows);
+    const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
+    void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err);
@@ -317,7 +321,7 @@ private:
     bool keys_aside_ = false;
     std::vector<uint32_t> far_h_;             // attend_far's marks, their counts and its list on the host
     SdsaCache mtp_cache_;
-    // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
+    // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row (of two or more), its convolution histories
     // ([layer][conv - 1][conv_cols]); a window's rows' inputs, convolutions and decays ([layer][kRows][...])
     float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;
     float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;

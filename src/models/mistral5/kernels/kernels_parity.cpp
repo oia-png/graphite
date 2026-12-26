@@ -161,11 +161,13 @@ void test_residual() {
     stream_step(d_st + (size_t) 3 * kStreams * W, nullptr, nullptr, nullptr, nullptr, mf, &one, 1, eps, 1, W, nullptr);
     const auto o_all = host(d_out, (size_t) R * W), o_one = host(d_o1, W);
     expect(std::equal(o_one.begin(), o_one.end(), o_all.begin() + (size_t) 3 * W), "stream_step: a row alone is bitwise the call");
-    std::printf("bench stream_step write + 2 reads + q8_1, 1 row: %.1f us\n",
-                time_us([&] { stream_step(d_st, d_up, d_up2, d_wl, d_rl, mf, rd, 2, eps, 1, W, nullptr); }));
+    for (const int n : {1, 4})
+        std::printf("bench stream_step write + 2 reads + q8_1, %d rows: %.2f us\n", n,
+                    time_us([&] { stream_step(d_st, d_up, d_up2, d_wl, d_rl, mf, rd, 2, eps, n, W, nullptr); }, 200));
 
-    {   // a prompt chunk's rows (a block a row) are bitwise the rows one launch each (a cluster a row)
-        const int RB = 512, WB = 4096;
+    // a prompt chunk's rows (a block a row) are bitwise a window's (a cluster a row), whose kernel at 3072 values is its own
+    for (const int WB : {3072, 4096}) {
+        const int RB = 512;
         auto sb = rnd((size_t) RB * kStreams * WB, -2, 2, 41), ub = rnd((size_t) RB * WB, -1, 1, 42), u2 = rnd((size_t) RB * WB, -1, 1, 43);
         auto nb = rnd(WB, 0.5f, 1.5f, 44), nb2 = rnd(WB, 0.5f, 1.5f, 45);
         float *sa = dev(sb), *sc = dev(sb), *dub = dev(ub), *du2 = dev(u2), *dnb = dev(nb), *dnb2 = dev(nb2);
@@ -236,7 +238,27 @@ void test_residual() {
         }
         for (int i = 0; i < L; ++i) lc[(size_t) r * L + i] *= nm[i] / std::sqrt(ss / L + eps);
     }
-    expect(rel_err(host(d_lc, lc.size()), lc, 1e-2) < 1e-4, "latent_combine");
+    const auto lc_got = host(d_lc, lc.size());
+    expect(rel_err(lc_got, lc, 1e-2) < 1e-4, "latent_combine");
+    {   // the same rows with an eleventh slot of weight 0 run the kernel of any slot count: the same bits
+        std::vector<float> e11((size_t) R * (K + 1) * L, 0.f), w11((size_t) R * (K + 1), 0.f);
+        for (int r = 0; r < R; ++r) {
+            std::copy_n(e.data() + (size_t) r * K * L, (size_t) K * L, e11.data() + (size_t) r * (K + 1) * L);
+            std::copy_n(wr.data() + (size_t) r * K, K, w11.data() + (size_t) r * (K + 1));
+        }
+        float *d_e11 = dev(e11), *d_w11 = dev(w11), *d_any = zeros<float>((size_t) R * L);
+        latent_combine(d_e11, d_w11, R, K + 1, L, d_nm, eps, d_any, nullptr);
+        expect(host(d_any, lc.size()) == lc_got, "latent_combine: ten slots of 768 are bitwise the general kernel's");
+        for (const int n : {1, 4}) {   // the last rows alone
+            const size_t from = R - n;
+            const auto run = [&] { latent_combine(d_e + from * K * L, d_wr + from * K, n, K, L, d_nm, eps, d_any, nullptr); };
+            run();
+            expect(host(d_any, (size_t) n * L) == std::vector<float>(lc_got.begin() + from * L, lc_got.end()),
+                   "latent_combine: a window's rows are bitwise the call's");
+            std::printf("bench latent_combine 10 slots of 768, %d rows: %.2f us\n", n, time_us(run, 200));
+        }
+        for (void* p : {(void*) d_e11, (void*) d_w11, (void*) d_any}) cudaFree(p);
+    }
 
     // mtp_concat
     auto he = rnd((size_t) R * W, -1, 1, 11), hh = rnd((size_t) R * W, -3, 3, 12);
@@ -263,6 +285,40 @@ void test_residual() {
 }
 
 // ---- 2. the DeltaProduct --------------------------------------------------------------------------------------------
+// A scan whose final state goes over the one it started from: the bits of the scan that writes it beside, for one row and
+// for all, alone and as a batch window's segments (one of one row in place, one of the other rows beside).
+void test_gdp_in_place(const float* conv, const float* ab, int64_t ld_ab, const std::vector<float>& S0, int R, const GdpShape& s) {
+    const size_t no = (size_t) R * s.heads * kGdpV, row_o = (size_t) s.heads * kGdpV, ns = S0.size();
+    float *start = dev(S0), *beside = zeros<float>(ns), *o_beside = zeros<float>(no), *o_in = zeros<float>(no);
+    for (const int n : {1, R}) {
+        float* in = dev(S0);
+        gdp_scan(conv, ab, ld_ab, start, beside, n, s, o_beside, nullptr);
+        gdp_scan(conv, ab, ld_ab, in, in, n, s, o_in, nullptr);
+        expect(host(in, ns) == host(beside, ns) && host(o_in, (size_t) n * row_o) == host(o_beside, (size_t) n * row_o),
+               n == 1 ? "gdp_scan of one row in place" : "gdp_scan of every row in place");
+        expect(host(start, ns) == S0 && host(in, ns) != S0, "gdp_scan in place moves its own state only");
+        cudaFree(in);
+    }
+    // two sessions' segments from the same state: one of row 0 in place, one of the rows after it
+    float *one = zeros<float>(ns), *rest = zeros<float>(ns), *in = dev(S0), *kept = dev(S0), *win = zeros<float>(ns);
+    const float *conv1 = conv + s.conv_cols(), *ab1 = ab + ld_ab;
+    gdp_scan(conv, ab, ld_ab, start, one, 1, s, o_beside, nullptr);
+    gdp_scan(conv1, ab1, ld_ab, start, rest, R - 1, s, o_beside + row_o, nullptr);
+    GdpSeg sg[2];
+    sg[0].rec_conv = const_cast<float*>(conv), sg[0].rec_ab = const_cast<float*>(ab), sg[0].state = in, sg[0].state_win = in;
+    sg[0].row0 = 0, sg[0].rows = 1;
+    sg[1].rec_conv = const_cast<float*>(conv1), sg[1].rec_ab = const_cast<float*>(ab1), sg[1].state = kept, sg[1].state_win = win;
+    sg[1].row0 = 1, sg[1].rows = R - 1;
+    GdpSeg* d_sg = dev(std::vector<GdpSeg>(sg, sg + 2));
+    gdp_scan_segs(ld_ab, s, o_in, d_sg, 2, GdpOff{}, nullptr);
+    expect(host(in, ns) == host(one, ns) && host(win, ns) == host(rest, ns) && host(kept, ns) == S0 &&
+               host(o_in, no) == host(o_beside, no),
+           "gdp_scan_segs: a segment of one row in place beside one that keeps its state");
+    for (void* p : {(void*) start, (void*) beside, (void*) o_beside, (void*) o_in, (void*) one, (void*) rest, (void*) in,
+                    (void*) kept, (void*) win, (void*) d_sg})
+        cudaFree(p);
+}
+
 void test_gdp() {
     GdpShape s;
     s.heads = 4;   // the release's 24 heads are 24 of these; fewer keep the host reference short
@@ -413,6 +469,7 @@ void test_gdp() {
                  d_o1 + (size_t) r * H * kGdpV, nullptr);
     expect(host(d_o1, oref.size()) == out, "gdp_scan row by row is bitwise the call");
     expect(host(d_S1, S.size()) == host(d_S, S.size()), "gdp_scan state row by row is bitwise the call");
+    test_gdp_in_place(d_conv, d_ab, ABW, S0, R, s);
 
     {   // the prompt scan: the inner products of gdp_gram and one reduction a row, the same recurrence (the sums associate differently)
         const int LW = ABW + H * s.rec_n();
