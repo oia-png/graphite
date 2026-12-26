@@ -45,6 +45,8 @@ public:
     std::vector<int32_t> pop_free(size_t n);
     void assign(int64_t b, int32_t page);
     void put_back(const std::vector<int32_t>& pages);
+    /// Block `to`, which holds no page, takes the page of `from`, which holds one and has none after. Returns the page.
+    int32_t hand_over(int64_t from, int64_t to);
 
     /// Blocks in [lo, hi) without a page.
     int64_t missing(int64_t lo, int64_t hi) const;

@@ -8,6 +8,9 @@
 // block for every layer (kvtc_codec.hpp); they give their slot up when the ring needs it. Before a prompt chunk the
 // magnifier brings back the archived blocks the chunk's probe rows chose most (Magnifier).
 //
+// While the model answers the magnifier follows it (follow(), before_window()): every few positions the answer's own rows
+// choose again. The scores, the choice and the reads run beside a decode window; the pages change owner between two windows.
+//
 // With the codec a finished conversation stays on disk as a part (PartStore); each new conversation begins after a
 // zone of up to zone_max() cells, its positions shifted by the zone (the model's session translates), which the
 // magnifier fills with the parts' blocks its prompt wants, their keys turned to the zone's positions.
@@ -43,6 +46,7 @@ struct Config {
     bool parts = true;             ///< --kv-archive-memory: room in the ring for a zone of earlier conversations (needs a codec)
     int64_t memory_cells = 0;      ///< --memory: cells past the window kept coded on the card (0: off; needs a codec)
     bool exact = false;            ///< --kv-archive-exact: with a codec, exact records beside its own (blocks come back exact)
+    int64_t follow_every = 0;      ///< --kv-magnifier-follow: the answer's rows choose every N positions (0: prompts only)
 };
 
 /// What a model registers per layer (its hooks as data).
@@ -71,6 +75,46 @@ using ScoreKeys = std::function<bool(const __half* keys, int64_t n, float* score
 /// Waits until no queued work reads the slots about to move. It must not wait for the whole device: a stream may be
 /// waiting for the host.
 using Drain = std::function<bool(std::string&)>;
+
+/// Where a layer's decode windows keep the queries of their rows (kernels/kv_votes.hpp, kv_rows_keep; device, at one
+/// address as long as the layer lives), or null.
+struct AnswerRows {
+    float* q = nullptr;       ///< [rows][row_dim]: position p's at p % rows
+    int32_t* pos = nullptr;   ///< the positions
+    int rows = 0;
+};
+
+/// The magnifier following an answer: the sizes of a model's selection.
+struct FollowSpec {
+    int64_t row_dim = 0;      ///< floats of a row's query
+    int64_t cap = 0;          ///< cells a row's selection has room for
+    int64_t best_cells = 0;   ///< cells of a row's best archived blocks at most (0: the common vote alone)
+};
+/// The scoring of one layer for a choice.
+struct FollowAsk {
+    int layer = -1;   ///< the tier layer
+    int index = 0;    ///< its place in this choice (0: the first)
+    const __half* keys = nullptr;
+    int key_dim = 0;
+    const float* q = nullptr;                        ///< device [rows][row_dim]: the queries of positions [first, first + rows)
+    int64_t first = 0, rows = 0, archived = 0;       ///< blocks [0, archived) are in the archive
+    int32_t *ids = nullptr, *best = nullptr;         ///< page-locked [rows][cap], [rows][best_cells]
+    int32_t *width = nullptr, *n_kv = nullptr;       ///< page-locked [rows]
+    void* stream = nullptr;
+};
+/// Queues on the ask's stream the selection of every row over all blocks, archived ones included, into `ids` and the rows'
+/// best archived cells into `best`, both ascending a row, and fills `width` and `n_kv` (count_votes) at once. It waits
+/// for nothing and allocates nothing. Returns the best cells a row (0: none), -1 with an error.
+using FollowScore = std::function<int64_t(const FollowAsk&, std::string&)>;
+
+/// The decode window about to run.
+struct NextWindow {
+    int64_t lo = 0, hi = 0;    ///< its positions; `lo`: the end of what was accepted
+    bool keeps_rows = false;   ///< its rows' queries go to answer_rows()
+    bool reading = false;      ///< it reads tokens of a prompt
+    /// Orders a stream behind the queued work that writes the block keys of the accepted positions.
+    std::function<bool(void* stream, std::string&)> settle;
+};
 
 class Tiers {
 public:
@@ -121,6 +165,16 @@ public:
     /// Blocks [0, archived()) are in the archive.
     int64_t archived() const;
 
+    /// Before the first add_layer(): the model's scoring for the magnifier following its answers (Config::follow_every).
+    void follow(const FollowSpec& spec, FollowScore score);
+    bool following() const;
+    AnswerRows answer_rows(int layer) const;
+    /// Between two decode windows, the last one ended and the next not launched: a choice under way lands or a new one is
+    /// asked for, by the positions alone (FollowRule). Before every window, whatever it does.
+    bool before_window(const std::vector<int>& layers, const NextWindow& w, std::string& err);
+    /// Every layer's ring and table agree (tests).
+    bool consistent() const;
+
     /// The prompt path of a layer that reads packed blocks (LayerSpec::prompt_packed), after the selection of a group of
     /// a chunk's rows (ids [rows][cap], steps [rows][step_stride] on the card): the packed blocks the rows chose are
     /// decoded into the layer's reserved slots as the magnifier restores a block, and their entries point there until
@@ -153,6 +207,8 @@ public:
     /// The magnifier of a prompt chunk [p0, p0 + T) of a read [pos0, end): what to choose now (the zone and the own
     /// archive), by core's schedule.
     ProbeSchedule::Due probe_due(int layer, int64_t pos0, int64_t end, int64_t p0, int64_t T);
+    /// The read that follows goes on with the model's own reply (true) or is what a user or a tool says.
+    void read_goes_on(bool on);
     /// The own archive's choice from the probe rows' selections (count_votes's arguments): the hottest archived blocks
     /// come back exact in place of the least wanted ones. The caller's stream must be idle. `log` writes the chunk's
     /// line (with the caller's probe time). `best` (or null): the rows' few best archived cells, `best_cells` a row

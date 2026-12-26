@@ -915,10 +915,14 @@ void order_tool_results(Json& messages) {
     }
 }
 
-// system messages after the first as user messages (_late_system_to_user): the templates take system only first
+// system messages after the first as user messages (_late_system_to_user): the templates take system only first. Marked
+// _system until render_messages: recall asks nothing for them
 void late_system_to_user(Json& messages) {
     for (size_t i = 1; i < messages.size(); ++i)
-        if (messages.items()[i].get_string("role") == "system") messages.items()[i]["role"] = "user";
+        if (Json& m = messages.items()[i]; m.get_string("role") == "system") {
+            m["role"] = "user";
+            m["_system"] = true;
+        }
 }
 
 // Claude Code's per-request billing stamp pinned to f's (pin_billing_stamp): its cch= and the cc_version's 4th part
@@ -1503,6 +1507,7 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
         if (cfg.engine_args[i] == "--max-context") configured_ctx_ = std::atoll(cfg.engine_args[i + 1].c_str());
         else if (cfg.engine_args[i] == "--kv-window") window_ = std::atoll(cfg.engine_args[i + 1].c_str());
     if (mistral5_ || (configured_ctx_ > 0 && window_ >= configured_ctx_)) window_ = 0;   // nothing of the past is hidden from the model
+    if (!cfg_.recall_dir.empty() && !recall_.load(cfg_.recall_dir, err)) return false;
     images_ = std::find(cfg.engine_args.begin(), cfg.engine_args.end(), "--vision") != cfg.engine_args.end();
     {   // the model's line (serve/server.py model_line): its engine words and sampling defaults
         std::string line = "[server] " + cfg_.alias + " ";
@@ -2240,15 +2245,19 @@ bool Front::render(const Json& body, std::string& prompt, std::string& err, Json
 
 bool Front::render_messages(const Json& messages_in, const Json& tools, Json kwargs, std::string& prompt, std::string& err, Json* tools_out,
                             Json* kwargs_out, std::vector<std::pair<size_t, size_t>>* plain, int64_t* hold) {
-    // a conversation longer than the attention window: the pages the user's words ask for, read again in front of them
+    // what the user's words ask for, written in front of them: passages of the library, and of a conversation longer
+    // than the attention window the pages read again
     Json recalled;
     std::string pages;
     const auto place_pages = [&] {   // where they stand in the prompt (a template may have rewritten them: nowhere)
         const size_t at = hold && !pages.empty() ? prompt.rfind(pages) : std::string::npos;
         if (hold) *hold = at == std::string::npos ? -1 : (int64_t) at;
     };
-    if (window_ > 0 && cfg_.recall_tokens > 0) {
-        recalled = messages_in;
+    const bool recalls = (window_ > 0 || recall_.has_library()) && cfg_.recall_tokens > 0;
+    const bool marked = messages_in.is_array() && std::any_of(messages_in.items().begin(), messages_in.items().end(),
+                                                             [](const Json& m) { return m.contains("_system"); });
+    if (recalls || marked) recalled = messages_in;
+    if (recalls) {
         const auto count = [&](std::string_view s) {
             std::vector<int32_t> ids;
             std::string e;
@@ -2257,12 +2266,13 @@ bool Front::render_messages(const Json& messages_in, const Json& tools, Json kwa
         const double t0 = now_f();
         const int64_t n = recall_.apply(recalled, window_, cfg_.recall_tokens, count, &pages);
         if (n > 0) {
-            std::printf("[server] recall: %lld tokens of earlier pages read again (%.0f ms)\n", (long long) n, (now_f() - t0) * 1e3);
+            std::printf("[server] recall: %lld tokens of %s (%.0f ms)\n", (long long) n,
+                        recall_.has_library() ? "passages written" : "earlier pages read again", (now_f() - t0) * 1e3);
             std::fflush(stdout);
-        } else {
-            recalled = Json();
         }
     }
+    if (marked)
+        for (Json& m : recalled.items()) m.erase("_system");
     const Json& messages = recalled.is_array() ? recalled : messages_in;
     // the server's default effort when the request names no effort and no thinking switch (serve/service.py thinking_kwargs)
     if (!cfg_.reasoning_effort.empty() && !kwargs.contains("reasoning_effort") && !kwargs.contains("enable_thinking")) {

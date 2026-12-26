@@ -327,6 +327,15 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
     return next_ == nullptr || next_->commit(n_keep, err, parts);
 }
 
+bool Verifier::order_behind_commit(cudaStream_t s, std::string& err) {
+    if (!commit_flush(err)) return false;
+    if (commit_pending_ && cudaStreamWaitEvent(s, commit_done_, 0) != cudaSuccess) {
+        err = std::string("verify: a stream behind the commit: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
+}
+
 bool Verifier::wait_commit(std::string& err) {
     if (!commit_flush(err)) return false;
     if (commit_pending_ || lz_pending_) {

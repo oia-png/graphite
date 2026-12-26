@@ -57,16 +57,16 @@ bool read_group_fits(int64_t chunk, int64_t group);
 bool rewind_window(SessionState& s, int64_t lo, int64_t hi, const kv_tiers::Drain& drain, std::string& err);
 /// Where a decode window keeps its rows' indexer queries (kernels/kv_votes.hpp, kv_rows_keep), or null: with
 /// --kv-magnifier-follow N the magnifier chooses again every N answered positions, from the queries the answer itself made.
-struct AnswerRows {
-    float* q = nullptr;
-    int32_t* pos = nullptr;
-    int rows = 0;
-};
-AnswerRows answer_rows(int tier_layer);
-/// A decode window ending at `hi` (kv_tiers::Tiers::ensure), and the magnifier following the answer when it is due.
+kv_tiers::AnswerRows answer_rows(int tier_layer);
+bool following();
+/// Between two decode windows: the magnifier following the answer (kv_tiers::Tiers::before_window).
+bool before_window(SessionState& s, const kv_tiers::NextWindow& w, std::string& err);
+/// A decode window ending at `hi` (kv_tiers::Tiers::ensure).
 bool ensure(SessionState& s, int64_t hi, const kv_tiers::Drain& drain, std::string& err);
 
 int64_t zone_max();
+/// The read that follows goes on with the model's own reply: it is no new turn for the magnifier.
+void read_goes_on(bool on);
 /// The engine's normal exit: the run's live archive files go (kv_tiers::Tiers::close).
 void close();
 void enable_parts();

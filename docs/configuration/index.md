@@ -31,7 +31,7 @@ A config file is one JSON object. Outside a quoted string, `//` starts a comment
   `engine` block, which sets it for every model whose entry does not set its own; `entry only` is a model entry only.
 - **Flash-Next** in the rows below names the `qwen4exp` engine, which also runs Qwen4-35B-A3B: a row for Flash-Next applies to both unless it names a value for one.
 - Keys are flag names without dashes. Switches are `true`. A repeatable option (`allowed-host`, `cors-origin`, `image-url-host`,
-  `image-dir`) takes a list. `model` paths are relative to the file.
+  `image-dir`) takes a list. `model` and `recall-dir` paths are relative to the file.
 - Numbers are strict. An integer flag or config value takes a whole number only: `8k`, `1e9`, `0x10` and `32768.0` are refused
   with `--X needs an integer within range`. A real-valued flag refuses `nan` and `inf`.
 - [`basalt_config.schema.json`](basalt_config.schema.json) is the file's JSON Schema: the keys of each block and the type of each
@@ -109,7 +109,8 @@ Command line `--name`; the Where column says which config block takes it.
 | `thinking-loop-tokens` | entry or engine | integer | `256` | End thinking when one token repeats this many times in a row; `0` turns it off. |
 | `thinking-max-codeblocks` | entry or engine | integer | `0` | End thinking once it completes this many fenced code blocks (` ``` `); `0` turns it off (e.g. `6` to `8`). |
 | `answer-room` | entry or engine | `auto` or integer | `auto` | Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking). |
-| `recall-tokens` | entry or engine | integer | `1024` | With `kv-window`: tokens of earlier pages, found by the words of a user message, that are read again in front of it; `0` turns it off. Mistral 5 needs none: its window keeps every row visible. See [recall](../design/recall.md). |
+| `recall-tokens` | entry or engine | integer | `1024` | Tokens of passages, found by the words of a user message, written in front of it: with `kv-window` earlier pages read again, and as many again from `recall-dir`; `0` turns both off. See [recall](../design/recall.md). |
+| `recall-dir` | entry or engine | path | none | A folder of `.txt` and `.md` files, read and indexed at start: every user message gets passages of them, up to `recall-tokens`, each with its file's name. A relative path is beside the config file. See [recall](../design/recall.md#a-library). |
 | `config` | command line | path | none | The config file. Command line only. |
 | `totals-file` | server | path, `none` or `off` | `<config>.totals.json` next to the config; with several models `<config>.totals.<model>.json` (the model's name lowercased, letters, digits and dots) | File that keeps the request and token counts across restarts. `none` or `off`: not kept. With no config file and no `totals-file`, the counts are not kept either. |
 | `totals-reset` | server | switch | off | Start the totals fresh: the current file moves to `.prev.json`. |

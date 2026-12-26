@@ -186,6 +186,7 @@ struct PrefillRequest : PrefillCallbacks {
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
     PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true
     int chunk_rows = 0;                  ///< the original chunk partition of a cooperatively resumed part
+    bool goes_on = false;                ///< these tokens go on with the model's own reply (its thinking was closed): no new turn
     bool beside = false;                 ///< other sessions' decode windows run while this reads (read_beside): the read may
                                          ///< leave them part of the card
     bool between = false;                ///< other sessions' decode windows run between this read's chunks (on the same thread)

@@ -79,7 +79,7 @@ kv-window.help = "K/V archive: keep the newest N cells of each attention layer e
 kv-magnifier-cells.flag = {value = "N", type = "i64", default = 8192, models = ["qwen4exp", "llama", "qwen2", "qwen3"]}
 kv-magnifier-cells.help = "cells per layer the magnifier brings back from the archive (default {default})"
 kv-magnifier-follow.flag = {value = "N", type = "i64", default = 8, models = ["qwen4exp"]}
-kv-magnifier-follow.help = "the magnifier chooses again every N answered tokens, from what the answer itself\nlooks for (default {default}); 0: only prompts choose, which decodes faster"
+kv-magnifier-follow.help = "the magnifier chooses again every N answered tokens, from what the answer itself\nlooks for, while the next tokens are decoded (default {default}); 0: only prompts\nchoose"
 kv-archive-dir.flag = {value = "DIR", type = "string", models = ["qwen4exp", "llama", "qwen2", "qwen3"]}
 kv-archive-dir.help = "the archive's folder: its live records and, with a codec, the parts\n(earlier conversations, searched by later ones); default: the temporary folder"
 kv-archive-codec.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
@@ -700,8 +700,11 @@ answer-room.flag = {value = "auto|N", type = "answer-room", default = "auto", sc
 answer-room.help = "output tokens kept for closing the thinking and the answer: auto (a quarter of the cap, at least 512, at most half) or a whole number of tokens (0 = none); an explicit request budget of 0 opts out"
 answer-room.doc = {type = "`auto` or integer", default = "`auto`", text = "Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking)."}
 recall-tokens.flag = {value = "N", type = "budget", default = 1024, scope = "entry"}
-recall-tokens.help = "with --kv-window, in a conversation longer than the window: up to N tokens of earlier pages the user's words ask for are read again in front of the message (0 = none; not Mistral 5, whose window hides nothing)"
-recall-tokens.doc = {type = "integer", default = "`1024`", text = "With `kv-window`: tokens of earlier pages, found by the words of a user message, that are read again in front of it; `0` turns it off. Mistral 5 needs none: its window keeps every row visible. See [recall](../design/recall.md)."}
+recall-tokens.help = "up to N tokens of passages the user's words ask for go in front of the message: with --kv-window earlier pages of a conversation longer than the window, with --recall-dir also passages of its texts (0 = none)"
+recall-tokens.doc = {type = "integer", default = "`1024`", text = "Tokens of passages, found by the words of a user message, written in front of it: with `kv-window` earlier pages read again, and as many again from `recall-dir`; `0` turns both off. See [recall](../design/recall.md)."}
+recall-dir.flag = {value = "DIR", default = "", scope = "entry", path = true}
+recall-dir.help = "a folder of .txt and .md files indexed at start: every user message gets up to recall-tokens tokens of the passages its words point to, each with its file's name (default: none)"
+recall-dir.doc = {type = "path", default = "none", text = "A folder of `.txt` and `.md` files, read and indexed at start: every user message gets passages of them, up to `recall-tokens`, each with its file's name. A relative path is beside the config file. See [recall](../design/recall.md#a-library)."}
 totals-file.flag = {value = "PATH", default = ""}
 totals-file.help = "file for persistent token counts (default: <config>.totals.json next to the config, and with several models <config>.totals.<model>.json, the name lowercased with spaces dropped; 'none' or 'off' disables)"
 totals-file.doc = {type = "path, `none` or `off`", default = "`<config>.totals.json` next to the config; with several models `<config>.totals.<model>.json` (the model's name lowercased, letters, digits and dots)", text = "File that keeps the request and token counts across restarts. `none` or `off`: not kept. With no config file and no `totals-file`, the counts are not kept either."}

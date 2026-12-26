@@ -104,7 +104,9 @@ int Session::max_window() const { return e_.solo() ? (e_.mtp_on || e_.df_on ? e_
 // fold short prompts (<= kWindowReadMax) into batched decode windows when dflash2 handles the drafter context in
 // decode_kept (mtp/dmtp require slot_read's prefill/begin_request path; solo, turns and --short-read 0 stay on slot_read)
 int Session::prompt_fold_window() const {
-    return !e_.solo() && !e_.turns && e_.o.short_read > 0 && e_.df_on && !e_.mtp_on && e_.batch_spec ? e_.S : 1;
+    // (never while old blocks lie in the K/V archive: the magnifier chooses for a question in slot_read's prompt path)
+    return !e_.solo() && !e_.turns && e_.o.short_read > 0 && e_.df_on && !e_.mtp_on && e_.batch_spec &&
+                   !basalt::core::qsa_tiers::on() ? e_.S : 1;
 }
 int64_t Session::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& Session::batch_shared() { return e_.slot_shared; }
@@ -223,6 +225,7 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r0) {
     // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one
     solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
     if (solo_win_ || r0.pos == 0) clear_drawn();
+    if (Result f = e_.archive_follow(b_, r.pos, r.pos + r.n_tokens, solo_win_, r0.sampling == nullptr); !f.ok()) return f;
     if (solo_win_) return e_.solo_window(*this, r);
     if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
     if (r0.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
@@ -877,6 +880,7 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r0) {
     if (!r0.beside && !e_.commit_settle(err)) return {Status::Error, err};
     if (Result br = begin_if_new(r0.pos); !br.ok()) return br;
     basalt::model::PrefillRequest r = r0;
+    basalt::core::qsa_tiers::read_goes_on(r0.goes_on);
     r.pos += off_;   // the engine's position (the memory zone first)
     std::vector<basalt::model::PrefillImageSpan> spans;   // the pictures' positions shifted with it
     if (off_ != 0 && r0.n_images > 0) {

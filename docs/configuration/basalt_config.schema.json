@@ -107,7 +107,8 @@
     "thinking-max-codeblocks": {"type": ["string", "number"], "description": "End thinking once it completes this many fenced code blocks (` ``` `); `0` turns it off (e.g. `6` to `8`)."},
     "video-max-tokens": {"type": ["string", "number"], "description": "The most image tokens one video takes over all its frames. Video needs `vision` and FFmpeg 6, 7, 8 or 9 on the machine. [running](../running.md#video)"},
     "answer-room": {"type": ["string", "integer"], "description": "Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking)."},
-    "recall-tokens": {"type": ["string", "number"], "description": "With `kv-window`: tokens of earlier pages, found by the words of a user message, that are read again in front of it; `0` turns it off. Mistral 5 needs none: its window keeps every row visible. See [recall](../design/recall.md)."}
+    "recall-tokens": {"type": ["string", "number"], "description": "Tokens of passages, found by the words of a user message, written in front of it: with `kv-window` earlier pages read again, and as many again from `recall-dir`; `0` turns both off. See [recall](../design/recall.md)."},
+    "recall-dir": {"type": ["string", "number"], "description": "A folder of `.txt` and `.md` files, read and indexed at start: every user message gets passages of them, up to `recall-tokens`, each with its file's name. A relative path is beside the config file. See [recall](../design/recall.md#a-library)."}
    }
   },
   "engineFlags": {
@@ -124,7 +125,7 @@
     "serve": {"type": "boolean", "description": "stay resident and take requests on stdin (the server's mode)"},
     "kv-window": {"type": ["string", "number"], "description": "K/V archive: keep the newest N cells of each attention layer exact in VRAM and move older blocks to the archive (docs/design/kv-archive.md); the dense decoders keep them as a far tier coded on the card, Mistral 5 as they are in page-locked RAM (docs/design/far-rows.md; N at least 1024). 0 (default): off"},
     "kv-magnifier-cells": {"type": ["string", "number"], "description": "cells per layer the magnifier brings back from the archive (default {default})"},
-    "kv-magnifier-follow": {"type": ["string", "number"], "description": "the magnifier chooses again every N answered tokens, from what the answer itself looks for (default {default}); 0: only prompts choose, which decodes faster"},
+    "kv-magnifier-follow": {"type": ["string", "number"], "description": "the magnifier chooses again every N answered tokens, from what the answer itself looks for, while the next tokens are decoded (default {default}); 0: only prompts choose"},
     "kv-archive-dir": {"type": ["string", "number"], "description": "the archive's folder: its live records and, with a codec, the parts (earlier conversations, searched by later ones); default: the temporary folder"},
     "kv-archive-codec": {"type": ["string", "number"], "description": "a KVTC calibration: blocks are coded smaller (lossy) and conversations are kept as parts; without it blocks go to disk as they are"},
     "kv-archive-memory": {"type": ["string", "number"], "description": "with a codec: ended conversations stay on disk as parts and each new one starts with a memory zone of their blocks its prompts want (on, default); off keeps the archive for the conversation's own far cells only"},

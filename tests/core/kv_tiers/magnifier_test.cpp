@@ -1,12 +1,14 @@
 // The magnifier of the K/V tiers (magnifier.hpp): heat is the share of probe rows that voted for a block, decayed from
 // probe to probe; the hottest blocks of a range come first, equal heat the newer; a held block keeps its place against
 // a newcomer within the hold margin and loses to a clearly hotter one; votes count a block once a row, skip identity
-// selections and count only the range; the probe schedule chooses the zone and the own archive when they are due.
+// selections and count only the range; the probe schedule chooses the zone and the own archive when they are due. A heat
+// planned beside the one in use leaves that alone and is add()'s, bit for bit.
 #include "basalt/core/kv_tiers/magnifier.hpp"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <random>
 #include <vector>
 
 using namespace basalt::core::kv_tiers;
@@ -72,6 +74,37 @@ void held_margin() {
     CHECK(m.hottest(0, 4, 1, &held)[0] == 1);
 }
 
+void planned_heat() {
+    std::mt19937 rng(11);
+    Magnifier m, twin;
+    m.init(200, 0.7f, 0.1f);
+    twin.init(200, 0.7f, 0.1f);
+    m.reserve_plan();
+    std::vector<int32_t> tally(200), touched;
+    for (int step = 0; step < 300; ++step) {
+        std::vector<int32_t> votes(200, 0);
+        tally.assign(200, 0);
+        touched.clear();
+        for (int i = (int) (rng() % 40); i > 0; --i) {
+            const int32_t b = (int32_t) (rng() % 200);
+            if (tally[(size_t) b] == 0) touched.push_back(b);
+            votes[(size_t) b] = tally[(size_t) b] += 1 + (int32_t) (rng() % 9);
+        }
+        const int64_t rows = (int64_t) (rng() % 17);   // none, now and then: the votes count for nothing
+        const std::vector<float> before = m.heat();
+        m.plan(touched, tally, rows);
+        CHECK(m.heat() == before);
+        twin.add(votes, rows);
+        CHECK(m.planned() == twin.heat());
+        if (rng() % 4 == 0) {   // forgotten: the next plan starts from the heat in use
+            twin = m;
+            continue;
+        }
+        m.take_planned();
+        CHECK(m.heat() == twin.heat());
+    }
+}
+
 void votes() {
     // three rows of a selection of 4 cells, blocks of 4 cells: row 0 names blocks 1 and 5, row 1 is the identity,
     // row 2 names block 5 twice in a run and block 9 (out of the range)
@@ -133,7 +166,21 @@ void schedule() {
     CHECK(t.at(140, 300, 140, 160, 2, true, false).zone);
     CHECK(!t.at(300, 310, 300, 10, 2, true, false).zone);
     CHECK(!t.at(310, 500, 310, 190, 2, true, false).zone);
-    CHECK(!t.at(0, 40, 0, 40, 2, true, false).zone);   // a short read after a rewind keeps it
+    // a new turn's question after an answer chooses, its wrap-up does not; so does one after a rewind, of any length from
+    // kZoneTurn on, and the parts of one read are one turn
+    CHECK(t.at(620, 640, 620, 20, 2, true, false).zone);
+    CHECK(!t.at(640, 645, 640, 5, 2, true, false).zone);
+    CHECK(!t.at(900, 908, 900, 8, 2, true, false).zone);
+    CHECK(t.at(500, 530, 500, 30, 2, true, false).zone);
+    CHECK(!t.at(500, 530, 510, 20, 2, true, false).zone);
+    CHECK(t.at(500, 540, 500, 40, 2, true, false).zone);   // another question on top of the same past
+    CHECK(!t.at(700, 717, 700, 17, 2, true, false, true).zone);   // its thinking closed: the reply goes on
+    CHECK(t.at(800, 830, 800, 30, 2, true, false).zone);
+    CHECK(!t.at(900, 910, 900, 10, 2, true, false).zone);   // a turn read in parts: the first is short, the next one chooses
+    CHECK(t.at(910, 940, 910, 30, 2, true, false).zone);
+    CHECK(!t.at(0, 12, 0, 12, 2, true, false).zone);   // a few tokens after a rewind keep it
+    CHECK(t.at(12, 40, 12, 28, 2, true, false).zone);    // but the turn's next part chooses
+    CHECK(!t.at(40, 80, 40, 40, 2, true, false).zone);
     CHECK(t.at(0, 100, 0, 100, 2, true, false).zone);   // a longer one chooses again
     CHECK(!t.at(0, 120, 0, 120, 2, false, false).own);
     CHECK(t.at(0, 120, 0, 120, 3, true, false).zone);
@@ -144,6 +191,7 @@ int main() {
     heat_and_decay();
     hottest_and_ties();
     held_margin();
+    planned_heat();
     votes();
     row_best();
     schedule();

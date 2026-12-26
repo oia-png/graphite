@@ -447,6 +447,9 @@ public:
     /// Waits for the last commit graph when commit() did not (an event recorded after it, not the whole device);
     /// false with `err` when it failed.  Free when nothing is pending.
     bool wait_commit(std::string& err);
+    /// Orders stream `s` (this device's) behind the last commit graph, which writes the accepted rows' indexer keys,
+    /// without a wait of the host. (The GDN layers a lazy commit still owes hold no keys.)
+    bool order_behind_commit(cudaStream_t s, std::string& err);
     /// The solo windows (run, commit) work on session `s` from here on: a session carved like init's, kept at one
     /// address (its graphs are keyed by it).  Back to init's session: bind_session(&ss).  No copy of any state; a
     /// session's graphs are captured on its first use, or ahead of it by warm_session.

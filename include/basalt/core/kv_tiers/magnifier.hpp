@@ -6,8 +6,8 @@
 // parts add theirs. The hottest blocks are chosen within the magnifier's slots (equal heat: the newer block); a held
 // block may keep its slot against a newcomer within a margin (`hold`).
 //
-// The schedule (when a prompt read probes) is core's too: the memory zone at a conversation's first read, every
-// kZoneEvery tokens read and at a long read's last chunk; the conversation's own archive at a read's first and last
+// The schedule (when a prompt read probes) is core's too: the memory zone at a conversation's first read, at a new turn's
+// (what the last one asked for is not what this one does), every kZoneEvery tokens read and at a long read's last chunk; the conversation's own archive at a read's first and last
 // chunk and every kOwnEvery tokens between.
 #pragma once
 #include <cstdint>
@@ -28,8 +28,16 @@ public:
     /// with its heat times (1 + hold).
     std::vector<int32_t> hottest(int64_t lo, int64_t hi, int64_t keep, const std::vector<uint8_t>* held = nullptr) const;
 
+    /// The heat a probe would leave, worked out beside the heat in use (the magnifier following an answer: follow_choice.hpp):
+    /// add() of the votes tally[b] of the blocks in `touched`, bit for bit. take_planned() makes it the heat in use. Memory
+    /// for it is there after reserve_plan().
+    void reserve_plan() { planned_.assign(heat_.size(), 0.0f); }
+    void plan(const std::vector<int32_t>& touched, const std::vector<int32_t>& tally, int64_t rows);
+    const std::vector<float>& planned() const { return planned_; }
+    void take_planned() { heat_.swap(planned_); }
+
 private:
-    std::vector<float> heat_;
+    std::vector<float> heat_, planned_;
     float decay_ = 0.5f, hold_ = 0.0f;
 };
 
@@ -56,19 +64,23 @@ public:
     static constexpr int64_t kZoneEvery = 16384;   ///< tokens read between two choices of the memory zone
     static constexpr int64_t kOwnEvery = 8192;     ///< tokens read between two choices of the own archive
     static constexpr int64_t kZoneMinRead = 64;    ///< a later read shorter than this keeps the zone it has
+    static constexpr int64_t kZoneTurn = 16;       ///< but not a new turn's of this many tokens or more
 
     struct Due {
         bool zone = false;
         bool own = false;
     };
     /// The chunk [p0, p0 + T) of a read [pos0, end) in conversation `epoch`, with a memory zone and with blocks of the
-    /// conversation's own archived: what is chosen now (the stamps of what is due move).
-    Due at(int64_t pos0, int64_t end, int64_t p0, int64_t T, int64_t epoch, bool has_zone, bool has_own);
+    /// conversation's own archived: what is chosen now (the stamps of what is due move). `goes_on`: the read goes on with
+    /// the model's own reply, so it is no new turn.
+    Due at(int64_t pos0, int64_t end, int64_t p0, int64_t T, int64_t epoch, bool has_zone, bool has_own, bool goes_on = false);
 
 private:
     int64_t zone_at_ = -1, zone_epoch_ = -1;
     bool zone_short_ = false;   // the zone was chosen by a read shorter than kZoneMinRead
     int64_t own_at_ = -1, own_epoch_ = -1;
+    int64_t read_to_ = -1, read_epoch_ = -1;   // where the read under way, or the last one, ends
+    bool turn_ = false;                        // a new turn that has not chosen its zone yet
 };
 
 }  // namespace basalt::core::kv_tiers

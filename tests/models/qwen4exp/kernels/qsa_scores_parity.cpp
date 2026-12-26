@@ -2,7 +2,9 @@
 // the per-block reference kernel and within double-precision error of a CPU reference, at the real indexer geometry (tails
 // with and without cells, windows of 1..8 rows), for the single-sequence and the segment entry points; a row's scores the
 // same in every window width; the selection identical to the reference top-k on continuous, tied and equal scores; then
-// a microbench line per kernel with the keys warm in L2 and flushed from it.
+// a microbench line per kernel with the keys warm in L2 and flushed from it. The answer's own search over the K/V tiers' archive
+// (16 rows of 245,152 blocks) runs every scorer there is: the warp kernel, 3xTF32 and BF16, each within its error bound of
+// the CPU, its selections those of a sort.
 //   qsa_scores_parity [iters]
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
@@ -17,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <random>
 #include <vector>
 
@@ -364,6 +367,140 @@ int main(int argc, char** argv) {
                             (long long) ctx, cold ? "cold" : "warm", us, bytes / 1e6, bytes / us / 1e3);
             }
         }
+    }
+    {   // the answer's own search (core/kv_tiers FollowScore): 16 rows of consecutive positions over an archive of 245,152
+        // blocks. BF16, 3xTF32 and the warp kernel against double precision on the CPU in a sample of the blocks and in every
+        // tail, a row's selection and its best archived blocks against a sort of the same scores, then their times.
+        const int nq = 16, every = 37;
+        const int64_t nb = 245152, mb = nb + 1, cap = k::qsa_selection_width(k::kTopkMaxCells, S_), few = 64;
+        std::vector<float> kh((size_t) (mb * ID)), q((size_t) nq * IQ * ID);
+        for (auto& x : kh) x = nd(rng);
+        for (auto& x : q) x = nd(rng);
+        __half* d_k = dalloc<__half>(kh.size());
+        up(d_k, as_half(kh));
+        up(d_q, q);
+        // the rows' own steps, then those of their best few among the blocks the archive holds (all but the last 2,048)
+        const int64_t arch = nb - 2048;
+        std::vector<int32_t> steps((size_t) (2 * nq * k::kStepCount), 0);
+        const auto step = [&](int at, int64_t n_kv, int64_t n_bid, int64_t width) {
+            int32_t* s = steps.data() + at * k::kStepCount;
+            s[k::kStepPos] = (int32_t) (n_kv - 1);
+            s[k::kStepNKv] = (int32_t) n_kv;
+            s[k::kStepNBid] = (int32_t) n_bid;
+            s[k::kStepWidth] = (int32_t) width;
+        };
+        for (int i = 0; i < nq; ++i) {
+            const int64_t n_kv = nb * R - 14 + i;   // tails of every size, the last one in a block of its own
+            step(i, n_kv, n_kv / R, k::qsa_selection_width(n_kv, S_));
+            step(nq + i, arch * R, arch - 1, few);
+        }
+        int32_t* d_st = dalloc<int32_t>(steps.size());
+        up(d_st, steps);
+        const int32_t* d_few = d_st + nq * k::kStepCount;
+        float* d_s = dalloc<float>((size_t) (nq * mb));
+        int32_t* d_ids = dalloc<int32_t>((size_t) (nq * cap));
+
+        std::vector<int64_t> sample;   // of the blocks
+        for (int64_t b = 0; b < mb; b += b < nb - 8 ? std::min<int64_t>(every, nb - 8 - b) : 1) sample.push_back(b);
+        std::vector<double> want, size;   // of each row's sampled blocks: the score, and the sum of its terms' magnitudes
+        for (int i = 0; i < nq; ++i)
+            for (int64_t b : sample) {
+                const int32_t* s = steps.data() + i * k::kStepCount;
+                const float* key = b == s[k::kStepNBid] ? dead.data() : kh.data() + b * ID;
+                double sc = 0, mag = 0;
+                for (int h = 0; h < IQ; ++h) {
+                    double d = 0;
+                    for (int j = 0; j < ID; ++j) {
+                        const double p = (double) key[j] * q[((size_t) i * IQ + h) * ID + j];
+                        d += p;
+                        mag += std::fabs(p);
+                    }
+                    sc += d > 0 ? d : 0;
+                }
+                if (b == s[k::kStepNBid] && s[k::kStepNKv] % R != 0) sc += 1e9, mag += 1e9;
+                want.push_back(sc);
+                size.push_back(mag);
+            }
+        // the cells a row of scores selects: the highest scores' first, equal ones' lowest index first, in ascending order
+        const auto selection = [&](const float* sc, const int32_t* s) {
+            const int64_t n_kv = s[k::kStepNKv], blocks = (n_kv + R - 1) / R, width = s[k::kStepWidth];
+            std::vector<int32_t> order((size_t) blocks), cells;
+            for (int64_t b = 0; b < blocks; ++b) order[(size_t) b] = (int32_t) b;
+            const int64_t top = std::min(blocks, width + 1);
+            std::partial_sort(order.begin(), order.begin() + top, order.end(),
+                              [sc](int32_t a, int32_t b) { return sc[a] != sc[b] ? sc[a] > sc[b] : a < b; });
+            for (int64_t i = 0; i < top; ++i)
+                for (int64_t c = (int64_t) order[(size_t) i] * R; c < std::min(n_kv, ((int64_t) order[(size_t) i] + 1) * R); ++c)
+                    if ((int64_t) cells.size() < width) cells.push_back((int32_t) c);
+            std::sort(cells.begin(), cells.end());
+            return cells;
+        };
+        using Scorer = std::function<bool(int64_t)>;   // of the blocks launched
+        struct Way { const char* label; double bound, overlap; Scorer score; };
+        const Way ways[] = {
+            {"warp kernel", 1e-5, 1.0, [&](int64_t active) {
+                 k::qsa_block_scores(d_k, (int64_t) ID, d_dead, d_q, d_st, nq, mb, S_, d_s, st, active, false);
+                 return true;
+             }},
+            {"3xTF32", 1e-5, 0.99, [&](int64_t active) {
+                 return k::qsa_block_scores_tc(d_k, (int64_t) ID, d_dead, d_q, d_st, nq, mb, S_, d_s, st, active);
+             }},
+            // both factors rounded to eight significant bits
+            {"BF16", 1.01 / 128, 0.95, [&](int64_t active) {
+                 return k::qsa_block_scores_bf16_ready(S_) &&
+                        k::qsa_block_scores_bf16(d_k, (int64_t) ID, d_dead, d_q, d_st, nq, mb, S_, d_s, st, active);
+             }}};
+        std::vector<std::vector<int32_t>> exact;   // the warp kernel's selections
+        const size_t flush_n = 256u << 20;
+        char* flush = dalloc<char>(flush_n);
+        for (const Way& w : ways) {
+            ck(cudaMemset(d_s, 0, (size_t) (nq * mb) * 4), "z");
+            if (!w.score(mb)) {
+                std::printf("16 rows x %lld blocks, %-11s: not on this card\n", (long long) nb, w.label);
+                continue;
+            }
+            k::qsa_block_topk(d_s, d_st, nq, mb, cap, S_, d_ids, st, mb);
+            ck(cudaStreamSynchronize(st), "sync");
+            const auto sc = down(d_s, (size_t) (nq * mb));
+            const auto ids = down(d_ids, (size_t) (nq * cap));
+            k::qsa_block_topk(d_s, d_few, nq, mb, cap, S_, d_ids, st, arch);
+            ck(cudaStreamSynchronize(st), "sync");
+            const auto best = down(d_ids, (size_t) (nq * cap));
+            double worst = 0;
+            for (int i = 0; i < nq; ++i)
+                for (size_t j = 0; j < sample.size(); ++j) {
+                    if (sample[j] > steps[i * k::kStepCount + k::kStepNBid]) continue;   // past the row's tail
+                    const size_t at = (size_t) i * sample.size() + j;
+                    const double e = std::fabs(sc[(size_t) (i * mb + sample[j])] - want[at]) / std::max(1.0, size[at]);
+                    worst = std::max(worst, std::isfinite(e) ? e : 1e30);
+                }
+            int64_t wrong = 0, common = 0, all = 0;
+            for (int i = 0; i < nq; ++i) {
+                const auto own = selection(sc.data() + i * mb, steps.data() + i * k::kStepCount);
+                const auto top = selection(sc.data() + i * mb, steps.data() + (nq + i) * k::kStepCount);
+                wrong += !std::equal(own.begin(), own.end(), ids.begin() + i * cap);
+                wrong += !std::equal(top.begin(), top.end(), best.begin() + i * cap);
+                if (exact.size() < (size_t) nq) exact.push_back(own);
+                std::vector<int32_t> both;
+                std::set_intersection(own.begin(), own.end(), exact[(size_t) i].begin(), exact[(size_t) i].end(), std::back_inserter(both));
+                common += (int64_t) both.size();
+                all += (int64_t) own.size();
+            }
+            const double share = (double) common / (double) all;
+            const bool ok = worst <= w.bound && wrong == 0 && share >= w.overlap;
+            g_fail += !ok;
+            std::printf("16 rows x %lld blocks, %-11s: worst |d| / sum|k q| %.2e (bound %.2e), %lld of %d selections differ from a sort, "
+                        "%.2f%% of the warp kernel's cells  %s\n", (long long) nb, w.label, worst, w.bound, (long long) wrong, 2 * nq,
+                        100.0 * share, ok ? "ok" : "FAIL");
+            for (int cold = 0; cold < 2; ++cold)
+                std::printf("bench 16 rows x %lld blocks, %-11s keys %-5s: %8.2f us/call\n", (long long) nb, w.label, cold ? "cold" : "warm",
+                            time_us(st, iters, cold ? flush : nullptr, flush_n, [&] { w.score(mb); }));
+        }
+        std::printf("bench 16 rows x %lld blocks, their selections: %8.2f us/call\n", (long long) nb,
+                    time_us(st, iters, nullptr, 0, [&] { k::qsa_block_topk(d_s, d_st, nq, mb, cap, S_, d_ids, st, mb); }));
+        std::printf("bench 16 rows x %lld blocks, their best %lld cells: %8.2f us/call\n", (long long) nb, (long long) few,
+                    time_us(st, iters, nullptr, 0, [&] { k::qsa_block_topk(d_s, d_few, nq, mb, cap, S_, d_ids, st, arch); }));
+        for (void* p : {(void*) d_k, (void*) d_st, (void*) d_s, (void*) d_ids, (void*) flush}) ck(cudaFree(p), "free");
     }
     std::printf("qsa_scores_parity: %s\n", g_fail ? "FAIL" : "OK");
     return g_fail ? 1 : 0;

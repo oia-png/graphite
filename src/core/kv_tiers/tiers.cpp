@@ -1,7 +1,9 @@
 // src/core/kv_tiers/tiers.cpp - see include/basalt/core/kv_tiers/tiers.hpp.
 #include "basalt/core/kv_tiers/tiers.hpp"
+#include "follow.hpp"
 #include "basalt/core/kv_tiers/kvtc_tap.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/kv_votes.hpp"
 #include "basalt/kernels/kvtc.hpp"
@@ -38,6 +40,8 @@ constexpr int64_t kRowTop = 512;               // blocks a probe row picks among
 // the most part blocks a probe brings into the zone (the hottest), in place of the coldest it holds: a few probes
 // converge on the same zone without reading a whole zone from disk at each
 constexpr int64_t kZoneSwapMax = 1024;
+constexpr int64_t kFollowBlocks = 2048;        // the most blocks a layer's choice brings back while the model answers
+constexpr uint64_t kFollowCoded = 8ull << 20;  // and its room for records where only the codec's are kept
 
 int seek(std::FILE* f, int64_t at) {
 #ifdef _WIN32
@@ -52,6 +56,7 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
 }
 
 struct Layer {
+    int id = -1;                       // its number in Tiers' calls
     int index = 0;                     // its place among the layers (the codec's layer order)
     basalt::kernels::KvPages pages;
     int64_t blocks = 0;
@@ -167,6 +172,16 @@ struct Tiers::State {
     kvtc::Tap tap;
     bool tapping = false;
     int64_t tap_saved = 0;   // positions in the moments file last written
+    // the magnifier following the answer (follow.hpp): from a choice's ask to its landing nothing else changes the rings,
+    // the tables, the heat, the archive's bounds or its files
+    int64_t follow_every = 0;
+    std::unique_ptr<Follow> follow;   // null: only prompts choose
+    FollowRule rule;
+    std::vector<Layer*> followed;     // the layers of the choice under way
+    bool landing = false;
+    bool goes_on = false;             // the read under way goes on with the model's own reply (read_goes_on)
+    double ask_ms = 0;
+    int64_t unread = 0;               // blocks this conversation's choices could not read back
 
     ~State();
     void close_live();
@@ -207,7 +222,30 @@ struct Tiers::State {
     uint64_t vote_bytes(const Layer& L) const { return (uint64_t) (L.blocks + basalt::kernels::kVoteSums) * 4; }
     bool clear_votes(std::string& err);
     bool refocus(const std::vector<Layer*>& Ls, const Drain& drain, std::string& err);
+    bool nothing_asked(std::string& err) const;
+    void drop_choice() {
+        if (follow != nullptr) follow->drop();
+    }
+    void end_follow();
+    bool ask(const std::vector<Layer*>& Ls, const NextWindow& w, int64_t rows, std::string& err);
+    bool land(std::string& err);
+    bool land_layer(Layer& L, Follow::Result& r, std::string& err);
+    bool landed_right(std::string& err);
 };
+
+// what a choice under way reads may change only at its landing: a caller that forgot to land or drop it is told, instead
+// of pages with other blocks' cells
+bool Tiers::State::nothing_asked(std::string& err) const {
+    if (follow == nullptr || landing || !follow->busy()) return true;
+    err = "K/V archive: internal error: the slots move while the magnifier's choice is under way";
+    return false;
+}
+
+void Tiers::State::end_follow() {
+    // a card that did not finish its work ends the process: no call that waits for it, and no thread that does
+    if (follow != nullptr && basalt::core::gpu_left_running()) (void) follow.release();
+    follow.reset();
+}
 
 // the run's live files closed and removed (its records of the conversation in progress; parts stay)
 void Tiers::State::close_live() {
@@ -222,6 +260,7 @@ void Tiers::State::close_live() {
 }
 
 Tiers::State::~State() {
+    end_follow();
     close_live();
     cudaFree(d_pool);
     for (auto& L : layers)
@@ -275,6 +314,7 @@ bool Tiers::State::staging(uint64_t rec, int64_t blocks, std::string& err) {
 bool Tiers::State::upload(Layer& L, std::string& err) {
     L.table.sync(L.ring, pview());
     if (!L.table.changed()) return true;
+    if (!nothing_asked(err)) return false;
     const int64_t lo = L.table.changed_lo(), n = L.table.changed_hi() - lo + 1;
     if (stream == nullptr || h_cap < n) {
         err = "K/V archive: its buffers are missing";
@@ -322,7 +362,10 @@ bool Tiers::State::write_exact(Layer& L, int64_t b0, int64_t b1, std::string& er
         err = std::string("K/V archive: copying slots to the host failed: ") + cudaGetErrorString(e);
         return false;
     }
-    std::fflush(L.f);
+    if (std::fflush(L.f) != 0) {   // (the records are also read through a descriptor of their own: follow.cpp)
+        err = "K/V archive: writing " + L.path + " failed";
+        return false;
+    }
     return true;
 }
 
@@ -332,6 +375,7 @@ void Tiers::State::drop_exact(const std::string& why) {
     basalt::log::warn("basalt", "%s: the exact copies are given up, archived blocks come back from the KVTC records",
                       why.c_str());
     exact_beside = false;
+    if (follow != nullptr) follow->forget_files();
     for (Layer* L : order) {
         if (L->f) std::fclose(L->f);
         L->f = nullptr;
@@ -421,7 +465,7 @@ void Tiers::State::drop_packed_from(int64_t b0) {
 bool Tiers::State::show_packed(bool on, const Drain& drain, std::string& err) {
     on = on && d_pool != nullptr && readers;
     if (on == shown) return true;
-    if (!drain(err)) return false;
+    if (!nothing_asked(err) || !drain(err)) return false;
     shown = on;
     for (Layer* L : order) {
         for (int64_t s = 0; s < packed.slots(); ++s)
@@ -437,6 +481,7 @@ bool Tiers::State::show_packed(bool on, const Drain& drain, std::string& err) {
 bool Tiers::State::archive_to(int64_t b1, std::string& err) {
     const int64_t b0 = arch_hi;
     if (b1 <= b0) return true;
+    if (!nothing_asked(err)) return false;
     const int64_t c0 = std::max(b0, std::min(disk_hi, b1));   // [b0, c0) are in the archive
     for (Layer* L : order)
         for (int64_t b = b0; b < b1; ++b)
@@ -479,7 +524,10 @@ bool Tiers::State::archive_to(int64_t b1, std::string& err) {
                 return false;
             }
         }
-        std::fflush(cf);
+        if (std::fflush(cf) != 0) {
+            err = "K/V archive: writing " + cpath + " failed";
+            return false;
+        }
     }
     written += b1 - c0;
     disk_hi = std::max(disk_hi, b1);
@@ -570,6 +618,7 @@ bool Tiers::State::place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo
     for (Layer* L : Ls) {
         const int64_t need = L->ring.missing(b_lo, b_hi);
         if (need == 0) continue;
+        if (!nothing_asked(err)) return false;
         if (L->ring.free_pages() < need) {
             const std::vector<int32_t> cand = clean_candidates(*L, nullptr, need - L->ring.free_pages());
             for (int32_t b : cand) L->ring.give_up(b);
@@ -651,6 +700,7 @@ bool Tiers::State::keep_part(int64_t first, int64_t end_b, int64_t& id, std::str
         why = "reading the block keys from the card failed";
         return false;
     }
+    if (follow != nullptr) follow->forget_files();
     std::fclose(cf);
     cf = nullptr;
     ok = store.keep(first, end_b, keys, id, why);
@@ -761,10 +811,227 @@ bool Tiers::State::refocus(const std::vector<Layer*>& Ls, const Drain& drain, st
     return clear_votes(err);
 }
 
+// The next choice, asked of the rows before the window about to run.
+bool Tiers::State::ask(const std::vector<Layer*>& Ls, const NextWindow& w, int64_t rows, std::string& err) {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<Follow::Source> src;
+    followed.clear();
+    for (Layer* L : Ls) {
+        if (follow->rows(L->id).q == nullptr) continue;
+        const bool from_code = L->f == nullptr;   // as read_blocks()
+        Follow::Source s;
+        s.id = L->id;
+        s.ring = &L->ring;
+        s.heat = &L->heat;
+        s.keys = L->keys;
+        s.key_dim = L->key_dim;
+        s.path = from_code ? cpath : L->path;
+        s.rec = from_code ? (uint64_t) codec.record_bytes() : L->pages.rec;
+        s.first_block = from_code ? zone : 0;
+        src.push_back(std::move(s));
+        followed.push_back(L);
+    }
+    const bool ok = follow->ask(src, w.lo, rows, zone, arch_hi, magnifier, w.settle, err);
+    ask_ms = ms_since(t0);
+    return ok;
+}
+
+// One layer's part of a landing: pages go from the blocks nobody wants to the chosen ones, whose records and table entries
+// are queued on the tiers' stream (the codec's records are decoded at once).
+bool Tiers::State::land_layer(Layer& L, Follow::Result& r, std::string& err) {
+    if (!upload(L, err)) return false;   // (what changed before this landing: the entries below are all that is new)
+    L.heat.take_planned();
+    const std::vector<int32_t>&in = r.choice.in, &out = r.choice.out;
+    int64_t n = 0;
+    const auto changed = [&](int32_t b) {
+        L.table.refresh(b, L.ring, pview());
+        r.pairs[2 * n] = b;
+        r.pairs[2 * n + 1] = L.table.entry(b);
+        ++n;
+    };
+    size_t given = 0;
+    for (size_t i = 0; i < in.size(); ++i) {
+        r.slots[i] = -1;
+        if (r.lost[i]) continue;   // it stays hidden
+        if (L.ring.free_pages() > 0) {
+            r.slots[i] = L.ring.take(in[i]);
+        } else {
+            const int32_t from = out[given++];
+            r.slots[i] = L.ring.hand_over(from, in[i]);
+            changed(from);
+        }
+        changed(in[i]);
+    }
+    if (n == 0) return true;
+    if (L.f == nullptr) {
+        std::vector<int32_t> blocks, slots;
+        const size_t rec = (size_t) r.rec, batch = (size_t) kvtc::Codec::kBatch;
+        for (size_t i = 0, m = 0; i < in.size(); ++i) {   // the readable ones moved down in turn
+            if (r.slots[i] < 0) continue;
+            if (m != i) std::copy_n(r.records + i * rec, rec, r.records + m * rec);
+            blocks.push_back(in[i]);
+            slots.push_back(r.slots[i]);
+            ++m;
+        }
+        for (size_t at = 0; at < blocks.size(); at += batch)
+            if (!codec.decompress(pools_of(0), pools_of(1), L.index, blocks.data() + at, slots.data() + at,
+                                  (int64_t) std::min(batch, blocks.size() - at), L.cos_tab, L.sin_tab, r.records + at * rec,
+                                  stream, err))
+                return false;
+    } else {
+        if (cudaMemcpyAsync(d_buf, r.records, in.size() * (size_t) r.rec, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaMemcpyAsync(d_phys, r.slots, in.size() * 4, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            err = std::string("magnifier: copying records to the card failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        basalt::kernels::kv_pages_scatter(L.pages, d_phys, (int64_t) in.size(), d_buf, stream);
+    }
+    if (cudaMemcpyAsync(follow->device_pairs(), r.pairs, (size_t) n * 8, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        err = std::string("magnifier: the block table could not be written: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    basalt::kernels::kv_table_set(L.table.device(), follow->device_pairs(), n, stream);
+    return true;
+}
+
+// The choice under way lands, between two windows: one wait for all layers.
+bool Tiers::State::land(std::string& err) {
+    const auto t0 = std::chrono::steady_clock::now();
+    double late = 0;
+    if (!follow->wait(late, err)) return false;
+    landing = true;
+    struct Over {
+        bool& landing;
+        ~Over() { landing = false; }
+    } over{landing};
+    bool ok = true;
+    if (!follow->busy()) return true;   // the choice failed on the host: nothing in use changed
+    for (size_t i = 0; ok && i < followed.size(); ++i) ok = land_layer(*followed[i], follow->result(i), err);
+    cudaError_t e = cudaStreamSynchronize(stream);
+    if (const cudaError_t launch = cudaGetLastError(); e == cudaSuccess) e = launch;   // a launch that never reached the stream
+    if (ok && e == cudaSuccess) {
+        for (Layer* L : followed) {
+            L->ring.mark_clean();
+            L->table.mark_uploaded();
+        }
+        static const bool check = basalt::core::exp_flag("kv_follow_check", 0) != 0;
+        ok = !check || landed_right(err);
+    }
+    if (!ok || e != cudaSuccess) {
+        if (err.empty()) err = std::string("magnifier: the chosen blocks could not land: ") + cudaGetErrorString(e);
+        for (size_t i = 0; i < followed.size(); ++i)   // nothing sure in their pages; the next upload hides them
+            for (int32_t b : follow->result(i).choice.in) followed[i]->ring.give_up(b);
+        follow->done();
+        return false;
+    }
+    int64_t back = 0, most = 0, left = 0, lost = 0;
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < followed.size(); ++i) {
+        const Follow::Result& r = follow->result(i);
+        const int64_t n = (int64_t) r.choice.in.size(), bad = std::count(r.lost.begin(), r.lost.end(), uint8_t{1});
+        back += n - bad;
+        most = std::max(most, n - bad);
+        left += r.choice.left;
+        lost += bad;
+        bytes += (uint64_t) (n - bad) * r.rec;
+        followed[i]->loaded += n - bad;
+    }
+    if (lost > 0 && unread == 0)
+        basalt::log::warn("basalt", "magnifier: %lld archived blocks cannot be read back: they stay hidden", (long long) lost);
+    unread += lost;
+    const Follow::Spent& t = follow->spent();
+    const double landed_ms = ms_since(t0);
+    basalt::log::info("basalt", "magnifier: followed the answer to %lld (%lld rows a layer) in %.1f ms: late %.1f ms, asked in "
+                      "%.1f ms, the scores after %.1f, ready after %.1f, choosing %.1f; %lld blocks back (%.1f MB, %lld a layer "
+                      "at most), %lld left out", (long long) follow->asked_at(), (long long) follow->asked_rows(),
+                      ask_ms + landed_ms, late, ask_ms, t.scored, t.ready, t.choosing, (long long) back, (double) bytes / 1e6,
+                      (long long) most, (long long) left);
+    follow->done();
+    return true;
+}
+
+// --exp kv_follow_check=1: after a landing the card's tables are the host's, and the pages of the blocks that came back hold
+// their records.
+bool Tiers::State::landed_right(std::string& err) {
+    std::vector<int32_t> table;
+    for (size_t i = 0; i < followed.size(); ++i) {
+        const Layer& L = *followed[i];
+        const Follow::Result& r = follow->result(i);
+        table.resize((size_t) L.table.blocks());
+        const size_t n = r.choice.in.size(), bytes = n * (size_t) r.rec;
+        bool ok = cudaMemcpyAsync(table.data(), L.table.device(), table.size() * 4, cudaMemcpyDeviceToHost, stream) ==
+                  cudaSuccess;
+        if (n > 0 && L.f != nullptr) {
+            ok = ok && cudaMemcpyAsync(d_phys, r.slots, n * 4, cudaMemcpyHostToDevice, stream) == cudaSuccess;
+            basalt::kernels::kv_pages_gather(L.pages, d_phys, (int64_t) n, d_buf, stream);
+            ok = ok && cudaMemcpyAsync(h_buf, d_buf, bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+        }
+        if (cudaStreamSynchronize(stream) != cudaSuccess || !ok) {
+            err = "magnifier: the check of a landing could not read the card";
+            return false;
+        }
+        for (size_t b = 0; b < table.size(); ++b)
+            if (table[b] != L.table.entry((int64_t) b)) {
+                err = "magnifier: layer " + std::to_string(L.index) + ": the card's entry of block " + std::to_string(b) +
+                      " is " + std::to_string(table[b]) + ", not " + std::to_string(L.table.entry((int64_t) b));
+                return false;
+            }
+        for (size_t k = 0; k < n && L.f != nullptr; ++k)
+            if (r.slots[k] >= 0 && !std::equal(h_buf + k * r.rec, h_buf + (k + 1) * r.rec, r.records + k * r.rec)) {
+                err = "magnifier: layer " + std::to_string(L.index) + ": the page of block " +
+                      std::to_string(r.choice.in[k]) + " does not hold its record";
+                return false;
+            }
+    }
+    return true;
+}
+
 Tiers::Tiers() : s_(std::make_unique<State>()) {}
 Tiers::~Tiers() = default;
 
+void Tiers::follow(const FollowSpec& spec, FollowScore score) {
+    State& a = *s_;
+    if (!on() || a.follow_every <= 0 || a.magnifier <= 0 || a.follow != nullptr || !a.order.empty()) return;
+    if (basalt::core::exp_flag("kv_refocus", 0) != 0) {
+        basalt::log::info("basalt", "magnifier: --exp kv_refocus chooses while the model answers, --kv-magnifier-follow is off");
+        a.follow_every = 0;
+        return;
+    }
+    const int64_t most = std::min((int64_t) basalt::core::exp_flag("kv_follow_fresh", (double) kFollowBlocks), a.magnifier);
+    a.follow = std::make_unique<Follow>(spec, std::move(score), a.page, std::clamp<int64_t>(most, 1, kBatch));
+    a.rule.init(a.follow_every, (int64_t) basalt::core::exp_flag("kv_follow_lag", 1));
+}
+
+bool Tiers::following() const { return s_->follow != nullptr; }
+
+AnswerRows Tiers::answer_rows(int layer) const {
+    return s_->follow != nullptr ? s_->follow->rows(layer) : AnswerRows{};
+}
+
+bool Tiers::before_window(const std::vector<int>& layers, const NextWindow& w, std::string& err) {
+    State& a = *s_;
+    if (a.follow == nullptr) return true;
+    const FollowRule::Step s = a.rule.window(w.lo, w.hi, w.keeps_rows, w.reading, a.follow->busy(), a.arch_hi > a.zone);
+    if (s.drop) a.follow->drop();
+    if (s.land && !a.land(err)) return false;
+    if (s.rows > 0 && !a.ask(a.of(layers), w, s.rows, err)) return false;
+    return !s.land_now || !a.follow->busy() || a.land(err);
+}
+
+bool Tiers::consistent() const {
+    for (const Layer* L : s_->order) {
+        if (!L->ring.consistent()) return false;
+        TierTable t = L->table;
+        for (int64_t b = 0; b < t.blocks(); ++b) {
+            t.refresh(b, L->ring, s_->pview());
+            if (t.entry(b) != L->table.entry(b)) return false;
+        }
+    }
+    return true;
+}
+
 void Tiers::close() {
+    s_->end_follow();
     s_->tap_write(true);
     s_->close_live();
     s_->window = 0;   // off from here on
@@ -779,6 +1046,7 @@ void Tiers::configure(const Config& c) {
     a.codec_path = c.codec == "none" ? std::string() : c.codec;
     a.memory_cells = a.codec_path.empty() ? 0 : std::max<int64_t>(c.memory_cells, 0);
     a.exact_beside = c.exact && !a.codec_path.empty();
+    a.follow_every = std::max<int64_t>(c.follow_every, 0);
     a.union_slots = a.memory_cells > 0 ? kUnionSlots : 0;
     a.zone_cells = c.parts && !a.codec_path.empty() ? kZoneCells : 0;
     a.ring = (a.window + kMarginCells) / a.page + a.magnifier + a.zone_cells / a.page +
@@ -919,6 +1187,7 @@ int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
         a.tapping = true;
     }
     auto L = std::make_unique<Layer>();
+    L->id = (int) a.layers.size();
     L->index = (int) a.order.size();
     for (const auto& [base, pb] : spec.arrays) {
         if (pb % 16 != 0) {
@@ -966,6 +1235,14 @@ int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
             return -1;
         }
     }
+    if (a.follow != nullptr) {
+        L->heat.reserve_plan();
+        const uint64_t records = L->f != nullptr ? (uint64_t) a.follow->most() * L->pages.rec : kFollowCoded;
+        if (!a.follow->add_layer(L->id, spec.blocks, records, err)) {
+            if (L->f != nullptr) std::fclose(L->f);
+            return -1;
+        }
+    }
     a.order.push_back(L.get());
     a.layers.push_back(std::move(L));
     return (int) a.layers.size() - 1;
@@ -975,6 +1252,7 @@ void Tiers::remove_layer(int layer) {
     State& a = *s_;
     Layer* L = a.at(layer);
     if (L == nullptr) return;
+    if (a.follow != nullptr) a.follow->remove_layer(layer);
     a.order.erase(std::remove(a.order.begin(), a.order.end(), L), a.order.end());
     for (size_t i = 0; i < a.order.size(); ++i) a.order[i]->index = (int) i;
     if (L->f) std::fclose(L->f);
@@ -989,6 +1267,8 @@ bool Tiers::prepare(const std::vector<int>& layers, int64_t lo, int64_t hi, cons
     const auto t0 = std::chrono::steady_clock::now();
     const std::vector<Layer*> Ls = a.of(layers);
     if (Ls.empty()) return true;
+    a.drop_choice();
+    a.rule.restart(hi);   // an answer starts after what is read
     a.log_union();
     if (a.coded && (Ls.size() != a.order.size() || (int) a.order.size() != a.codec.layers())) {
         err = "K/V archive: the codec's " + std::to_string(a.codec.layers()) + " layers are not this sequence's " +
@@ -1192,6 +1472,10 @@ bool Tiers::ensure(const std::vector<int>& layers, int64_t hi, const Drain& drai
     const int64_t n_blocks = Ls[0]->blocks, lo = a.end, to = hi + kAheadCells;
     const int64_t b_lo = std::min(lo / a.page, n_blocks), b_hi = std::min((to + a.page - 1) / a.page, n_blocks);
     bool synced = false;
+    if (a.follow != nullptr && a.follow->busy()) {   // it lands first: it chose from the ring as it is
+        if (!drain(err) || !a.land(err)) return false;
+        synced = true;
+    }
     if (!a.place(Ls, lo, b_lo, b_hi, b_lo, drain, synced, err)) return false;
     for (Layer* L : Ls)
         if (!a.upload(*L, err)) return false;
@@ -1208,8 +1492,10 @@ ProbeSchedule::Due Tiers::probe_due(int layer, int64_t pos0, int64_t end, int64_
         L->heat.clear();   // a new conversation: nothing archived
         return {};
     }
-    return L->schedule.at(pos0, end, p0, T, a.epoch, has_zone, has_own);
+    return L->schedule.at(pos0, end, p0, T, a.epoch, has_zone, has_own, a.goes_on);
 }
+
+void Tiers::read_goes_on(bool on) { s_->goes_on = on; }
 
 bool Tiers::magnify(int layer, const int32_t* ids, int64_t rows, int64_t stride, const int32_t* width,
                     const int32_t* n_kv, int64_t p0, int64_t T, double probe_ms, bool log, std::string& err,
@@ -1217,6 +1503,7 @@ bool Tiers::magnify(int layer, const int32_t* ids, int64_t rows, int64_t stride,
     State& a = *s_;
     Layer* L = a.at(layer);
     if (L == nullptr) return true;
+    a.drop_choice();
     const auto t0 = std::chrono::steady_clock::now();
     const int64_t A = std::min(a.arch_hi, L->blocks), zone = a.zone;
     std::vector<int32_t> votes;
@@ -1265,6 +1552,7 @@ void Tiers::enable_parts() {
 bool Tiers::keep_conversation(const std::vector<int>& layers, int64_t cells, const Drain& drain, std::string& err) {
     if (!on()) return true;
     const std::vector<Layer*> Ls = s_->of(layers);
+    s_->drop_choice();
     return Ls.empty() || s_->keep_current(Ls, cells, drain, err);
 }
 
@@ -1274,6 +1562,8 @@ int64_t Tiers::begin_conversation(const std::vector<int>& layers, int64_t cells,
     if (!on()) return 0;
     const std::vector<Layer*> Ls = a.of(layers);
     if (Ls.empty()) return 0;
+    a.drop_choice();
+    a.unread = 0;
     // keeping the old conversation is best effort: when it fails the new one still starts, without that part
     if (!a.keep_current(Ls, cells, drain, err)) return -1;
     a.skip_part = false;   // the new conversation is kept when it ends
@@ -1291,11 +1581,13 @@ int64_t Tiers::begin_conversation(const std::vector<int>& layers, int64_t cells,
         L->zone_half.assign((size_t) (a.zone * a.key_dim), 0);
         if (!a.upload(*L, err)) return -1;
     }
+    a.rule.restart(a.zone * a.page);
     return a.zone * a.page;
 }
 
 bool Tiers::zone_probe(int layer, int64_t R, const ScoreKeys& score, std::string& err) {
     State& a = *s_;
+    a.drop_choice();
     Layer* L = a.at(layer);
     const int64_t nS = (int64_t) a.src_part.size();
     if (L == nullptr || a.zone == 0 || nS == 0) return true;

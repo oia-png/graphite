@@ -744,6 +744,10 @@ private:
     /// A decode window that writes [lo, hi) of slot b (engine positions): a rewind into what the archive holds is
     /// handled as a prompt chunk from lo would be (kv_tiers::Tiers::rewind_window).
     basalt::model::Result archive_rewind(int b, int64_t lo, int64_t hi);
+    /// Before every decode window of slot b, [lo, hi) from the end of what was accepted: the magnifier following the
+    /// answer (kv_tiers::Tiers::before_window). `solo`: a verifier's solo window, whose rows are kept; `reading`: it reads
+    /// tokens of a prompt. No drain: the window before has ended, and the drafter reads its own K/V only.
+    basalt::model::Result archive_follow(int b, int64_t lo, int64_t hi, bool solo, bool reading);
     std::vector<int64_t> slot_off_;
     int64_t cells_cap_ = 0;
     basalt::model::Result slot_kv_back(int b, int64_t positions);

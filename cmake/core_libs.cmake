@@ -165,7 +165,8 @@ target_link_libraries(kvtc_fit PUBLIC Threads::Threads PRIVATE warnings)
 # register their attention layers (kernels: the page copies and the KVTC codec)
 add_library(kv_tiers STATIC src/core/kv_tiers/block_ring.cpp src/core/kv_tiers/tier_table.cpp src/core/kv_tiers/magnifier.cpp
                             src/core/kv_tiers/part_store.cpp src/core/kv_tiers/kvtc_codec.cpp src/core/kv_tiers/kvtc_tap.cpp
-                            src/core/kv_tiers/packed_ring.cpp src/core/kv_tiers/tiers.cpp)
+                            src/core/kv_tiers/packed_ring.cpp src/core/kv_tiers/follow_choice.cpp
+                            src/core/kv_tiers/record_reads.cpp src/core/kv_tiers/follow.cpp src/core/kv_tiers/tiers.cpp)
 target_include_directories(kv_tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(kv_tiers PUBLIC kernels core platform kvtc_fit warnings ${_gpu_runtime_target})
 # the session core: what every model's session answers the same way (a head row's requests)
@@ -353,6 +354,24 @@ if(BUILD_TESTING)
   target_include_directories(kv_tiers_packed_ring_test PRIVATE include)
   target_link_libraries(kv_tiers_packed_ring_test PRIVATE warnings)
   basalt_cpu_test(NAME kv_tiers_packed_ring_test COMMAND kv_tiers_packed_ring_test)
+  # when the magnifier follows an answer: the distance, the lag, windows tried again, rewinds, prompt tokens, the rows
+  # asked (CPU)
+  add_executable(kv_tiers_follow_rule_test tests/core/kv_tiers/follow_rule_test.cpp src/core/kv_tiers/follow_choice.cpp
+                 src/core/kv_tiers/magnifier.cpp src/core/kv_tiers/block_ring.cpp)
+  target_include_directories(kv_tiers_follow_rule_test PRIVATE include)
+  target_link_libraries(kv_tiers_follow_rule_test PRIVATE warnings)
+  basalt_cpu_test(NAME kv_tiers_follow_rule_test COMMAND kv_tiers_follow_rule_test)
+  # what an answer's rows choose against the pieces of a prompt's choice: heat, blocks back, pages taken (CPU)
+  add_executable(kv_tiers_chooser_test tests/core/kv_tiers/chooser_test.cpp src/core/kv_tiers/follow_choice.cpp
+                 src/core/kv_tiers/magnifier.cpp src/core/kv_tiers/block_ring.cpp)
+  target_include_directories(kv_tiers_chooser_test PRIVATE include)
+  target_link_libraries(kv_tiers_chooser_test PRIVATE warnings)
+  basalt_cpu_test(NAME kv_tiers_chooser_test COMMAND kv_tiers_chooser_test)
+  # the reads of a choice beside a decode window: places, readers, short files, second tries, cancel and stop (CPU)
+  add_executable(kv_tiers_record_reads_test tests/core/kv_tiers/record_reads_test.cpp src/core/kv_tiers/record_reads.cpp)
+  target_include_directories(kv_tiers_record_reads_test PRIVATE include)
+  target_link_libraries(kv_tiers_record_reads_test PRIVATE platform warnings Threads::Threads)
+  basalt_cpu_test(NAME kv_tiers_record_reads_test COMMAND kv_tiers_record_reads_test)
   # the KVTC fit's eigen solver: residual, orthonormality and order on random, repeated, rank-deficient and clustered
   # spectra; one and many threads (CPU)
   add_executable(kv_tiers_sym_eigen_test tests/core/kv_tiers/sym_eigen_test.cpp)

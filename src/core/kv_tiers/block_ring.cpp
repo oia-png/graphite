@@ -78,6 +78,14 @@ void BlockRing::put_back(const std::vector<int32_t>& pages) {
     for (int32_t p : pages) push_free(free_, p);
 }
 
+int32_t BlockRing::hand_over(int64_t from, int64_t to) {
+    const int32_t p = page_of_[(size_t) from];
+    page_of_[(size_t) from] = -1;
+    touch(from);
+    assign(to, p);
+    return p;
+}
+
 int64_t BlockRing::missing(int64_t lo, int64_t hi) const {
     int64_t m = 0;
     for (int64_t b = lo; b < hi; ++b) m += page_of_[(size_t) b] < 0;

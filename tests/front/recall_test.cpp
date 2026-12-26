@@ -1,9 +1,13 @@
 // tests/front/recall_test.cpp - pages of a long conversation read again (recall.hpp): what is found, where it is written, and
-// that a later request with the same messages gets the same pages. Host only.
+// that a later request with the same messages gets the same pages; the same of a library of files. Host only.
 #include "basalt/front/recall.hpp"
 
+#include <algorithm>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <vector>
 
 using namespace basalt::front;
 
@@ -40,6 +44,22 @@ Json msg(const char* role, const std::string& text) {
 }
 int64_t count(std::string_view s) { return (int64_t) s.size() / 4; }
 bool has(const std::string& s, const char* what) { return s.find(what) != std::string::npos; }
+void write(const std::filesystem::path& p, const std::string& text) {
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream(p, std::ios::binary) << text;
+}
+// sentences of words of a vocabulary of 1,500, each of which stands at many places but tells a little
+std::string babble(size_t bytes, unsigned& x) {
+    std::string s;
+    for (int k = 0; s.size() < bytes; ++k) {
+        x = x * 1664525u + 1013904223u;
+        const unsigned w = (x >> 8) % 1500;
+        s += 'v';
+        for (unsigned v = w, i = 0; i < 3; ++i, v /= 12) s += (char) ('a' + v % 12);
+        s += k % 11 == 10 ? ". " : " ";
+    }
+    return s;
+}
 std::string joined(const TextIndex& x, const std::vector<std::pair<size_t, size_t>>& found) {
     std::string s;
     for (const auto& [a, b] : found) s += x.text().substr(a, b - a) + "|";
@@ -166,6 +186,174 @@ int main() {
         r.apply(m, window, 1024, count);
         CHECK(m.at(3).get("content")->size() == 2 && has(m.at(3).get("content")->at(1).get_string("text"), "5521"));
     }
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "basalt_recall_test";
+    fs::remove_all(dir);
+    const std::string question = "What is the harbour code for Lindqvist?";
+    {   // a text of one part built whole finds what one that grew finds
+        const std::string one = filler(400, 1) + "The copper ledger is kept by Marta Quill. " + filler(700, 2) +
+                                "Marta Quill lives in the town of Osterby. " + filler(300, 4);
+        const std::string q = "Where does the keeper of the copper ledger live?";
+        TextIndex grown, whole;
+        grown.add(one);
+        whole.build(one + "\n", {{0, (uint32_t) one.size()}});
+        CHECK(grown.text() == whole.text() && grown.words() == whole.words());
+        const std::string got = joined(grown, grown.find(q, grown.text().size(), 1024));
+        CHECK(has(got, "town of Osterby") && got == joined(whole, whole.find(q, whole.text().size(), 1024)));
+        // a passage holds words of one part only, though the next begins right behind it
+        TextIndex parts;
+        parts.build("alpha zinc\ncopper beta\n", {{0, 10}, {11, 11}});
+        const auto found = parts.find("zinc copper", parts.text().size(), 1024);
+        CHECK(found.size() == 2 && joined(parts, found) == "alpha zinc|copper beta|");
+    }
+    {   // a missing folder, an empty one
+        Recall r;
+        std::string err;
+        CHECK(!r.load((dir / "none").string(), err) && has(err, "no such folder"));
+        fs::create_directories(dir / "empty");
+        write(dir / "empty" / "zero.txt", "");
+        Recall::Library l;
+        CHECK(r.load((dir / "empty").string(), err, &l) && l.files == 0 && l.words == 0 && !r.has_library());
+        Json m = Json::array();
+        m.push_back(msg("user", question));
+        const Json was = m;
+        CHECK(r.apply(m, 0, 1024, count) == 0 && m == was && r.library(question, 1024).empty());
+    }
+    write(dir / "books" / "tales" / "harbour.md", "\xEF\xBB\xBF" + filler(300, 50) + note + filler(300, 51));
+    write(dir / "books" / "a.txt", filler(300, 52) + "Lindqvist was born in Osterby. " + filler(10, 53));
+    write(dir / "books" / "skip.json", "Lindqvist zzz. ");
+    {
+        Recall r;
+        std::string err;
+        Recall::Library l;
+        CHECK(r.load((dir / "books").string(), err, &l) && l.files == 2 && l.words > 0 && l.ram > l.bytes);
+        // the first message of a short conversation, without a window: each passage with its file's name
+        Json m = Json::array();
+        m.push_back(msg("system", "You are a helpful assistant."));
+        m.push_back(msg("user", question));
+        std::string droppable = "old";
+        CHECK(r.apply(m, 0, 1024, count, &droppable) > 0 && droppable.empty());
+        const std::string asked = m.at(1).get_string("content");
+        CHECK(asked.rfind("From the library:\n", 0) == 0 && asked.compare(asked.size() - question.size(), question.size(), question) == 0);
+        CHECK(has(asked, "[tales/harbour] ...") && has(asked, "harbour code is 5521") && has(asked, "[a] ...") && !has(asked, "zzz"));
+        CHECK(!has(asked, "\xEF\xBB\xBF") && !has(asked, "earlier in this conversation"));
+        // the next turn: what stood in front of the first message stands there byte for byte
+        m = Json::array();
+        m.push_back(msg("system", "You are a helpful assistant."));
+        m.push_back(msg("user", question));
+        m.push_back(msg("assistant", "5521"));
+        m.push_back(msg("user", "Where was Lindqvist born?"));
+        Json again = m;
+        r.apply(m, 0, 1024, count);
+        CHECK(m.at(1).get_string("content") == asked && has(m.at(3).get_string("content"), "born in Osterby"));
+        Recall other;
+        other.load((dir / "books").string(), err);
+        other.apply(again, 0, 1024, count);
+        CHECK(again == m);
+        Json off = m;
+        CHECK(r.apply(off, 0, 0, count) == 0 && off == m);
+    }
+    {   // both kinds: the library's first and kept, the conversation's behind it and left out next time
+        Recall r;
+        std::string err;
+        r.load((dir / "books").string(), err);
+        const std::string own = "The harbour code of Lindqvist was changed to 9907. ";
+        Json m = Json::array();
+        m.push_back(msg("user", filler(60, 60) + own + filler(1200, 61)));
+        m.push_back(msg("assistant", "OK"));
+        m.push_back(msg("user", question));
+        Json next = m;
+        std::string droppable;
+        r.apply(m, window, 1024, count, &droppable);
+        const std::string got = m.at(2).get_string("content");
+        const size_t lib = got.find("From the library:\n"), second = got.find("From earlier in this conversation:\n");
+        CHECK(lib == 0 && second != std::string::npos && has(got.substr(second), "9907") && has(got.substr(0, second), "5521"));
+        CHECK(!droppable.empty() && got == got.substr(0, second) + droppable + question);
+        next.push_back(msg("assistant", "9907"));
+        next.push_back(msg("user", "Thanks."));
+        r.apply(next, window, 1024, count);
+        CHECK(next.at(2).get_string("content") == got.substr(0, second) + question);
+    }
+    {   // about 20 MB of words that stand at very many places, one needle: the bounded search finds it
+        unsigned x = 7;
+        for (int i = 0; i < 40; ++i) {
+            std::string s = babble(500000, x);
+            if (i == 23) s.insert(s.find(". ", 200000) + 2, "The vault of Quillfeather opens with vaaa vbaa vcaa at midnight. ");
+            write(dir / "big" / ("part" + std::to_string(100 + i) + ".txt"), s);
+        }
+        Recall r;
+        std::string err;
+        Recall::Library l;
+        CHECK(r.load((dir / "big").string(), err, &l) && l.files == 40 && l.bytes > 19000000);
+        std::string q = "Which vault does Quillfeather open at midnight?";
+        CHECK(has(r.library(q, 1024), "[part123] ...") && has(r.library(q, 1024), "vault of Quillfeather"));
+        unsigned y = 99;
+        q += " " + babble(2500, y);   // some 500 words of about 2,000 places each: more than one search walks
+        const std::string got = r.library(q, 1024);
+        CHECK(has(got, "vault of Quillfeather"));
+        CHECK(got == r.library(q, 1024) && got.size() < 20000);
+    }
+    {   // a few notes: a word that stands twice still tells
+        write(dir / "tiny" / "note.txt", "Lindqvist keeps the harbour code in the desk. The harbour code of Lindqvist is 5521. ");
+        Recall r;
+        std::string err;
+        CHECK(r.load((dir / "tiny").string(), err) && has(r.library(question, 1024), "is 5521"));
+    }
+    {   // files that are no UTF-8 text, and a name that has no UTF-8 form, are left out
+        write(dir / "enc" / "good.txt", "Lindqvist \xD0\xBA\xD0\xBE\xD0\xB4 5521. ");
+        write(dir / "enc" / "wide.txt", std::string("\xFF\xFEL\0i\0n\0", 8));
+        write(dir / "enc" / "bare.txt", std::string("L\0i\0n\0", 6));
+        write(dir / "enc" / "ansi.txt", "\xCF\xEE\xF0\xF2 \xEA\xEE\xE4 5521. ");
+#ifdef _WIN32
+        write(dir / "enc" / fs::path(L"cut\xD83D.txt"), "zinc. ");
+#endif
+        Recall r;
+        std::string err;
+        Recall::Library l;
+        CHECK(r.load((dir / "enc").string(), err, &l) && l.files == 1 && has(r.library("Lindqvist?", 256), "[good] ..."));
+    }
+    {   // what no person wrote gets no passages, and a tool result as text does not take the question's pages from it
+        Recall r;
+        std::string err;
+        r.load((dir / "books").string(), err);
+        Json m = Json::array();
+        m.push_back(msg("user", "<tool_response>\n" + question + "\n</tool_response>"));
+        Json late = msg("user", question);
+        late["_system"] = true;
+        m.push_back(late);
+        const Json was = m;
+        CHECK(r.apply(m, 0, 1024, count) == 0 && m == was);
+        Recall pages;
+        Json asked = talk;
+        pages.apply(asked, window, 1024, count);
+        Json loop = talk;
+        loop.push_back(msg("assistant", "I look it up."));
+        loop.push_back(msg("user", "<tool_response>\n" + filler(500, 24) + "\n</tool_response>"));
+        Json l = loop;
+        std::string droppable;
+        pages.apply(l, window, 1024, count, &droppable);
+        CHECK(l.at(3) == asked.at(3) && l.at(5) == loop.at(5) && !droppable.empty());
+    }
+    {   // the window's edge inside a message that carries passages of the library: its own text begins behind them
+        Recall r;
+        std::string err;
+        r.load((dir / "books").string(), err);
+        const std::string ask = "Who keeps the copper ledger?";
+        const std::string own = "The copper ledger is kept by Marta Quill. " + filler(20, 70) + question;
+        const int64_t passages = count(r.library(own, 1024)), text = count(own);
+        const auto with_edge = [&](int64_t behind) {   // the tokens of the talk the window does not reach
+            Json m = Json::array();
+            m.push_back(msg("user", own));
+            m.push_back(msg("assistant", "OK"));
+            m.push_back(msg("user", ask));
+            r.apply(m, passages + text + count(ask) - behind, 1024, count);
+            return m.at(2).get_string("content");
+        };
+        CHECK(passages > 40);
+        CHECK(!has(with_edge(passages / 2), "Marta"));   // among the passages: all of the text is still attended
+        CHECK(has(with_edge(passages + text / 2), "kept by Marta Quill"));
+    }
+    fs::remove_all(dir);
     std::printf("recall_test: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;
 }

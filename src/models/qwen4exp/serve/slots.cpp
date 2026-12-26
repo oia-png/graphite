@@ -69,6 +69,19 @@ Result Engine::archive_rewind(int b, int64_t lo, int64_t hi) {
     return {};
 }
 
+Result Engine::archive_follow(int b, int64_t lo, int64_t hi, bool solo, bool reading) {
+    if (!basalt::core::qsa_tiers::following()) return {};
+    basalt::core::kv_tiers::NextWindow w;
+    w.lo = lo;
+    w.hi = hi;
+    w.keeps_rows = solo;
+    w.reading = reading;
+    w.settle = [this](void* stream, std::string& e) { return ver.order_behind_commit((cudaStream_t) stream, e); };
+    std::string ae;
+    if (!basalt::core::qsa_tiers::before_window(slot_state(b), w, ae)) return {Status::Error, ae};
+    return {};
+}
+
 int64_t Engine::archive_begin(int b, int64_t cells, std::string& e) {
     return basalt::core::qsa_tiers::begin_conversation(slot_state(b), cells,
                                                          [this](std::string& de) { return drain_work(de); }, e);

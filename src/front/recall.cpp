@@ -1,8 +1,15 @@
 // src/front/recall.cpp - pages of a long conversation read again (recall.hpp).
 #include "basalt/front/recall.hpp"
 
+#include "basalt/front/tokens.hpp"
+#include "basalt/log.hpp"
+
 #include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <set>
 
 namespace basalt::front {
@@ -17,9 +24,14 @@ constexpr int kRare = 32;              // ... those that stand at most so often
 constexpr double kFade = 0.25;         // what a word counts once a passage chosen before has it
 constexpr double kHeadWorth = 0.6;     // what another form of a word counts beside the word itself
 constexpr size_t kCommon = 200;        // a word that stands at more than one place in kCommon tells nothing
+constexpr int32_t kFew = 8;            // ... in a text built whole, which may be a few notes: and more often than this
 constexpr size_t kAskHead = 1000, kAskTail = 3000;   // bytes of a long message that ask: its beginning and its end
 constexpr int64_t kKeepBehind = 4096;  // tokens read behind an earlier user message that keep its pages
 constexpr size_t kTalks = 2;           // conversations held
+constexpr size_t kWalk = 1u << 19;     // places of the asked words one search walks in a text built whole
+constexpr size_t kLook = 4096;         // ... its passages in which the words beyond that are looked up
+constexpr uint64_t kMostText = 1ull << 31;   // bytes of a library: places and counts stay within 32 bits
+constexpr size_t kShelves = 4096;      // messages whose passages of the library are held
 
 constexpr uint64_t kFnv = 1469598103934665603ull, kFnvPrime = 1099511628211ull;
 constexpr uint64_t kHeadSalt = 0x9E3779B97F4A7C15ull;
@@ -108,6 +120,40 @@ uint32_t utf8(std::string_view s, size_t i, uint32_t& n) {
 uint64_t hash_text(std::string_view s, uint64_t h) {
     for (const char c : s) h = (h ^ (uint8_t) c) * kFnvPrime;
     return h;
+}
+
+// UTF-8 text, a stray byte or two aside: not UTF-16, and not an 8-bit code page of another alphabet
+bool is_text(std::string_view s) {
+    if (s.substr(0, 2) == "\xFF\xFE" || s.substr(0, 2) == "\xFE\xFF") return false;
+    size_t stray = 0;
+    for (size_t i = 0; i < s.size();) {
+        uint32_t n = 1;
+        const uint32_t c = utf8(s, i, n);
+        if (c == 0) return false;
+        if (c == 0xFFFD && n == 1) ++stray;
+        i += n;
+    }
+    return stray <= s.size() / 100;
+}
+
+// a user message a person wrote: not a later system or developer message a template takes as the user's (marked
+// _system), and not a tool's result written as text
+bool asks(const Json& m, const std::string& text) {
+    return m.get_string("role") == "user" && !m.contains("_system") && text.rfind("<tool_response>", 0) != 0;
+}
+
+// bytes [a, b) on one line, spaces and line ends as one space
+std::string one_line(const std::string& text, size_t a, size_t b) {
+    std::string line;
+    for (size_t k = a; k < b; ++k) {
+        const char c = text[k];
+        if (c == '\n' || c == '\r' || c == '\t' || c == ' ') {
+            if (!line.empty() && line.back() != ' ') line += ' ';
+        } else {
+            line += c;
+        }
+    }
+    return line;
 }
 
 // a message's text as the index holds it: its content, and the calls it makes
@@ -210,7 +256,7 @@ int32_t TextIndex::key_of(uint64_t hash) const {
 int32_t TextIndex::hit(uint64_t hash, int32_t word) {
     if (hash == 0) return -1;
     const auto [it, fresh] = dict_.try_emplace(hash, (int32_t) keys_.size());
-    if (fresh) keys_.push_back({});
+    if (fresh) keys_.emplace_back();
     Key& k = keys_[(size_t) it->second];
     hits_.push_back({word, k.last});
     k.last = (int32_t) hits_.size() - 1;
@@ -222,26 +268,91 @@ void TextIndex::add(std::string_view text) {
     const uint32_t byte = (uint32_t) text_.size();
     text_ += text;
     text_ += '\n';
-    cut(text, byte, unit_, sentence_, [&](uint64_t h, uint64_t head, uint32_t b, uint32_t e, uint32_t u, uint32_t s) {
+    cut(text, byte, unit_, sentence_, [&](uint64_t h, uint64_t head, uint32_t b, uint32_t, uint32_t u, uint32_t s) {
         const int32_t w = (int32_t) words_.size();
-        words_.push_back({b, e, u, s, -1, -1});
-        words_.back().key = hit(h, w);
-        words_.back().head = hit(head, w);
+        words_.push_back({b, u, s, -1});
+        const int32_t key = hit(h, w), first = hit(head, w);
+        words_.back().key = key;
+        keys_[(size_t) key].head = first;
     });
     ++unit_;
     ++sentence_;
 }
 
+void TextIndex::build(std::string&& text, const std::vector<Part>& parts) {
+    text_ = std::move(text);
+    starts_.reserve(parts.size());
+    for (const Part& p : parts) starts_.push_back(p.from);
+    // every part's words in order. A part begins at a passage's start with one empty step before it, so that no passage
+    // holds words of two
+    const auto each = [&](auto&& word) {
+        unit_ = 0;
+        sentence_ = 0;
+        for (const Part& p : parts) {
+            if (unit_ != 0) unit_ = ((unit_ + kStep - 1) / kStep + 1) * kStep;
+            cut(std::string_view(text_).substr(p.from, p.bytes), p.from, unit_, sentence_, word);
+            ++unit_;
+            ++sentence_;
+        }
+    };
+    const auto key = [&](uint64_t hash) {
+        const auto [it, fresh] = dict_.try_emplace(hash, (int32_t) keys_.size());
+        if (fresh) keys_.emplace_back();
+        ++keys_[(size_t) it->second].count;
+        return it->second;
+    };
+    size_t n = 0;   // the words; how often each stands
+    each([&](uint64_t h, uint64_t head, uint32_t, uint32_t, uint32_t, uint32_t) {
+        const int32_t k = key(h);
+        if (head != 0) {
+            const int32_t first = key(head);
+            keys_[(size_t) k].head = first;
+        }
+        ++n;
+    });
+    int32_t at = 0;
+    for (Key& k : keys_) {
+        k.last = at;
+        at += k.count;
+        k.count = 0;
+    }
+    words_.reserve(n);
+    post_.resize((size_t) at);
+    const auto place = [&](int32_t k, uint32_t w) {
+        Key& x = keys_[(size_t) k];
+        post_[(size_t) x.last + (size_t) x.count++] = w;
+    };
+    each([&](uint64_t h, uint64_t head, uint32_t b, uint32_t, uint32_t u, uint32_t s) {
+        const uint32_t w = (uint32_t) words_.size();
+        const int32_t k = dict_.find(h)->second;
+        words_.push_back({b, u, s, k});
+        place(k, w);
+        if (head != 0) place(keys_[(size_t) k].head, w);
+    });
+}
+
+size_t TextIndex::part_of(size_t byte) const {
+    return (size_t) (std::upper_bound(starts_.begin(), starts_.end(), (uint32_t) byte) - starts_.begin()) - 1;
+}
+
+size_t TextIndex::bytes() const {
+    constexpr size_t kNode = 32, kBucket = 16;   // the dictionary's cost an entry and a bucket
+    return text_.capacity() + words_.capacity() * sizeof(Word) + hits_.capacity() * sizeof(Hit) +
+           (post_.capacity() + starts_.capacity()) * sizeof(uint32_t) + keys_.capacity() * sizeof(Key) + dict_.size() * kNode +
+           dict_.bucket_count() * kBucket;
+}
+
 double TextIndex::worth(int32_t key) const {
     if (key < 0) return 0;
     const int32_t n = keys_[(size_t) key].count;
-    if (n > 1 && (size_t) n * kCommon > words_.size()) return 0;   // (one that stands once tells, however short the talk)
+    // one that stands once tells, however short the talk; in a folder, one that stands a few times too
+    if (n > (post_.empty() ? 1 : kFew) && (size_t) n * kCommon > words_.size()) return 0;
     return std::log(1.0 + (double) words_.size() / 48.0 / n);
 }
 
 int32_t TextIndex::places(const Word& w) const {
-    const int32_t n = keys_[(size_t) w.key].count;
-    return n > 1 || w.head < 0 ? n : keys_[(size_t) w.head].count;
+    const int32_t n = keys_[(size_t) w.key].count, head = head_of(w);
+    return n > 1 || head < 0 ? n : keys_[(size_t) head].count;
 }
 
 size_t TextIndex::word_at(uint32_t unit) const {
@@ -256,24 +367,86 @@ std::vector<TextIndex::Passage> TextIndex::search(const std::vector<Ask>& ask, s
         int32_t at, item;
         double worth;
     };
-    std::vector<Has> has;
+    struct Want {
+        int32_t key, item;
+        double worth;
+    };
+    std::vector<Want> want;
     for (size_t i = 0; i < ask.size(); ++i) {
         for (const auto& [key, share] : {std::pair<int32_t, double>{ask[i].key, 1.0}, {ask[i].head, kHeadWorth}}) {
             const double w = worth(key) * share;
-            if (w <= 0) continue;
-            for (int32_t h = keys_[(size_t) key].last; h >= 0; h = hits_[(size_t) h].prev) {
-                const Word& x = words_[(size_t) hits_[(size_t) h].word];
-                if (x.byte >= end) continue;
-                const int32_t p = (int32_t) (x.unit / kStep);
-                has.push_back({p, (int32_t) i, w});
-                if (p > 0) has.push_back({p - 1, (int32_t) i, w});
+            if (w > 0) want.push_back({key, (int32_t) i, w});
+        }
+    }
+    // a text built whole: the rarest words find the passages; where together they stand at too many places, the commoner
+    // ones are only looked up in the best of those
+    size_t walked = want.size();
+    if (!post_.empty()) {
+        std::stable_sort(want.begin(), want.end(),
+                         [&](const Want& a, const Want& b) { return keys_[(size_t) a.key].count < keys_[(size_t) b.key].count; });
+        size_t sum = 0;
+        for (walked = 0; walked < want.size(); ++walked) {
+            sum += (size_t) keys_[(size_t) want[walked].key].count;
+            if (walked > 0 && sum > kWalk) break;
+        }
+    }
+    std::vector<Has> has;
+    for (size_t i = 0; i < walked; ++i) {
+        const Want& a = want[i];
+        const Key& k = keys_[(size_t) a.key];
+        const auto take = [&](const Word& x) {
+            const int32_t p = (int32_t) (x.unit / kStep);
+            has.push_back({p, a.item, a.worth});
+            if (p > 0) has.push_back({p - 1, a.item, a.worth});
+        };
+        if (post_.empty()) {
+            for (int32_t h = k.last; h >= 0; h = hits_[(size_t) h].prev)
+                if (const Word& x = words_[(size_t) hits_[(size_t) h].word]; x.byte < end) take(x);
+        } else {
+            for (int32_t h = k.last; h < k.last + k.count; ++h) {
+                const Word& x = words_[post_[(size_t) h]];
+                if (x.byte >= end) break;
+                take(x);
             }
         }
     }
-    std::sort(has.begin(), has.end(), [](const Has& a, const Has& b) {
-        return a.at != b.at ? a.at < b.at : a.item != b.item ? a.item < b.item : a.worth > b.worth;
-    });
-    has.erase(std::unique(has.begin(), has.end(), [](const Has& a, const Has& b) { return a.at == b.at && a.item == b.item; }), has.end());
+    const auto once = [&] {   // a passage has an asked word once, at its best
+        std::sort(has.begin(), has.end(), [](const Has& a, const Has& b) {
+            return a.at != b.at ? a.at < b.at : a.item != b.item ? a.item < b.item : a.worth > b.worth;
+        });
+        has.erase(std::unique(has.begin(), has.end(), [](const Has& a, const Has& b) { return a.at == b.at && a.item == b.item; }),
+                  has.end());
+    };
+    once();
+    if (walked < want.size()) {
+        std::vector<std::pair<double, int32_t>> best;   // what a passage has so far
+        for (size_t i = 0; i < has.size();) {
+            size_t j = i;
+            double sum = 0;
+            for (; j < has.size() && has[j].at == has[i].at; ++j) sum += has[j].worth;
+            best.push_back({sum, has[i].at});
+            i = j;
+        }
+        if (best.size() > kLook) {
+            std::nth_element(best.begin(), best.begin() + kLook, best.end(), std::greater<>());
+            best.resize(kLook);
+        }
+        std::sort(best.begin(), best.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+        for (size_t i = walked; i < want.size(); ++i) {
+            const Want& a = want[i];
+            const Key& k = keys_[(size_t) a.key];
+            auto from = post_.begin() + k.last;
+            const auto to = from + k.count;
+            for (const auto& [sum, p] : best) {
+                const uint32_t lo = (uint32_t) p * kStep;
+                from = std::partition_point(from, to, [&](uint32_t w) { return words_[w].unit < lo; });
+                if (from == to) break;
+                const Word& x = words_[*from];
+                if (x.unit < lo + kPass && x.byte < end) has.push_back({p, a.item, a.worth});
+            }
+        }
+        once();
+    }
     struct Found {
         int32_t at;
         size_t from, to;
@@ -320,7 +493,8 @@ std::vector<TextIndex::Passage> TextIndex::search(const std::vector<Ask>& ask, s
 std::vector<TextIndex::Ask> TextIndex::next(const Passage& p, const std::vector<Ask>& asked) const {
     const uint32_t a = (uint32_t) p.at * kStep, b = a + kPass;
     const auto known = [&](const Word& w) {
-        return std::any_of(asked.begin(), asked.end(), [&](const Ask& x) { return x.key == w.key || (w.head >= 0 && x.head == w.head); });
+        const int32_t head = head_of(w);
+        return std::any_of(asked.begin(), asked.end(), [&](const Ask& x) { return x.key == w.key || (head >= 0 && x.head == head); });
     };
     const size_t lo = word_at(a);
     uint32_t best = 0, cur = 0;
@@ -342,7 +516,7 @@ std::vector<TextIndex::Ask> TextIndex::next(const Passage& p, const std::vector<
         }
         if (!known(w)) continue;
         any = true;
-        sum += std::max(worth(w.key), kHeadWorth * worth(w.head));
+        sum += std::max(worth(w.key), kHeadWorth * worth(head_of(w)));
     }
     end_sentence();
     std::vector<Ask> out;
@@ -353,7 +527,7 @@ std::vector<TextIndex::Ask> TextIndex::next(const Passage& p, const std::vector<
         const Word& w = words_[i];
         if (w.sentence != best || known(w)) continue;
         const int32_t n = places(w);
-        if (n > 1 && n <= kRare && std::none_of(out.begin(), out.end(), [&](const Ask& x) { return x.key == w.key; })) out.push_back({w.key, w.head});
+        if (n > 1 && n <= kRare && std::none_of(out.begin(), out.end(), [&](const Ask& x) { return x.key == w.key; })) out.push_back({w.key, head_of(w)});
     }
     return out;
 }
@@ -418,74 +592,196 @@ std::vector<std::pair<size_t, size_t>> TextIndex::find(std::string_view question
         // up to the next word: the sentence's own stop and quotes with it
         size_t to = j + 1 < words_.size() ? words_[j + 1].byte : text_.size();
         const size_t from = words_[i].byte;
-        while (to > words_[j].end && (text_[to - 1] == ' ' || text_[to - 1] == '\n' || text_[to - 1] == '\r' || text_[to - 1] == '\t')) --to;
-        if (!out.empty() && from <= out.back().second + 1) out.back().second = std::max(out.back().second, to);
+        bool apart = false;   // the passage before is of another part
+        if (!starts_.empty()) {
+            const size_t part = part_of(from);
+            if (part + 1 < starts_.size()) to = std::min<size_t>(to, starts_[part + 1] - 1);
+            apart = !out.empty() && out.back().first < starts_[part];
+        }
+        while (to > from && (text_[to - 1] == ' ' || text_[to - 1] == '\n' || text_[to - 1] == '\r' || text_[to - 1] == '\t')) --to;
+        if (!out.empty() && !apart && from <= out.back().second + 1) out.back().second = std::max(out.back().second, to);
         else out.push_back({from, to});
     }
     return out;
 }
 
+bool Recall::load(const std::string& dir, std::string& err, Library* stats) {
+    namespace fs = std::filesystem;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string where = "recall-dir " + dir + ": ";
+    const fs::path root(dir);
+    std::error_code ec;
+    if (!fs::is_directory(root, ec)) {
+        err = where + "no such folder";
+        return false;
+    }
+    struct File {
+        std::string order, name;   // its path under the folder, and that without the extension
+        fs::path path;
+        uintmax_t bytes = 0;
+    };
+    const auto utf = [](const fs::path& p) {
+        const auto s = p.generic_u8string();
+        return std::string(s.begin(), s.end());
+    };
+    std::vector<File> files;
+    uint64_t total = 0;
+    fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), done;
+    for (; !ec && it != done; it.increment(ec)) {
+        try {
+            std::string ext = utf(it->path().extension());
+            for (char& c : ext) c = (char) std::tolower((unsigned char) c);
+            std::error_code e;
+            if ((ext != ".txt" && ext != ".md") || !it->is_regular_file(e)) continue;
+            const fs::path rel = it->path().lexically_relative(root);
+            File f{utf(rel), utf(fs::path(rel).replace_extension()), it->path(), it->file_size(e)};
+            if (e || f.bytes == 0) {
+                log::warn("basalt recall", "%s is %s, left out", f.order.c_str(), e ? "unreadable" : "empty");
+                continue;
+            }
+            total += (uint64_t) f.bytes + 1;
+            files.push_back(std::move(f));
+        } catch (const std::exception&) {   // a name that is not valid UTF-16 has no UTF-8 form
+            log::warn("basalt recall", "a file whose name is not valid Unicode is left out");
+        }
+    }
+    if (ec) {
+        err = where + "cannot be listed: " + ec.message();
+        return false;
+    }
+    if (total > kMostText) {
+        err = where + std::to_string(total) + " bytes of text, the index takes " + std::to_string(kMostText);
+        return false;
+    }
+    std::sort(files.begin(), files.end(), [](const File& a, const File& b) { return a.order < b.order; });
+    std::string text;
+    text.reserve((size_t) total);
+    std::vector<TextIndex::Part> parts;
+    parts.reserve(files.size());
+    for (File& f : files) {
+        const size_t at = text.size();
+        std::ifstream in(f.path, std::ios::binary);
+        if (in) {
+            text.resize(at + (size_t) f.bytes);
+            in.read(&text[at], (std::streamsize) f.bytes);
+            text.resize(in.bad() ? at : at + (size_t) in.gcount());
+        }
+        if (text.compare(at, 3, "\xEF\xBB\xBF") == 0) text.erase(at, 3);
+        if (text.size() == at) {
+            log::warn("basalt recall", "%s is unreadable or empty, left out", f.order.c_str());
+            continue;
+        }
+        if (!is_text(std::string_view(text).substr(at))) {
+            log::warn("basalt recall", "%s is not UTF-8 text, left out", f.order.c_str());
+            text.resize(at);
+            continue;
+        }
+        parts.push_back({(uint32_t) at, (uint32_t) (text.size() - at)});
+        names_.push_back(std::move(f.name));
+        text += '\n';
+    }
+    Library l;
+    l.files = names_.size();
+    l.bytes = text.size() - names_.size();
+    library_.build(std::move(text), parts);
+    l.words = library_.words();
+    l.ram = library_.bytes();
+    for (const std::string& n : names_) l.ram += sizeof(std::string) + n.capacity();
+    l.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    log::info("basalt recall", "library %s: %zu files, %zu bytes, %zu words, read in %.0f ms, index %zu MiB", dir.c_str(), l.files,
+              l.bytes, l.words, l.ms, l.ram >> 20);
+    if (stats) *stats = l;
+    return true;
+}
+
+std::string Recall::library(std::string_view question, int tokens) const {
+    std::string out;
+    if (names_.empty() || tokens <= 0) return out;
+    for (const auto& [a, b] : library_.find(question, library_.text().size(), tokens)) {
+        out += "[" + names_[library_.part_of(a)] + "] ..." + one_line(library_.text(), a, b) + "...\n";
+    }
+    if (out.empty()) return out;
+    return utf8_clean("From the library:\n" + out + "\n", nullptr);
+}
+
 int64_t Recall::apply(Json& messages, int64_t window, int tokens, const Count& count, std::string* last_pages) {
     if (last_pages) last_pages->clear();
-    if (window <= 0 || tokens <= 0 || !messages.is_array()) return 0;
-    // a token takes a byte at least: a short conversation costs one pass over its lengths
+    if (tokens <= 0 || !messages.is_array() || (window <= 0 && !has_library())) return 0;
     std::vector<std::string> texts;
     size_t bytes = 0;
     for (const Json& m : messages.items()) {
         texts.push_back(text_of(m));
         bytes += texts.back().size();
     }
-    if ((int64_t) bytes <= window) return 0;
-    std::vector<uint64_t> hashes;
-    for (size_t i = 0; i < texts.size(); ++i) hashes.push_back(hash_text(texts[i], hash_text(messages.at(i).get_string("role"), i ? hashes.back() : kFnv)));
 
     std::lock_guard<std::mutex> lk(mu_);
+    // the library's passages of each user message: a function of its text, so every request writes them the same
+    std::vector<Shelf> shelf(texts.size());
+    if (has_library()) {
+        for (size_t i = 0; i < texts.size(); ++i) {
+            if (texts[i].empty() || !asks(messages.at(i), texts[i])) continue;
+            const uint64_t key = hash_text(texts[i], mix(kFnv, (uint32_t) tokens));
+            auto held = shelves_.find(key);
+            if (held == shelves_.end()) {
+                if (shelves_.size() >= kShelves) shelves_.clear();
+                Shelf s;
+                s.pages = library(texts[i], tokens);
+                s.tokens = s.pages.empty() ? 0 : count(s.pages);
+                held = shelves_.emplace(key, std::move(s)).first;
+            }
+            shelf[i] = held->second;
+            bytes += shelf[i].pages.size();
+        }
+    }
+    // the conversation's pages: only of one longer than the window. A token takes a byte at least, so a short
+    // conversation costs one pass over its lengths
+    const bool longer = window > 0 && (int64_t) bytes > window;
+    if (!longer && !has_library()) return 0;
+    std::vector<uint64_t> hashes;
+    for (size_t i = 0; longer && i < texts.size(); ++i)
+        hashes.push_back(hash_text(texts[i], hash_text(messages.at(i).get_string("role"), i ? hashes.back() : kFnv)));
+
     // the held conversation these messages go on from: the same texts, in the same order, from the start
     Talk* talk = nullptr;
     for (Talk& t : talks_) {
+        if (!longer) break;
         if (t.window != window || t.budget != tokens || t.messages.size() > hashes.size()) continue;
         if (t.messages.empty() || t.messages.back().hash != hashes[t.messages.size() - 1]) continue;
         if (!talk || t.messages.size() > talk->messages.size()) talk = &t;
     }
-    if (!talk) {
+    if (!talk && longer) {
         if (talks_.size() < kTalks) talks_.emplace_back();
         talk = &*std::min_element(talks_.begin(), talks_.end(), [](const Talk& a, const Talk& b) { return a.used < b.used; });
         *talk = Talk{};
         talk->window = window;
         talk->budget = tokens;
     }
-    talk->used = ++tick_;
-    for (size_t i = talk->messages.size(); i < texts.size(); ++i) {
+    if (talk) talk->used = ++tick_;
+    for (size_t i = talk ? talk->messages.size() : texts.size(); i < texts.size(); ++i) {
         Message m;
         m.hash = hashes[i];
-        m.tokens = count(texts[i]);
+        m.library = shelf[i].tokens;
+        m.tokens = count(texts[i]) + m.library;   // the library's passages stay in the prompt
         const int64_t before = talk->ends.empty() ? 0 : talk->ends.back().second;
         const int64_t behind = before + m.tokens - window;   // tokens of the talk that this message's end leaves outside
-        if (messages.at(i).get_string("role") == "user" && behind > 0 && !talk->index.text().empty()) {
+        if (asks(messages.at(i), texts[i]) && behind > 0 && !talk->index.text().empty()) {
             // the byte where the window begins: inside a message by its share of tokens
             size_t end = talk->index.text().size(), at = 0;
             int64_t t0 = 0;
-            for (const auto& [b, t] : talk->ends) {
+            for (size_t k = 0; k < talk->ends.size(); ++k) {
+                const auto [b, t] = talk->ends[k];
                 if (t >= behind) {
-                    end = std::min(end, at + (size_t) ((double) (b - at) * (double) (behind - t0) / (double) std::max<int64_t>(1, t - t0)));
+                    // the library's passages stand in front of the message's own text, the only one the index holds
+                    const int64_t lead = t0 + talk->messages[k].library;
+                    const double share = (double) std::max<int64_t>(0, behind - lead) / (double) std::max<int64_t>(1, t - lead);
+                    end = std::min(end, at + (size_t) ((double) (b - at) * share));
                     break;
                 }
                 at = b;
                 t0 = t;
             }
             const auto found = talk->index.find(texts[i], end, tokens);
-            for (const auto& [a, b] : found) {
-                std::string line;
-                for (size_t k = a; k < b; ++k) {
-                    const char c = talk->index.text()[k];
-                    if (c == '\n' || c == '\r' || c == '\t' || c == ' ') {
-                        if (!line.empty() && line.back() != ' ') line += ' ';
-                    } else {
-                        line += c;
-                    }
-                }
-                m.pages += "..." + line + "...\n";
-            }
+            for (const auto& [a, b] : found) m.pages += "..." + one_line(talk->index.text(), a, b) + "...\n";
             if (!m.pages.empty()) m.pages = "From earlier in this conversation:\n" + m.pages + "\n";
         }
         talk->index.add(texts[i]);
@@ -495,18 +791,19 @@ int64_t Recall::apply(Json& messages, int64_t window, int tokens, const Count& c
     int64_t written = 0;
     size_t last = texts.size();
     for (size_t i = texts.size(); i-- > 0 && last == texts.size();)
-        if (messages.at(i).get_string("role") == "user") last = i;
+        if (asks(messages.at(i), texts[i])) last = i;
     for (size_t i = 0; i < texts.size(); ++i) {
-        const std::string& pages = talk->messages[i].pages;
-        if (pages.empty()) continue;
-        if (i != last) {   // an earlier message keeps its pages where dropping them would cost more than they take
+        std::string pages = talk ? talk->messages[i].pages : std::string();
+        if (!pages.empty() && i != last) {   // an earlier message keeps its pages where dropping them would cost more than they take
             size_t to = i + 1;
-            while (to < texts.size() && messages.at(to).get_string("role") != "user") ++to;
-            if (talk->ends[to - 1].second - talk->ends[i].second < kKeepBehind) continue;
+            while (to < texts.size() && !asks(messages.at(to), texts[to])) ++to;
+            if (talk->ends[to - 1].second - talk->ends[i].second < kKeepBehind) pages.clear();
         }
-        put_before(messages.at(i), pages);
+        if (shelf[i].pages.empty() && pages.empty()) continue;
+        // the library's first: they stay, so what the next request leaves out stands behind them
+        put_before(messages.at(i), shelf[i].pages + pages);
         if (i == last && last_pages) *last_pages = pages;
-        written += count(pages);
+        written += shelf[i].tokens + (pages.empty() ? 0 : count(pages));
     }
     return written;
 }

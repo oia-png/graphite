@@ -205,7 +205,7 @@ bool config_from_json(const Json& c, const std::string& path, const fs::path& he
     static const char* model_options[] = {"gpu", "gpu-mode", "gpu-share", "vision", "max-running", "kv-pool", "idle-sleep", "idle-unload",
         "min-free-vram-mib", "fit-max-tokens", "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens",
         "answer-room", "temperature", "top-p", "top-k", "min-p", "presence-penalty", "frequency-penalty", "repetition-penalty",
-        "penalty-last-n", "seed", "video-max-tokens", "recall-tokens"};
+        "penalty-last-n", "seed", "video-max-tokens", "recall-tokens", "recall-dir"};
     const auto is_model_option = [&](const std::string& n) {
         for (const char* o : model_options)
             if (n == o) return true;
@@ -264,6 +264,14 @@ bool config_from_json(const Json& c, const std::string& path, const fs::path& he
             }
             else if (n == "idle-unload" && v.is_number()) cfg.idle_unload_s = v.as_number();
             else if (n == "recall-tokens" && v.is_number()) cfg.recall_tokens = (int) std::clamp<int64_t>(v.as_int(), 0, 16384);
+            else if (n == "recall-dir") {   // a relative folder is beside the config, as a model is
+                if (!v.is_null() && !v.is_string()) {
+                    err = path + ": recall-dir: expected one folder path";
+                    return false;
+                }
+                const std::string dir = v.is_null() ? std::string() : v.str();
+                cfg.recall_dir = dir.empty() || fs::path(dir).is_absolute() ? dir : (here / dir).lexically_normal().string();
+            }
             else if (n == "grammar") cfg.grammar = !(v.is_bool() && !v.as_bool()) && !(v.is_string() && v.str() == "off");
             else std::fprintf(stderr, "[server] note: the model option %s is not read by the native front yet\n", n.c_str());
             continue;
@@ -391,7 +399,7 @@ bool model_config(const std::string& model, const std::vector<std::string>& flag
         Json v = true;
         if (i + 1 < flags.size() && flags[i + 1].rfind("--", 0) != 0) {
             const std::string& t = flags[++i];
-            if (!number(t, v)) v = t;
+            if (config_name(name) == "recall-dir" || !number(t, v)) v = t;   // a folder's name stays as written
         }
         if (const Json* had = entry.get(name)) {
             Json list = had->is_array() ? *had : Json::array();

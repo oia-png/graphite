@@ -22,6 +22,13 @@ void Magnifier::add(const std::vector<int32_t>& votes, int64_t rows) {
         if (votes[b] > 0) heat_[b] += (float) votes[b] / (float) rows;
 }
 
+void Magnifier::plan(const std::vector<int32_t>& touched, const std::vector<int32_t>& tally, int64_t rows) {
+    const size_t n = heat_.size();
+    for (size_t b = 0; b < n; ++b) planned_[b] = heat_[b] * decay_;
+    if (rows <= 0) return;
+    for (int32_t b : touched) planned_[(size_t) b] += (float) tally[(size_t) b] / (float) rows;
+}
+
 std::vector<int32_t> Magnifier::hottest(int64_t lo, int64_t hi, int64_t keep, const std::vector<uint8_t>* held) const {
     lo = std::max<int64_t>(lo, 0);
     hi = std::min<int64_t>(hi, blocks());
@@ -85,24 +92,32 @@ int64_t add_row_best(const int32_t* ids, int64_t rows, int64_t cells, int64_t bl
 }
 
 ProbeSchedule::Due ProbeSchedule::at(int64_t pos0, int64_t end, int64_t p0, int64_t T, int64_t epoch, bool has_zone,
-                                     bool has_own) {
+                                     bool has_own, bool goes_on) {
     Due d;
     const int64_t at = p0 + T;
+    if (p0 == pos0) {   // a read starts: after an answer or a rewind it is a new turn, not the last read's next part
+        turn_ = read_epoch_ == epoch && (turn_ || (pos0 != read_to_ && !goes_on));   // (until it has chosen: its first part may be a few tokens)
+        read_epoch_ = epoch;
+    }
+    read_to_ = end;
     if (has_zone) {
         // a conversation's first read chooses its zone whatever its length (a short first question too); a read of
         // kZoneMinRead or more chooses again when the choice came from a shorter one (a short opener, then the real
-        // question), after a rewind, every kZoneEvery tokens and at the end of a long read; a shorter later read keeps
-        // it (a turn is read in parts: the question, the reply's header, the wrap-up after thinking)
+        // question), after a rewind, every kZoneEvery tokens and at the end of a long read; a new turn's first chunk
+        // chooses from kZoneTurn tokens on; a shorter later read keeps the zone (a turn is read in parts: the question,
+        // the reply's header, the wrap-up after thinking)
         const bool first = zone_at_ < 0 || zone_epoch_ != epoch;
         const bool longer = end - pos0 >= kZoneMinRead;
         const bool rewind = !first && at < zone_at_;
         const bool due = !first && at - zone_at_ >= kZoneEvery;
         const bool long_end = at >= end && end - pos0 >= kZoneEvery;
-        if (first || (longer && (zone_short_ || rewind || due || long_end))) {
+        const bool turn = turn_ && p0 == pos0 && end - pos0 >= kZoneTurn;
+        if (first || turn || (longer && (zone_short_ || rewind || due || long_end))) {
             d.zone = true;
             zone_at_ = at;
             zone_epoch_ = epoch;
             zone_short_ = !longer;
+            turn_ = false;
         }
     }
     if (has_own) {

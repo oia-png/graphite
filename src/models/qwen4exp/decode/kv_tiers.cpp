@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
+#include "basalt/core/kv_tiers/follow_choice.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 
@@ -23,6 +24,7 @@ int64_t probe_rows() {
     static const int64_t n = std::clamp<int64_t>((int64_t) basalt::core::exp_flag("kv_probe_rows", 64), 1, 256);
     return n;
 }
+constexpr int64_t kZoneRowStep = 2;   // rows between two that choose the memory zone at the end of a read
 int64_t row_best() {
     static const int64_t n = std::clamp<int64_t>((int64_t) basalt::core::exp_flag("kv_row_best", 16), 0, 128);
     return n;
@@ -65,53 +67,97 @@ bool probe_alloc(int64_t rows, int64_t idxq, int64_t cap) {
     return true;
 }
 
-// The magnifier following the answer (--kv-magnifier-follow N): the last kFollowKept positions' indexer queries of each layer,
-// written by the decode windows; every N positions the newest of them (at most kFollowRows) choose again, as a prompt
-// chunk's probe rows do.
-constexpr int kFollowKept = 64;
-constexpr int64_t kFollowRows = 16;
-struct Follow {
-    std::vector<AnswerRows> layers;   // by tier layer
-    int64_t every = 0;                // positions between two choices, 0: off
-    int64_t from = 0, last = 0;       // the answer's first position, the last choice's
+// The magnifier following an answer (--kv-magnifier-follow N): the scoring of its rows in every layer in turn, on the
+// tiers' stream for it (kv_tiers::FollowScore).
+struct FollowScratch {
     basalt::kernels::QsaShapes shapes;
-    float* scores = nullptr;   // [kFollowRows, stride]
-    int64_t stride = 0;
-    cudaStream_t stream = nullptr;
+    int64_t stride = 0, cap = 0, best_cells = 0;
+    bool bf16 = false;           // the prompt path's first scorer runs here; one arithmetic for the whole run
+    float* scores = nullptr;     // device [kRows][stride]
+    int32_t* ids = nullptr;      // device [kRows][cap]
+    int32_t* steps = nullptr;    // device: the rows' step records, then those of their best archived blocks
+    int32_t* h_steps = nullptr;  // page-locked: the same
+    struct Keys {
+        const __half* dead = nullptr;
+        int64_t stride = 0;
+    };
+    std::vector<Keys> layers;   // by tier layer
 };
+constexpr int64_t kFollowRows = kv_tiers::FollowRule::kRows;
 
-Follow& follow() {
-    static Follow f;
+FollowScratch& follow_scratch() {
+    static FollowScratch f;
     return f;
 }
 
-bool follow_attach(int layer, int64_t pages, const basalt::kernels::QsaShapes& s) {
-    Follow& F = follow();
-    if (F.every == 0) return true;
+bool follow_room(int64_t pages, const basalt::kernels::QsaShapes& s, const kv_tiers::FollowSpec& spec) {
+    FollowScratch& F = follow_scratch();
+    const size_t steps = (size_t) (2 * kFollowRows * basalt::kernels::kStepCount) * sizeof(int32_t);
     F.shapes = s;
-    if ((size_t) layer >= F.layers.size()) F.layers.resize((size_t) layer + 1);
-    AnswerRows& a = F.layers[(size_t) layer];
-    a.rows = kFollowKept;
-    if (cudaMalloc((void**) &a.q, (size_t) (kFollowKept * s.idx_n_head * s.idx_dim) * sizeof(float)) != cudaSuccess ||
-        cudaMalloc((void**) &a.pos, (size_t) kFollowKept * sizeof(int32_t)) != cudaSuccess ||
-        cudaMemset(a.pos, 0xff, (size_t) kFollowKept * sizeof(int32_t)) != cudaSuccess)
+    F.cap = spec.cap;
+    F.best_cells = spec.best_cells;
+    F.bf16 = basalt::kernels::qsa_block_scores_bf16_ready(s);
+    if (F.ids == nullptr && (cudaMalloc((void**) &F.ids, (size_t) (kFollowRows * F.cap) * sizeof(int32_t)) != cudaSuccess ||
+                             cudaMalloc((void**) &F.steps, steps) != cudaSuccess ||
+                             cudaHostAlloc((void**) &F.h_steps, steps, cudaHostAllocDefault) != cudaSuccess))
         return false;
-    if (F.stream == nullptr && cudaStreamCreate(&F.stream) != cudaSuccess) return false;
-    if (F.stride < pages + 1) {
-        cudaFree(F.scores);
-        F.scores = nullptr;
-        F.stride = pages + 1;
-        if (cudaMalloc((void**) &F.scores, (size_t) (kFollowRows * F.stride) * sizeof(float)) != cudaSuccess) return false;
-    }
-    return true;
+    if (F.stride >= pages + 1) return true;
+    cudaFree(F.scores);
+    F.scores = nullptr;
+    F.stride = pages + 1;
+    return cudaMalloc((void**) &F.scores, (size_t) (kFollowRows * F.stride) * sizeof(float)) == cudaSuccess;
 }
 
-void follow_release(int layer) {
-    Follow& F = follow();
-    if ((size_t) layer >= F.layers.size()) return;
-    cudaFree(F.layers[(size_t) layer].q);
-    cudaFree(F.layers[(size_t) layer].pos);
-    F.layers[(size_t) layer] = AnswerRows{};
+int64_t follow_score(const kv_tiers::FollowAsk& a, std::string& err) {
+    namespace k = basalt::kernels;
+    FollowScratch& F = follow_scratch();
+    const cudaStream_t cs = (cudaStream_t) a.stream;
+    const int64_t R = a.rows, cells = F.shapes.idx_block, seen = a.first + R;   // the last row sees `seen` cells
+    const int64_t active = std::min(F.stride, seen / cells + 1), arch = std::min(a.archived, active);
+    const bool best = F.best_cells > 0 && F.best_cells <= F.cap && arch * cells > F.best_cells;
+    int32_t* const bsteps = F.steps + kFollowRows * k::kStepCount;
+    if (a.index == 0) {
+        const auto step = [&F](int64_t at, int64_t n_kv, int64_t n_bid, int64_t width) {
+            int32_t* s = F.h_steps + at * k::kStepCount;
+            std::fill_n(s, (size_t) k::kStepCount, 0);
+            s[k::kStepPos] = (int32_t) (n_kv - 1);
+            s[k::kStepNKv] = (int32_t) n_kv;
+            s[k::kStepNBid] = (int32_t) n_bid;
+            s[k::kStepWidth] = (int32_t) width;
+        };
+        for (int64_t r = 0; r < R; ++r) {
+            const int64_t n_kv = a.first + r + 1;
+            step(r, n_kv, n_kv / cells, k::qsa_selection_width(n_kv, F.shapes));
+            step(kFollowRows + r, std::max<int64_t>(arch, 1) * cells, std::max<int64_t>(arch, 1) - 1, F.best_cells);
+        }
+        if (cudaMemcpyAsync(F.steps, F.h_steps, (size_t) (2 * kFollowRows * k::kStepCount) * 4, cudaMemcpyHostToDevice, cs) !=
+            cudaSuccess) {
+            err = "magnifier: the answer's rows could not be described to the card";
+            return -1;
+        }
+    }
+    for (int64_t r = 0; r < R; ++r) {
+        a.n_kv[r] = (int32_t) (a.first + r + 1);
+        a.width[r] = (int32_t) k::qsa_selection_width(a.first + r + 1, F.shapes);
+    }
+    // every block scored, archived ones too: no block table
+    const FollowScratch::Keys& key = F.layers[(size_t) a.layer];
+    if (!(F.bf16 && k::qsa_block_scores_bf16(a.keys, key.stride, key.dead, a.q, F.steps, R, F.stride, F.shapes, F.scores,
+                                             a.stream, active)) &&
+        !k::qsa_block_scores_tc(a.keys, key.stride, key.dead, a.q, F.steps, R, F.stride, F.shapes, F.scores, a.stream, active))
+        k::qsa_block_scores(a.keys, key.stride, key.dead, a.q, F.steps, R, F.stride, F.shapes, F.scores, a.stream, active);
+    k::qsa_block_topk(F.scores, F.steps, R, F.stride, F.cap, F.shapes, F.ids, a.stream, active);
+    bool ok = cudaMemcpyAsync(a.ids, F.ids, (size_t) (R * F.cap) * 4, cudaMemcpyDeviceToHost, cs) == cudaSuccess;
+    if (ok && best) {   // each row's few best archived blocks, from the same scores (choose_own)
+        k::qsa_block_topk(F.scores, bsteps, R, F.stride, F.cap, F.shapes, F.ids, a.stream, arch);
+        ok = cudaMemcpy2DAsync(a.best, (size_t) F.best_cells * 4, F.ids, (size_t) F.cap * 4, (size_t) F.best_cells * 4,
+                               (size_t) R, cudaMemcpyDeviceToHost, cs) == cudaSuccess;
+    }
+    if (!ok) {
+        err = "magnifier: the answer's selections could not be read";
+        return -1;
+    }
+    return best ? F.best_cells : 0;
 }
 
 // the session's layers on the tiers, in QSA order
@@ -142,8 +188,8 @@ void configure(int64_t window_cells, int64_t magnifier_cells, int64_t page_cells
     c.memory_cells = memory_cells;
     c.parts = parts;
     c.exact = exact;
+    c.follow_every = follow_every;
     tiers().configure(c);
-    follow().every = std::max<int64_t>(0, follow_every);
 }
 
 bool on() { return tiers().on(); }
@@ -199,14 +245,18 @@ bool attach(QsaState& st, const std::vector<std::pair<uint8_t*, uint64_t>>& arra
         err = "K/V archive: no room for the magnifier's buffers";
         return false;
     }
-    const int id = tiers().add_layer(spec, err);
-    if (id < 0) return false;
-    if (!follow_attach(id, pages, s)) {
+    const kv_tiers::FollowSpec fs{s.idx_n_head * s.idx_dim, s.idx_top_k + s.idx_block, row_best() * s.idx_block};
+    tiers().follow(fs, follow_score);
+    if (tiers().following() && !follow_room(pages, s, fs)) {
         (void) cudaGetLastError();
-        tiers().remove_layer(id);
-        err = "K/V archive: no room for the magnifier's answer rows";
+        err = "K/V archive: no room for scoring the answer's rows";
         return false;
     }
+    const int id = tiers().add_layer(spec, err);
+    if (id < 0) return false;
+    std::vector<FollowScratch::Keys>& keys = follow_scratch().layers;
+    if ((size_t) id >= keys.size()) keys.resize((size_t) id + 1);
+    keys[(size_t) id] = {st.idx_dead, st.idx_pooled_stride};
     if (tiers().zone_max() > 0 && rs.type != basalt::kernels::RopeScalingType::None) {
         tiers().remove_layer(id);
         err = "K/V archive: --kv-archive-codec does not handle RoPE scaling yet (drop --rope-scaling, or the codec)";
@@ -218,10 +268,7 @@ bool attach(QsaState& st, const std::vector<std::pair<uint8_t*, uint64_t>>& arra
 }
 
 void release(QsaState& st) {
-    if (st.tier_layer >= 0) {
-        follow_release(st.tier_layer);
-        tiers().remove_layer(st.tier_layer);
-    }
+    if (st.tier_layer >= 0) tiers().remove_layer(st.tier_layer);
     st.tier_layer = -1;
     st.tier_blocks = nullptr;
 }
@@ -238,12 +285,16 @@ bool rewind_window(SessionState& s, int64_t lo, int64_t hi, const kv_tiers::Drai
     return tiers().rewind_window(layers_of(s), lo, hi, drain, err);
 }
 
-AnswerRows answer_rows(int tier_layer) {
-    const Follow& F = follow();
-    return tier_layer >= 0 && (size_t) tier_layer < F.layers.size() ? F.layers[(size_t) tier_layer] : AnswerRows{};
+kv_tiers::AnswerRows answer_rows(int tier_layer) { return tiers().answer_rows(tier_layer); }
+
+bool following() { return tiers().following(); }
+
+bool before_window(SessionState& s, const kv_tiers::NextWindow& w, std::string& err) {
+    return tiers().before_window(layers_of(s), w, err);
 }
 
 int64_t zone_max() { return tiers().zone_max(); }
+void read_goes_on(bool on) { tiers().read_goes_on(on); }
 void enable_parts() { tiers().enable_parts(); }
 void close() { tiers().close(); }
 
@@ -317,62 +368,7 @@ bool choose_own(const QsaState& st, int64_t R, const int32_t* rows, float* scrat
 }  // namespace
 
 bool ensure(SessionState& s, int64_t hi, const kv_tiers::Drain& drain, std::string& err) {
-    namespace k = basalt::kernels;
-    if (!tiers().ensure(layers_of(s), hi, drain, err)) return false;
-    Follow& F = follow();
-    if (F.every == 0 || tiers().archived() <= tiers().zone_blocks() || hi - F.last < F.every) return true;
-    const auto t0 = std::chrono::steady_clock::now();
-    if (!drain(err)) return false;
-    const int64_t since = F.last, idxq = F.shapes.idx_n_head * F.shapes.idx_dim;
-    F.last = hi;
-    Probe& P = probe_buf();
-    const int64_t cap = F.shapes.idx_top_k + F.shapes.idx_block;
-    int64_t used = 0;
-    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
-        const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
-        const AnswerRows a = answer_rows(st.tier_layer);
-        if (a.q == nullptr) continue;
-        // the newest rows of this answer that the last choice did not see
-        int32_t at[kFollowKept];
-        if (cudaMemcpyAsync(at, a.pos, sizeof(at), cudaMemcpyDeviceToHost, F.stream) != cudaSuccess ||
-            cudaStreamSynchronize(F.stream) != cudaSuccess) {
-            err = "magnifier: the answer's rows could not be read";
-            return false;
-        }
-        std::vector<std::pair<int32_t, int>> rows;
-        for (int i = 0; i < a.rows; ++i)
-            if (at[i] >= std::max(F.from, since - kFollowRows) && at[i] < hi) rows.push_back({at[i], i});
-        std::sort(rows.begin(), rows.end());
-        const int64_t most = std::min<int64_t>(kFollowRows, P.rows);
-        if ((int64_t) rows.size() > most) rows.erase(rows.begin(), rows.end() - most);
-        const int64_t R = (int64_t) rows.size();
-        if (R == 0) continue;
-        P.h_rows.assign((size_t) (R * k::kStepCount), 0);
-        bool ok = true;
-        for (int64_t r = 0; r < R; ++r) {
-            const int64_t n_kv = rows[(size_t) r].first + 1;
-            int32_t* sr = P.h_rows.data() + r * k::kStepCount;
-            sr[k::kStepPos] = (int32_t) (n_kv - 1);
-            sr[k::kStepNKv] = (int32_t) n_kv;
-            sr[k::kStepNBid] = (int32_t) (n_kv / F.shapes.idx_block);
-            sr[k::kStepWidth] = (int32_t) k::qsa_selection_width(n_kv, F.shapes);
-            ok = ok && cudaMemcpyAsync(P.q + r * idxq, a.q + rows[(size_t) r].second * idxq, (size_t) idxq * sizeof(float),
-                                       cudaMemcpyDeviceToDevice, F.stream) == cudaSuccess;
-        }
-        ok = ok && cudaMemcpyAsync(P.steps, P.h_rows.data(), P.h_rows.size() * 4, cudaMemcpyHostToDevice, F.stream) ==
-                       cudaSuccess;
-        if (!ok) {
-            err = "magnifier: the answer's rows could not be gathered";
-            return false;
-        }
-        used = R;
-        if (!choose_own(st, R, P.h_rows.data(), F.scores, F.stride, cap, F.shapes, F.stream, hi, 0, false, err)) return false;
-    }
-    if (used > 0)
-        basalt::log::info("basalt", "magnifier: followed the answer to %lld (%lld rows a layer) in %.1f ms", (long long) hi,
-                          (long long) used,
-                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-    return true;
+    return tiers().ensure(layers_of(s), hi, drain, err);
 }
 
 bool probe(const QsaState& st, int qsa_index, int64_t pos0, int64_t end, int64_t p0, int64_t T, const float* q_idx,
@@ -380,7 +376,6 @@ bool probe(const QsaState& st, int qsa_index, int64_t pos0, int64_t end, int64_t
            int64_t max_blocks, int64_t cap, const basalt::kernels::QsaShapes& s, void* stream, std::string& err) {
     namespace k = basalt::kernels;
     if (st.tier_layer < 0 || T <= 0) return true;
-    follow().from = follow().last = p0 + T;   // an answer starts after what is read
     const kv_tiers::ProbeSchedule::Due due = tiers().probe_due(st.tier_layer, pos0, end, p0, T);
     if (!due.zone && !due.own) return true;
     const cudaStream_t cs = (cudaStream_t) stream;
@@ -388,20 +383,26 @@ bool probe(const QsaState& st, int qsa_index, int64_t pos0, int64_t end, int64_t
     const int64_t R = std::max<int64_t>(1, std::min({probe_rows(), T, scratch_rows}));
     const int64_t step = R > 1 ? std::max<int64_t>(1, (T - 1) / (R - 1)) : 1;
     const int64_t t0 = (T - 1) - (R - 1) * step;
+    // the memory zone at a read's end is the question's: its rows are the last ones, not a document's or a recalled page's
+    // before it
+    const int64_t near = p0 + T >= end ? std::min(step, kZoneRowStep) : step;
     Probe& P = probe_buf();
     if (P.rows < R || P.idxq < idxq || P.cap < cap) {
         err = "magnifier: the probe's buffers are too small";
         return false;
     }
-    if (cudaMemcpy2DAsync(P.q, (size_t) idxq * 4, q_idx + t0 * idxq, (size_t) (step * idxq) * 4, (size_t) idxq * 4,
-                          (size_t) R, cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
-        cudaMemcpy2DAsync(P.steps, (size_t) k::kStepCount * 4, steps_dev + t0 * k::kStepCount,
-                          (size_t) (step * k::kStepCount) * 4, (size_t) k::kStepCount * 4, (size_t) R,
-                          cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+    const auto gather = [&](int64_t from, int64_t apart) {
+        if (cudaMemcpy2DAsync(P.q, (size_t) idxq * 4, q_idx + from * idxq, (size_t) (apart * idxq) * 4, (size_t) idxq * 4,
+                              (size_t) R, cudaMemcpyDeviceToDevice, cs) == cudaSuccess &&
+            cudaMemcpy2DAsync(P.steps, (size_t) k::kStepCount * 4, steps_dev + from * k::kStepCount,
+                              (size_t) (apart * k::kStepCount) * 4, (size_t) k::kStepCount * 4, (size_t) R,
+                              cudaMemcpyDeviceToDevice, cs) == cudaSuccess)
+            return true;
         err = "magnifier: the probe rows could not be gathered";
         return false;
-    }
+    };
     if (due.zone) {
+        if (!gather((T - 1) - (R - 1) * near, near)) return false;
         if (const cudaError_t e = cudaStreamSynchronize(cs); e != cudaSuccess) {
             err = std::string("magnifier: the prompt path failed before the zone: ") + cudaGetErrorString(e);
             return false;
@@ -433,6 +434,7 @@ bool probe(const QsaState& st, int qsa_index, int64_t pos0, int64_t end, int64_t
         }
     }
     if (!due.own) return true;
+    if (!gather(t0, step)) return false;
     P.h_rows.resize((size_t) (R * k::kStepCount));
     for (int64_t i = 0; i < R; ++i)
         std::copy_n(steps_host + (size_t) ((t0 + i * step) * k::kStepCount), (size_t) k::kStepCount,

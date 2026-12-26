@@ -95,14 +95,52 @@ Built, one object per model instance (`Tiers`, no global inside core):
   probes, the hottest within the magnifier's slots, a held block ranked with a margin (`hold`, 0 for Qwen4 as before);
   `count_votes` turns selections into votes and `add_row_best` puts each probe row's own best 16 blocks before them (a
   common vote loses what one row of many looks for); `ProbeSchedule` decides when a prompt read probes (the zone at a
-  conversation's first read, every 16K tokens and at a long read's end; the own archive at a read's first and last chunk
+  conversation's first read, at a new turn's first chunk (16 tokens or more), every 16K tokens and at a long read's end; the own archive at a read's first and last chunk
   and every 8K tokens). Host.
+- `FollowRule`, `Chooser`, `RecordReads` and the private `Follow` (`follow.hpp`): the magnifier follows an answer beside
+  its windows (below).
 - `PartStore`: parts on disk, their budget, the codec mark `part-<id>.codec` (below), the live files (below).
 - `kvtc::Codec`: the calibration, compress and decompress batches, `id()`, and a diagnostic (`--exp kvtc_error=1`:
   every compressed batch decoded again and compared with its exact pages, logged as relative RMS).
 - `Tiers`: the layers, the records (exact: one file a layer; KVTC: one record a block for every layer), the moves
   between slots and records, the parts searched and the memory zone. `ArchiveStore`, `Mover` and `Zone` of the end state
   are still inside it; they separate when the dense far tier joins (step 4).
+
+### Following the answer
+
+A prompt's probes choose for the prompt. While the model answers, the newest rows of the answer itself choose again
+(`--kv-magnifier-follow N`: every N accepted positions, the first time after half of that), and the windows do not wait
+for it:
+
+1. **Ask**, at the boundary between two windows: the queries of the newest accepted rows (at most 16) are copied and
+   scored against the keys of every block on a stream of their own, ordered behind the work that writes those keys. The
+   serving thread waits for nothing.
+2. **Work**, beside the next window: one thread waits for each layer's scores in turn, counts votes, plans the heat
+   beside the one in use and names the blocks to bring back and the pages they get. Reader threads read those records,
+   neighbours in one piece, into page-locked memory. Nothing in use changes.
+3. **Land**, at the next boundary: the planned heat becomes the heat, pages pass from the blocks nobody wants to the
+   chosen ones, records and changed table entries are copied to the card, one wait for all layers. A record that cannot
+   be read leaves its block hidden and is warned about once a conversation.
+
+Rules that hold whatever the drive, the card and the threads take:
+
+- Positions alone decide when a choice is asked for, lands or is dropped, never a clock: the same tokens in the same
+  windows see the same blocks. A landing whose choice is not ready waits for it.
+- Between ask and landing the rings, the tables, the heat in use, the archive's bounds and its files stay as they are.
+  What must change them lands the choice first (`ensure`, when the slots run out) or drops it without a trace: a prompt
+  read, a rewind, a new or kept conversation, `magnify`, `zone_probe`, a layer that goes. A slot that moves regardless
+  is an internal error, not a wrong page.
+- The asked rows are the answer's own. A model keeps the last 64 positions' queries in a ring (`answer_rows`); a window
+  that would write over a row still being copied lands the choice first, and one too long for that asks for nothing.
+  Rows of a refused draft are never asked, a batch window keeps none, and a prompt read in windows (`reading`) asks
+  nothing until the answer's first window, whose choice lands at once.
+- Every buffer is allocated when the layers are built. A choice brings back at most 2,048 blocks a layer, the hottest
+  first; the others wait for the next one.
+
+`--exp` values, for tests: `kv_follow_lag` (the positions between an ask and its landing at least, 1; 0: at once),
+`kv_follow_fresh` (the most blocks a layer), `kv_follow_readers` (threads, 0: the worker reads), `kv_follow_slow` (ms the
+worker sleeps at most before each layer), `kv_follow_check=1` (after each landing the card's tables and pages are read
+back and compared).
 
 ### Exact copies beside a codec
 
@@ -129,7 +167,7 @@ Only what upstream keeps per model:
 | --- | --- | --- |
 | block geometry (`LayerSpec`): block table, pool arrays and slot bytes, cache format | the page table, K/V arrays, NVFP4 | the pooled range, fp16 |
 | block scores for the magnifier | the indexer's selection of a chunk's probe rows (`Tiers::magnify` takes its ids) | the generic probe |
-| the answer's queries for the magnifier | the decode windows keep the last 64 positions' indexer queries (`answer_rows`); every `--kv-magnifier-follow` tokens the newest 16 choose again | the far tier's probe during decode |
+| the answer's queries for the magnifier | the decode windows keep the last 64 positions' indexer queries (`answer_rows`), the indexer scores the newest 16 (`FollowScore`), the session calls `before_window` between windows | the far tier's probe during decode |
 | keys of the zone (`ScoreKeys`) | the indexer's pooled FP16 keys, scored by the indexer | none (no zone) |
 | positional transform of stored keys | RoPE removed and applied with the rope table's angles | the same function |
 | conversation boundary | the server's (`keep_conversation`, a read from 0) | the same |
@@ -160,9 +198,10 @@ bytes E2M1 nibbles (value j the low nibble of byte j, j + 16 the high one); valu
 
 ## Flags (one set, every model that implements the hooks)
 
-`--kv-window N`, `--kv-magnifier-cells N`, `--kv-magnifier-follow N` (QSA models; the dense far tier always follows),
-`--kv-archive-dir DIR`, `--kv-archive-codec FILE|none`,
-`--kv-archive-exact on|off` (exact records beside the codec's), `--kv-archive-memory on|off` (parts and the memory zone), `--kv-packed kitty|off` (the packed form, step 3). Rows in
+`--kv-window N`, `--kv-magnifier-cells N`, `--kv-magnifier-follow N` (QSA models: a choice every N answered tokens beside
+the windows, 0: only prompts choose; the dense far tier always follows), `--kv-archive-dir DIR`,
+`--kv-archive-codec FILE|none`, `--kv-archive-exact on|off` (exact records beside the codec's),
+`--kv-archive-memory on|off` (parts and the memory zone), `--kv-packed kitty|off` (the packed form, step 3). Rows in
 `data/flags.toml` for the models that implement the hooks. No environment variables.
 
 ## Tests
@@ -171,7 +210,9 @@ Built:
 
 - CPU: `kv_tiers_block_ring_test`, `kv_tiers_tier_table_test` (start from the ring, entries, changed ranges, sync,
   a random run), `kv_tiers_magnifier_test` (heat, decay, ties, the held margin, votes, the schedule),
-  `kv_tiers_part_store_test` (plus codec marks and live files).
+  `kv_tiers_part_store_test` (plus codec marks and live files), `kv_tiers_follow_rule_test` (when a choice is asked for,
+  lands and is dropped), `kv_tiers_chooser_test` (an answer's choice against the pieces of a prompt's, bit for bit),
+  `kv_tiers_record_reads_test` (pieces, short files, second tries, cancel, stop).
 - GPU: `qsa_tier_select_parity`: every QSA scorer with a table of hidden, host and permuted exact entries against itself
   with no table and the same blocks masked on the host (scores bitwise, hidden `-inf`, top-k ids bitwise, no cell of a
   hidden block). `kvtc_nvfp4_parity`: the codec's pages against `kv_append_q4` / `kv_gather_q4_step` with `fp4` (writer
@@ -180,7 +221,11 @@ Built:
   window), `kv_tiers_union_test` (the MEMORY mode's prompt path: a chunk's packed blocks decoded into the reserved
   slots byte for byte as `Codec::decompress` decodes them, every entry back after; past the slots nothing changed, or
   when asked the most chosen decoded and the rest hidden), `kv_tiers_exact_test` (blocks the magnifier brings back
-  against what was archived: byte for byte with the exact records, not without them).
+  against what was archived: byte for byte with the exact records, not without them), `kv_tiers_follow_test` (random
+  conversations on tiers that follow the answer beside tiers that get the same choices between two windows: the same
+  blocks visible and the right cells in them after every step, with delays in the scores, the choosing and the reads;
+  lost records, failed asks, layers that go under a choice). `kv_pages_parity`: the page copies and the table updates
+  against the CPU. `qsa_scores_parity` scores 16 rows of 245,152 blocks with every scorer.
 
 Step 3: GQA decode, decode MMA, window and prompt (f16, i8) with blocks exact by identity, exact in a ring slot, packed,
 hidden and host, at head widths 64, 128 and 256; the packed form against a CPU reference over the decoded pages

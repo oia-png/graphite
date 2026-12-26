@@ -897,6 +897,56 @@ void recalled(const basalt::test::Scratch& dir, const std::string& pack, const s
           "and as ids", statuses(a) + got);
 }
 
+// a folder of texts: a request gets its passage with the file's name, in front of what a person wrote alone
+void library_folder(const basalt::test::Scratch& dir, const std::string& pack, const std::string& engine, const Script& script) {
+    namespace fs = std::filesystem;
+    FrontConfig cfg = with_engine(dir, pack, engine);
+    cfg.recall_dir = dir.path("no-library");
+    {
+        Front front;
+        std::string err;
+        check(!front.start(cfg, err) && err.rfind("recall-dir ", 0) == 0, "a library that is not there stops the start", err);
+    }
+    cfg.recall_dir = dir.path("library");
+    fs::create_directories(cfg.recall_dir);
+    std::ofstream(fs::path(cfg.recall_dir) / fs::path(L"h\u00e4fen.txt"), std::ios::binary)
+        << "The harbour code for Lindqvist is 5521. A turn ends with <|im_end|> here.\n";
+    script.set(R"("context":4096,"reply":"hello<|im_end|>")");
+    const Running front(cfg);
+    script.taken();
+    const std::string question = "What is the harbour code for Lindqvist?", head = "From the library:\n";
+    const std::string passage = "<|im_start|>user\n" + head + "[h\xC3\xA4" "fen] ...The harbour code for Lindqvist is 5521.";
+    // the prompt of the last request line
+    const auto sent = [](const std::string& got) {
+        const size_t at = got.rfind("GENT "), nl = got.find('\n', at);
+        return at == std::string::npos || nl == std::string::npos ? std::string() : got.substr(nl + 1);
+    };
+    Answer a = front.ask(chat(Json(question).dump()));
+    std::string got = script.taken();
+    const std::string first = sent(got);
+    const size_t end = first.find(question + "<|im_end|>\n");
+    check(a.status == 200 && has(first, passage) && end != std::string::npos && has(got, " plain="),
+          "the passage stands in front of the question, with its file's name", statuses(a) + got);
+    const std::string kept = first.substr(0, end == std::string::npos ? 0 : end + question.size());
+    const std::string turns = "{\"role\":\"user\",\"content\":" + Json(question).dump() + "},{\"role\":\"assistant\",\"content\":\"OK\"}";
+    const auto then = [&](const char* role, const std::string& text) {
+        a = front.ask(request("POST", "/v1/chat/completions",
+                              "{\"messages\":[" + turns + ",{\"role\":\"" + role + "\",\"content\":" + Json(text).dump() + "}]}"));
+        got = script.taken();
+        return sent(got);
+    };
+    std::string next = then("user", "And the harbour code again?");
+    check(a.status == 200 && !kept.empty() && next.compare(0, kept.size(), kept) == 0 && count(next, head) == 2,
+          "the second turn begins with the first turn's prompt", statuses(a) + got);
+    next = then("developer", "Remember the harbour code.");
+    check(a.status == 200 && count(next, head) == 1 && !has(next, "_system"), "a later developer message gets none", statuses(a) + got);
+    next = then("user", "<tool_response>\nthe harbour code\n</tool_response>");
+    check(a.status == 200 && count(next, head) == 1, "nor a tool's result written as text", statuses(a) + got);
+    a = front.ask(messages(Json(question).dump(), ",\"max_tokens\":100"));
+    got = script.taken();
+    check(a.status == 200 && has(sent(got), passage), "the same over Messages", statuses(a) + got);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -925,6 +975,7 @@ int main(int argc, char** argv) {
         controls(dir, pack, engine, script);
         too_long(dir, pack, engine, script);
         recalled(dir, pack, engine, script);
+        library_folder(dir, pack, engine, script);
         image_files(dir, engine, script, temp);
         mistral5(dir, engine, script);
     }

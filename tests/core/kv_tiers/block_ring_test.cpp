@@ -1,6 +1,6 @@
 // The slot bookkeeping of the K/V tiers (block_ring.hpp): a fresh ring holds the first blocks on their own pages and
 // hands out the rest in order, the lowest free page first (a follow-up turn stays on backed pages), give_up/take keep
-// the map both ways, the dirty range covers exactly the touched blocks,
+// the map both ways, the dirty range covers exactly the touched blocks, a page passes from one block to another,
 // the coldest blocks come by heat then age and skip the kept ones, pages popped for a failed read go back, and a long
 // random run never loses or doubles a page.
 #include "basalt/core/kv_tiers/block_ring.hpp"
@@ -66,6 +66,15 @@ void give_take_and_dirty() {
     r.reset();
     CHECK(r.dirty_lo() == 0 && r.dirty_hi() == 15);
     CHECK(r.page_of(9) == -1 && r.page_of(2) == 2 && r.consistent());
+}
+
+void page_handed_over() {
+    BlockRing r;
+    r.init(16, 6);
+    CHECK(r.hand_over(3, 11) == 3);
+    CHECK(!r.resident(3) && r.page_of(11) == 3 && r.block_on(3) == 11);
+    CHECK(r.dirty_lo() == 3 && r.dirty_hi() == 11);   // the entries of both
+    CHECK(r.free_pages() == 0 && r.consistent());
 }
 
 void coldest_order() {
@@ -135,8 +144,15 @@ void random_run_keeps_every_page() {
     std::vector<float> heat(500);
     for (int step = 0; step < 20000; ++step) {
         const int64_t b = (int64_t) (rng() % 500);
-        switch (rng() % 4) {
+        switch (rng() % 5) {
             case 0: r.give_up(b); break;
+            case 4: {
+                const int64_t to = (int64_t) (rng() % 500);
+                if (!r.resident(b) || r.resident(to)) break;
+                const int32_t p = r.page_of(b);
+                CHECK(r.hand_over(b, to) == p && r.page_of(to) == p && r.block_on(p) == to && !r.resident(b));
+                break;
+            }
             case 1:
                 if (!r.resident(b) && r.free_pages() > 0) r.take(b);
                 break;
@@ -169,6 +185,7 @@ void random_run_keeps_every_page() {
 int main() {
     fresh_ring();
     give_take_and_dirty();
+    page_handed_over();
     coldest_order();
     failed_read_gives_pages_back();
     follow_up_stays_backed();

@@ -693,6 +693,12 @@ add_executable(kvtc_gram_parity tests/kernels/kvtc_gram_parity.cpp)
 target_include_directories(kvtc_gram_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kvtc_gram_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kvtc_gram_parity COMMAND kvtc_gram_parity)
+# the K/V tiers' page copies and table updates against the same loops on the CPU (synthetic, no model)
+add_executable(kv_pages_parity tests/kernels/kv_pages_parity.cpp)
+target_include_directories(kv_pages_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_pages_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_pages_parity COMMAND kv_pages_parity)
+set_tests_properties(kv_pages_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 # MXFP4 down matrices by hidden unit back to rows on the card, against the processor's
 add_executable(mxfp4_units_rows_parity tests/kernels/mxfp4_units_rows_parity.cpp)
 target_include_directories(mxfp4_units_rows_parity PRIVATE ${_gpu_include_directories})
@@ -712,6 +718,13 @@ target_include_directories(kv_tiers_group_test PRIVATE ${_gpu_include_directorie
 target_link_libraries(kv_tiers_group_test PRIVATE kv_tiers ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_tiers_group_test COMMAND kv_tiers_group_test)
 set_tests_properties(kv_tiers_group_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+# the magnifier following an answer beside its windows against the same choices made between them: the same blocks at
+# every boundary, whatever the scores and the reads take; lost records, layers that go while a choice is under way
+add_executable(kv_tiers_follow_test tests/core/kv_tiers/tiers_follow_test.cpp)
+target_include_directories(kv_tiers_follow_test PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_tiers_follow_test PRIVATE kv_tiers ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_tiers_follow_test COMMAND kv_tiers_follow_test)
+set_tests_properties(kv_tiers_follow_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 # exact records beside the codec's (--kv-archive-exact): what the magnifier brings back is what was archived, bit for bit;
 # without them it is not (the same calibration file as below; skipped without one)
 add_executable(kv_tiers_exact_test tests/core/kv_tiers/tiers_exact_test.cpp)

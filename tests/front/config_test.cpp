@@ -69,6 +69,22 @@ void configs(const basalt::test::Scratch& dir) {
     refused("a server option in a model's entry is refused", load("", R"("max-queue":4)"), "max-queue");
     got = load(R"("server":{"max-queue":4,"cors-origin":["http://a"]})");
     check(got.empty(), "an option of the Python server alone does not stop the start (it is warned about)", got);
+    namespace fs = std::filesystem;
+    const auto at = [](const fs::path& p) { return p.lexically_normal().string(); };
+    got = load("", R"("recall-dir":"notes")");
+    check(got.empty() && cfg.recall_dir == at(dir.path("notes")), "a relative recall-dir is beside the config", got + cfg.recall_dir);
+    got = load(R"("engine":{"recall-dir":"notes"})");
+    check(got.empty() && cfg.recall_dir == at(dir.path("notes")), "also from the engine block", got + cfg.recall_dir);
+    got = load("", "\"recall-dir\":" + Json(dir.path("elsewhere")).dump());
+    check(got.empty() && cfg.recall_dir == dir.path("elsewhere"), "an absolute one stays", got + cfg.recall_dir);
+    for (const char* bad : {R"("recall-dir":false)", R"("recall-dir":7)", R"("recall-dir":["a","b"])"})
+        refused("a recall-dir that is no path is refused", load("", bad), "recall-dir");
+    std::string err;
+    cfg = FrontConfig();
+    check(model_config("m.basalt", {"--recall-dir", "007"}, cfg, err) && cfg.recall_dir == at(fs::current_path() / "007"),
+          "a folder named like a number keeps its name", err + cfg.recall_dir);
+    err.clear();
+    check(!model_config("m.basalt", {"--recall-dir"}, cfg, err) && err.find("recall-dir") != std::string::npos, "recall-dir without a folder is refused", err);
 }
 
 }  // namespace
