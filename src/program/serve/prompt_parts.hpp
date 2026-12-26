@@ -86,6 +86,19 @@ inline int64_t hold_boundary(const std::vector<int64_t>& ids, int64_t kept, int6
     return kept - 1;
 }
 
+/// Where a long read stops before the last message of the prompt, the one the turn checkpoint `turn_at` lies behind: with
+/// that message written anew, or another asked in its place, the chat resumes there and not at the start of the read.
+/// -1 when fewer than `worth` tokens are read before it (ModelSession::asked_stop_tokens; 0: the model wants no such stop).
+inline int64_t asked_boundary(const std::vector<int64_t>& ids, int64_t read_from, int64_t turn_at, int64_t turn_token,
+                              int64_t reply_role, int64_t worth) {
+    if (worth <= 0) return -1;
+    // (a turn token that opens no reply opened this message: the turn checkpoint is before it)
+    if (turn_token < 0 || turn_at <= 0 || (reply_role < 0 && ids[(size_t) turn_at] == turn_token)) return -1;
+    for (int64_t i = turn_at - 1; i >= read_from + worth; --i)
+        if (ids[(size_t) i] == turn_token) return i;
+    return -1;
+}
+
 /// The chain's root of a prompt read from token 0: its first turn boundary below `below` (the end of the system prompt,
 /// with the tools), when at least `min_tokens` precede it; -1 for none.  A boundary whose role is `reply_role` opens
 /// the model's own reply: that is the new turn's header (a prompt with no system turn), which no other chat shares, so

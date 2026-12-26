@@ -135,8 +135,10 @@ public:
     /// A message's kept note follows its pages in every request. `side`: what to read alone, when the last message asks,
     /// stands behind no tool's result, pages were found for it and no note is kept yet. `write_pages` false: the pages are
     /// only looked for, where some are found behind the newest `window` tokens, and the prompt gets the notes alone.
+    /// `shelf_most`: tokens the library's passages of all messages may take together (0: no bound); a message whose
+    /// passages would pass it, after those of the messages before it, gets none.
     int64_t apply(Json& messages, int64_t window, int tokens, const Count& count, std::string* last = nullptr, Side* side = nullptr,
-                  bool write_pages = true);
+                  bool write_pages = true, int64_t shelf_most = 0);
     /// Keeps the note of the message `side` was asked for, as it is written (empty: it has none). The first one stays.
     void keep_note(uint64_t key, std::string note);
     /// That message's note; none when it was not asked for.

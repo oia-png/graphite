@@ -103,6 +103,9 @@ Flow Request::read_prompt() {
         if (held && turn_anchor) mark_turn_anchor(runtime_.checks, hold_at);
         if (held || hold_at > read_from) turn_anchor = false;   // the anchor is there, not at this turn's end
     }
+    asked_at = side_at > 0 ? -1
+                           : asked_boundary(ids, read_from, turn_at, runtime_.o.turn_token, runtime_.o.reply_role_token,
+                                            runtime_.slot_session(0).asked_stop_tokens());
     limit_parts();
     at = read_from;
     // the last window of the last windowed part carries the last prompt token too: the first generated
@@ -110,7 +113,7 @@ Flow Request::read_prompt() {
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
-    std::array<int64_t, 6> stops{root_at, hold_at, media_prefix_at, media_at, turn_at, n - 1};
+    std::array<int64_t, 7> stops{root_at, hold_at, asked_at, media_prefix_at, media_at, turn_at, n - 1};
     std::sort(stops.begin(), stops.end());
     const auto side = [&] { return side_at > 0 && !side_on && !cancelled && at == side_at ? side_begin() : Flow::proceed; };
     for (const int64_t to : stops) {

@@ -435,6 +435,29 @@ int run_prompt_parts_test() {
         check(hold_boundary(q, user + 2, -1) == user + 1, "no turn token known: a token before the pages");
         check(hold_boundary(q, header, kTurn) == header - 1, "no header near: the same");
         check(hold_boundary(q, 0, kTurn) == -1 && hold_boundary(q, qn, kTurn) == -1, "nothing said, or nothing after it: no checkpoint");
+        // a long conversation read at once stops before its last message as well, so that another in its place is cheap
+        using basalt::program::serve::asked_boundary;
+        std::vector<int64_t> talk;
+        turn(talk, kSystem, 30);
+        turn(talk, kUser, 20000);
+        turn(talk, kReply, 100);
+        const int64_t asked = (int64_t) talk.size();
+        turn(talk, kUser, 40);
+        const int64_t reply = (int64_t) talk.size();
+        turn(talk, kReply, 4);
+        constexpr int64_t kWorth = 16384;
+        check(asked_boundary(talk, 0, reply, kTurn, kReply, kWorth) == asked,
+              "before the last message, not before the reply's header");
+        check(asked_boundary(talk, 0, reply, kTurn, kReply, 0) == -1, "a model that asks for no such stop: read in one part");
+        check(asked_boundary(talk, asked - 100, reply, kTurn, kReply, kWorth) == -1, "little read before it: no checkpoint");
+        check(asked_boundary(talk, asked, reply, kTurn, kReply, kWorth) == -1, "the read starts there: no checkpoint");
+        check(asked_boundary(talk, 0, reply - 1, kTurn, -1, kWorth) == asked,
+              "a template without a reply header: the same place");
+        check(asked_boundary(talk, 0, asked, kTurn, -1, kWorth) == -1, "the turn checkpoint is before the message already");
+        check(asked_boundary(talk, 0, -1, kTurn, kReply, kWorth) == -1 &&
+                  asked_boundary(talk, 0, reply, -1, kReply, kWorth) == -1,
+              "no turn checkpoint, or no turn token known: no checkpoint");
+        check(asked_boundary(q, 0, header, kTurn, kReply, kWorth) == -1, "a short prompt: no checkpoint");
     }
     {
         using basalt::program::serve::idle_tail;

@@ -351,6 +351,9 @@ private:
     void side_end() override;
     bool side_back();
     Flow set_sampling() override;
+    void prompt_parts_begin() override;
+    bool begins_anew(int64_t from) override;
+    std::vector<int32_t> told_ids() const;
     Flow read_to(int64_t to) override;
     Flow read_windows(int64_t to, int fw);
     basalt::model::Result read_beside(basalt::model::PrefillRequest& pr, bool& failed);

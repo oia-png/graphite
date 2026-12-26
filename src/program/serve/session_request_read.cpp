@@ -111,6 +111,22 @@ Flow SessionRequest::prepare_image() {
     return Flow::proceed;
 }
 
+// The prompt as the model is told it: the ids, and for a picture's rows its content.
+std::vector<int32_t> SessionRequest::told_ids() const {
+    std::vector<int32_t> told(ids32.begin(), ids32.begin() + n);
+    for (const Block& b : blocks_)
+        for (int64_t k = 0; k < b.n_rows; ++k) {
+            const uint64_t of[2] = {b.hash, (uint64_t) k};
+            told[(size_t) (b.at + k)] = (int32_t) (fnv1a(of, sizeof of) | 0x80000000u);
+        }
+    return told;
+}
+
+// The model hears the whole prompt before its first part is read.
+void SessionRequest::prompt_parts_begin() { rt_.session().prompt_tokens(told_ids().data(), n, at); }
+
+bool SessionRequest::begins_anew(int64_t from) { return rt_.session().begins_anew(told_ids().data(), n, from); }
+
 // Positions at..to: text through the model's prompt path, or a short part before the last token as decode windows,
 // pictures as rows, then the checkpoint of a turn or root part.
 Flow SessionRequest::read_to(int64_t to) {
@@ -192,6 +208,8 @@ Flow SessionRequest::read_to(int64_t to) {
                                      : 16384;
     const bool cap_span = can_yield || blocks_.size() > 64;
     const bool one_part = to - at < rt_.session().prefill_between_min_rows();
+    const bool goes_on = req_reply > 0 && read_from >= req_reply;
+    const bool asks = !goes_on && side_at <= 0 && to == turn_at;
     while (at < to) {
         const bool has_block_in_span = next_block_ < blocks_.size() && blocks_[next_block_].at < to &&
                                        blocks_[next_block_].at + blocks_[next_block_].n_rows <= to;
@@ -202,7 +220,7 @@ Flow SessionRequest::read_to(int64_t to) {
         basalt::model::Result r;
         // Every span reports from its own start, even when the model reuses a prompt workspace.
         basalt::model::PrefillRequest pr;
-        pr.goes_on = req_reply > 0 && read_from >= req_reply;
+        pr.goes_on = goes_on;
         const int64_t base = at;
         pr.progress = [this, base](int k) {
             runtime_.pp_reached = std::max(runtime_.pp_reached, base + k);
@@ -244,6 +262,7 @@ Flow SessionRequest::read_to(int64_t to) {
             after_image = true;
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
+            pr.asks = asks && end == to;
             pr.pos = at;
             pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
@@ -282,6 +301,7 @@ Flow SessionRequest::read_to(int64_t to) {
             const int64_t end = gs.end;
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
+            pr.asks = asks && end == to;
             pr.pos = at;
             pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;

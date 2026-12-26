@@ -140,6 +140,24 @@ void row_best() {
     CHECK(add_row_best(best, 4, 2, 4, 1, 4, v) == 1);   // out of the range: block 6 is left alone
 }
 
+void zone_swaps() {
+    // an empty zone is filled whole whatever a probe may replace, the hottest first
+    std::vector<float> heat = {.1f, .9f, .3f, .8f, .2f, .7f, .6f, .5f};
+    const std::vector<int32_t> order = {1, 3, 5, 6};
+    ZoneSwap s = zone_swap(order, {-1, -1, -1, -1}, heat, 1);
+    CHECK((s.incoming == order) && (s.slots == std::vector<int32_t>{0, 1, 2, 3}));
+    // a full one keeps what is still wanted and gives up its coldest, no more than it may
+    s = zone_swap(order, {0, 3, 2, 4}, heat, 2);
+    CHECK((s.incoming == std::vector<int32_t>{1, 5}) && (s.slots == std::vector<int32_t>{0, 3, 2}));
+    // half empty: the empty slots, then as many more as it may
+    s = zone_swap(order, {2, -1, 0, -1}, heat, 1);
+    CHECK((s.incoming == std::vector<int32_t>{1, 3, 5}) && (s.slots == std::vector<int32_t>{1, 3, 2, 0}));
+    s = zone_swap(order, {1, 3, 5, 6}, heat, 4);
+    CHECK(s.incoming.empty() && s.slots.empty());
+    s = zone_swap({7}, {-1, -1}, heat, 0);   // fewer wanted than slots
+    CHECK((s.incoming == std::vector<int32_t>{7}) && s.slots.size() == 2);
+}
+
 void schedule() {
     ProbeSchedule s;
     // a long read: the zone at the first chunk, then every kZoneEvery tokens and at the last chunk; the own archive at
@@ -174,7 +192,7 @@ void schedule() {
     CHECK(t.at(500, 530, 500, 30, 2, true, false).zone);
     CHECK(!t.at(500, 530, 510, 20, 2, true, false).zone);
     CHECK(t.at(500, 540, 500, 40, 2, true, false).zone);   // another question on top of the same past
-    CHECK(!t.at(700, 717, 700, 17, 2, true, false, true).zone);   // its thinking closed: the reply goes on
+    CHECK(!t.at(700, 717, 700, 17, 2, true, false, ReadOf::Reply).zone);   // its thinking closed: the reply goes on
     CHECK(t.at(800, 830, 800, 30, 2, true, false).zone);
     CHECK(!t.at(900, 910, 900, 10, 2, true, false).zone);   // a turn read in parts: the first is short, the next one chooses
     CHECK(t.at(910, 940, 910, 30, 2, true, false).zone);
@@ -184,6 +202,21 @@ void schedule() {
     CHECK(t.at(0, 100, 0, 100, 2, true, false).zone);   // a longer one chooses again
     CHECK(!t.at(0, 120, 0, 120, 2, false, false).own);
     CHECK(t.at(0, 120, 0, 120, 3, true, false).zone);
+    // the question behind the text read before it chooses at any length, the reply's header behind it does not, nor does a
+    // part that is not said to be the question
+    ProbeSchedule q;
+    CHECK(q.at(0, 20000, 0, 20000, 1, true, false).zone);
+    CHECK(q.at(20000, 20009, 20000, 9, 1, true, false, ReadOf::Question).zone);
+    CHECK(!q.at(20009, 20014, 20009, 5, 1, true, false).zone);
+    CHECK(q.at(30000, 30200, 30000, 200, 1, true, false).zone);   // the next turn: the last answer, then the question
+    CHECK(q.at(30200, 30240, 30200, 40, 1, true, false, ReadOf::Question).zone);
+    CHECK(!q.at(30240, 30245, 30240, 5, 1, true, false).zone);
+    CHECK(!q.at(30245, 30285, 30245, 40, 1, true, false).zone);
+    // another one in its place, shorter than a turn that chooses; a long one chooses with its first rows and its last
+    CHECK(q.at(30200, 30206, 30200, 6, 1, true, false, ReadOf::Question).zone);
+    CHECK(q.at(31000, 41000, 31000, 4000, 1, true, false, ReadOf::Question).zone);
+    CHECK(!q.at(31000, 41000, 35000, 4000, 1, true, false, ReadOf::Question).zone);
+    CHECK(q.at(31000, 41000, 39000, 2000, 1, true, false, ReadOf::Question).zone);
 }
 }  // namespace
 
@@ -194,6 +227,7 @@ int main() {
     planned_heat();
     votes();
     row_best();
+    zone_swaps();
     schedule();
     if (failures == 0) std::printf("magnifier_test: ok\n");
     return failures == 0 ? 0 : 1;

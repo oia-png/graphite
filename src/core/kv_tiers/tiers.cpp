@@ -1,7 +1,9 @@
 // src/core/kv_tiers/tiers.cpp - see include/basalt/core/kv_tiers/tiers.hpp.
 #include "basalt/core/kv_tiers/tiers.hpp"
 #include "follow.hpp"
+#include "part_search.hpp"
 #include "basalt/core/kv_tiers/kvtc_tap.hpp"
+#include "basalt/core/kv_tiers/part_pool.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -9,6 +11,7 @@
 #include "basalt/kernels/kvtc.hpp"
 #include "basalt/kernels/kvtc_union.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -32,13 +35,14 @@ constexpr int64_t kZoneCells = 16384;          // the most cells a conversation'
 constexpr int64_t kUnionSlots = 2048;          // MEMORY: a layer's slots for the packed blocks a prompt chunk decodes
 constexpr int64_t kUnionList = 65536;          // the packed blocks a chunk's rows choose, listed at most
 constexpr int64_t kMinPartCells = 4096;        // a conversation shorter than this is not kept as a part
-constexpr int64_t kPartsSearched = 262144;     // the newest parts' blocks the zone searches
-constexpr uint64_t kPartsDiskBytes = 20ull << 30;   // the parts on disk at most (the oldest go first)
-constexpr int64_t kScoreRows = 32768;          // part blocks a scoring pass takes
-constexpr int64_t kProbeRows = 64;
-constexpr int64_t kRowTop = 512;               // blocks a probe row picks among the parts (as its own selection does)
-// the most part blocks a probe brings into the zone (the hottest), in place of the coldest it holds: a few probes
-// converge on the same zone without reading a whole zone from disk at each
+constexpr int64_t kPartsSearched = 1048576;    // the parts' blocks the zone searches at most, the newest
+constexpr int64_t kPartsSearchedLeast = 262144;   // and however little RAM is free
+constexpr int64_t kSearchRamShare = 4;         // between the two their keys take up to 1/N of the free RAM
+constexpr uint64_t kPartsDiskBytes = 20ull << 30;   // the parts on disk at most (the ones longest without use go first)
+constexpr int64_t kRowFirst = 16;              // of a probe row's picks its best, that no common vote pushes out of the zone
+// the most blocks of the zone a probe replaces (the coldest, by the hottest newcomers): a few probes converge on the same
+// zone without reading a whole zone from disk at each. Empty slots are filled whatever their number: the first question
+// of a new conversation has no earlier probe to lean on.
 constexpr int64_t kZoneSwapMax = 1024;
 constexpr int64_t kFollowBlocks = 2048;        // the most blocks a layer's choice brings back while the model answers
 constexpr uint64_t kFollowCoded = 8ull << 20;  // and its room for records where only the codec's are kept
@@ -73,7 +77,7 @@ struct Layer {
     const float* sin_tab = nullptr;
     int n_rot = 0;
     double rope_base = 0;
-    std::vector<int32_t> zone_src;     // the searched part block each zone slot holds (-1: none)
+    std::vector<int32_t> zone_src;     // the searched part block each zone slot holds (-1: none that is known)
     std::vector<uint16_t> zone_half;   // the zone's block keys, RoPE removed [slot][key_dim]
     Magnifier part_heat;               // per searched part block
     uint32_t* d_votes = nullptr;       // --exp kv_refocus: the decode windows' picks since the last choice
@@ -128,14 +132,15 @@ struct Tiers::State {
     int64_t zone = 0;                          // the current conversation's zone, blocks
     int64_t epoch = 0;                         // conversations begun
     PartStore store;                           // the parts folder: earlier conversations
-    std::vector<std::vector<uint16_t>> pool;   // searched blocks' keys per layer [n][key_dim] (RoPE removed)
-    std::vector<int32_t> src_part, src_block;  // each searched block's part (index into store.parts()) and block
+    PartPool pool;                             // the searched blocks' keys (RoPE removed)
+    std::unique_ptr<PartSearch> search;        // and their scoring on the card
     std::set<int64_t> bad_parts;               // parts whose records could not be read: left out of the zone
-    uint16_t* d_half = nullptr;                // the parts' scoring scratch
-    __half* d_keys = nullptr;
-    float* d_scores = nullptr;
-    std::vector<float> h_scores;
     std::vector<uint8_t> zrecs;                // records of the blocks a zone takes
+    // the tokens in the sequence, one a position from the conversation's start (its prompt's before they are read; fewer
+    // than there are cells: the rest are not known), and their chain as far as it was asked for
+    std::vector<int32_t> tokens;
+    std::vector<uint64_t> chain;
+    std::vector<int32_t> next_tokens;          // the prompt that begins the next conversation
     // --memory: the coded blocks' second copy, in a pool of records on the card that decode attention reads
     int64_t memory_cells = 0;
     uint8_t* d_pool = nullptr;   // [packed.slots()][record]
@@ -179,7 +184,7 @@ struct Tiers::State {
     FollowRule rule;
     std::vector<Layer*> followed;     // the layers of the choice under way
     bool landing = false;
-    bool goes_on = false;             // the read under way goes on with the model's own reply (read_goes_on)
+    ReadOf read_of = ReadOf::Text;    // what the read under way is
     double ask_ms = 0;
     int64_t unread = 0;               // blocks this conversation's choices could not read back
 
@@ -215,8 +220,15 @@ struct Tiers::State {
     bool bring_back(Layer& L, std::vector<int32_t>& blocks, std::string& err);
     bool place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo, int64_t b_hi, int64_t b_keep, const Drain& drain,
                bool& synced, std::string& err);
-    bool search_parts();
-    bool keep_part(int64_t first, int64_t end_b, int64_t& id, std::string& why);
+    void tokens_from(int64_t pos, const int32_t* ids, int64_t n);
+    const std::vector<uint64_t>& live_chain() {
+        extend_chain(chain, tokens.data(), (int64_t) tokens.size(), page);
+        return chain;
+    }
+    void search_parts(int64_t id = 0, std::vector<uint16_t> keys = {});
+    std::string searched_line() const;
+    bool empty_records(std::string& why);
+    bool keep_part(int64_t first, int64_t end_b, const std::vector<uint64_t>& of, int64_t& id, std::string& why);
     bool keep_current(const std::vector<Layer*>& Ls, int64_t cells, const Drain& drain, std::string& err);
     bool magnify_blocks(Layer& L, const int32_t* blocks, int64_t n, std::string& err, int64_t max_new = INT64_MAX);
     uint64_t vote_bytes(const Layer& L) const { return (uint64_t) (L.blocks + basalt::kernels::kVoteSums) * 4; }
@@ -261,6 +273,7 @@ void Tiers::State::close_live() {
 
 Tiers::State::~State() {
     end_follow();
+    if (basalt::core::gpu_left_running()) (void) search.release();
     close_live();
     cudaFree(d_pool);
     for (auto& L : layers)
@@ -639,45 +652,63 @@ bool Tiers::State::place(const std::vector<Layer*>& Ls, int64_t lo, int64_t b_lo
     return true;
 }
 
-// the searched set: the newest parts whose blocks fit kPartsSearched (their keys read into RAM); a part whose keys
-// cannot be read is left out
-bool Tiers::State::search_parts() {
-    const size_t nl = order.size();
-    const std::vector<PartInfo>& parts = store.parts();
-    pool.assign(nl, {});
-    src_part.clear();
-    src_block.clear();
-    int64_t total = 0;
-    size_t from = parts.size();
-    while (from > 0 && total + (parts[from - 1].end - parts[from - 1].first) <= kPartsSearched) {
-        --from;
-        total += parts[from].end - parts[from].first;
-    }
-    std::vector<uint16_t> keys;
-    for (size_t pi = from; pi < parts.size(); ++pi) {
-        const PartInfo& p = parts[pi];
-        const int64_t n = p.end - p.first;
-        if (!store.read_keys(p, keys)) {
-            basalt::log::warn("basalt", "K/V archive: the keys of part %lld cannot be read: left out", (long long) p.id);
-            continue;
-        }
-        const size_t per = (size_t) (n * key_dim);
-        for (size_t l = 0; l < nl; ++l) pool[l].insert(pool[l].end(), keys.begin() + l * per, keys.begin() + (l + 1) * per);
-        for (int64_t b = p.first; b < p.end; ++b) {
-            src_part.push_back((int32_t) pi);
-            src_block.push_back((int32_t) b);
-        }
-    }
-    for (Layer* L : order) L->part_heat.init((int64_t) src_part.size(), kDecay, kHold);
-    bad_parts.clear();
-    return true;
+// `n` tokens at `pos` and nothing after them; the same tokens as those known already change nothing
+void Tiers::State::tokens_from(int64_t pos, const int32_t* ids, int64_t n) {
+    const int64_t have = (int64_t) tokens.size();
+    if (pos > have || (pos + n <= have && std::equal(ids, ids + n, tokens.begin() + pos))) return;
+    tokens.resize((size_t) pos);
+    tokens.insert(tokens.end(), ids, ids + n);
+    chain.resize(std::min(chain.size(), (size_t) (pos / page)));
 }
 
-// The conversation that ends as a part: its window coded to the live records (blocks from `first`), its block keys
-// with RoPE removed, both handed to the parts folder (meta last). False with `why` when any step fails; the live
+// the searched set: the newest blocks of the parts, as many as the RAM allows; `keys` are part `id`'s, just kept
+void Tiers::State::search_parts(int64_t id, std::vector<uint16_t> keys) {
+    pool.init((int64_t) order.size(), key_dim);
+    const uint64_t taken = (uint64_t) pool.blocks() * pool.block_bytes(), free = basalt::platform::available_memory(),
+                   reserve = basalt::platform::ram_reserve();
+    const uint64_t room = (std::max(free, reserve) - reserve + taken) / (uint64_t) kSearchRamShare;
+    const int64_t most = std::clamp((int64_t) (room / pool.block_bytes()), kPartsSearchedLeast, kPartsSearched);
+    pool.refresh(store, most, id, std::move(keys));
+    for (Layer* L : order) {   // the blocks have new numbers
+        L->part_heat.init(pool.blocks(), kDecay, kHold);
+        std::fill(L->zone_src.begin(), L->zone_src.end(), -1);
+    }
+    bad_parts.clear();
+}
+
+std::string Tiers::State::searched_line() const {
+    int64_t all = 0;
+    for (const PartInfo& p : store.parts()) all += p.end - p.first;
+    char s[200];
+    std::snprintf(s, sizeof s, "%lld blocks searched (%.0f MiB of RAM)", (long long) pool.blocks(),
+                  (double) ((uint64_t) pool.blocks() * pool.block_bytes()) / 1048576.0);
+    std::string line = s;
+    if (const int64_t left = all - pool.blocks() - pool.unread(); left > 0) {
+        std::snprintf(s, sizeof s, ", the %lld oldest blocks not searched: %s", (long long) left,
+                      pool.blocks() >= kPartsSearched ? "the most a search takes" : "the RAM free leaves no room");
+        line += s;
+    }
+    if (pool.unread() > 0) {
+        std::snprintf(s, sizeof s, ", %lld blocks left out: their keys cannot be read", (long long) pool.unread());
+        line += s;
+    }
+    return line;
+}
+
+// the codec's live records file, open and empty: nothing of a conversation that ended stays in the next one's
+bool Tiers::State::empty_records(std::string& why) {
+    if (follow != nullptr) follow->forget_files();
+    if (cf) std::fclose(cf);
+    cf = std::fopen(cpath.c_str(), "w+b");
+    if (cf == nullptr) why = "K/V archive: cannot create " + cpath;
+    return cf != nullptr;
+}
+
+// The blocks [first, end_b) of the conversation that ends, as a part: its window coded to the live records, its block
+// keys with RoPE removed, both handed to the parts folder (meta last). False with `why` when any step fails; the live
 // records file is open again either way.
-bool Tiers::State::keep_part(int64_t first, int64_t end_b, int64_t& id, std::string& why) {
-    if (!archive_to(end_b, why)) return false;
+bool Tiers::State::keep_part(int64_t first, int64_t end_b, const std::vector<uint64_t>& of, int64_t& id, std::string& why) {
+    if (!archive_to(zone + end_b, why)) return false;
     const int64_t n = end_b - first;
     std::vector<uint16_t> keys((size_t) (n * key_dim) * order.size());   // layer-major, as the parts folder keeps them
     std::vector<uint16_t> bits((size_t) (n * key_dim));                  // the card's FP16 keys
@@ -685,13 +716,13 @@ bool Tiers::State::keep_part(int64_t first, int64_t end_b, int64_t& id, std::str
     bool ok = true;
     for (size_t l = 0; l < order.size() && ok; ++l) {
         Layer* L = order[l];
-        ok = cudaMemcpyAsync(bits.data(), L->keys + first * key_dim, bits.size() * 2, cudaMemcpyDeviceToHost, stream) ==
-                 cudaSuccess &&
+        ok = cudaMemcpyAsync(bits.data(), L->keys + (zone + first) * key_dim, bits.size() * 2, cudaMemcpyDeviceToHost,
+                             stream) == cudaSuccess &&
              cudaStreamSynchronize(stream) == cudaSuccess;
         for (size_t j = 0; ok && j < bits.size(); ++j) rows[j] = basalt::kernels::f32_from_f16(bits[j]);
         for (int64_t i = 0; i < n && ok; ++i) {
             float* r = rows.data() + i * key_dim;
-            unrope_row(r, (first + i) * page, L->n_rot, L->rope_base);
+            unrope_row(r, (zone + first + i) * page, L->n_rot, L->rope_base);
             for (int d = 0; d < key_dim; ++d)
                 keys[l * rows.size() + (size_t) (i * key_dim + d)] = basalt::kernels::f16_from_f32(r[d]);
         }
@@ -703,32 +734,40 @@ bool Tiers::State::keep_part(int64_t first, int64_t end_b, int64_t& id, std::str
     if (follow != nullptr) follow->forget_files();
     std::fclose(cf);
     cf = nullptr;
-    ok = store.keep(first, end_b, keys, id, why);
-    cf = std::fopen(cpath.c_str(), "w+b");   // a fresh live file in both cases: the records were moved or dropped
-    if (cf == nullptr) {
-        why = "cannot create " + cpath;
-        return false;
-    }
-    if (ok) ok = search_parts();
+    ok = store.keep(first, end_b, of, keys, id, why);
+    if (!empty_records(why)) return false;   // in both cases: the records were moved or dropped
+    if (ok) search_parts(id, std::move(keys));
     return ok;
 }
 
-// The conversation in the sequence, [zone, cells), becomes a part when it is long enough and not kept already. Keeping
-// it is best effort: a failure is a warning. False only when the card's work could not be waited for.
+// The conversation in the sequence, [zone, cells), becomes a part when it is long enough and not kept already: whole, or
+// what follows the beginning it has from a part that stays (PartStore::plan). Keeping it is best effort: a failure is a
+// warning. False only when the card's work could not be waited for.
 bool Tiers::State::keep_current(const std::vector<Layer*>& Ls, int64_t cells, const Drain& drain, std::string& err) {
-    const int64_t first = zone;
-    const int64_t end_b = std::min(cells / page, Ls[0]->blocks);
+    const int64_t end_b = std::min(cells / page, Ls[0]->blocks) - zone;
     const bool keep = !skip_part;
     skip_part = true;   // kept, or not worth keeping: not again
-    if (!keep || !coded || !parts_on || (end_b - first) * page < kMinPartCells) return true;
+    if (!keep || !coded || !parts_on || end_b * page < kMinPartCells) return true;
     const auto t0 = std::chrono::steady_clock::now();
+    std::vector<uint64_t> of = live_chain();
+    of.resize(std::min(of.size(), (size_t) end_b));
+    const int64_t first = store.plan(of, end_b);
+    if (first > 0) store.touch(of);
+    if (first == end_b) {
+        search_parts();   // (in the order of use now)
+        basalt::log::info("basalt", "K/V archive: the conversation of %lld positions is in the parts already (a new ending "
+                          "under %lld is not kept); %zu parts, %s", (long long) (end_b * page), (long long) kMinPartCells,
+                          store.parts().size(), searched_line().c_str());
+        return true;
+    }
     if (!drain(err)) return false;
     std::string why;
     int64_t id = 0;
-    if (keep_part(first, end_b, id, why)) {
-        basalt::log::info("basalt", "K/V archive: the conversation of %lld positions became part %lld (%.0f ms); "
-                          "%zu parts, %zu blocks searched", (long long) ((end_b - first) * page), (long long) id,
-                          ms_since(t0), store.parts().size(), src_part.size());
+    if (keep_part(first, end_b, of, id, why)) {
+        const std::string rest = first > 0 ? ", but for the first " + std::to_string(first * page) + " an earlier one holds" : "";
+        basalt::log::info("basalt", "K/V archive: the conversation of %lld positions became part %lld%s (%.0f ms); "
+                          "%zu parts, %s", (long long) (end_b * page), (long long) id, rest.c_str(), ms_since(t0),
+                          store.parts().size(), searched_line().c_str());
     } else {
         basalt::log::warn("basalt", "K/V archive: the conversation was not kept as a part: %s", why.c_str());
     }
@@ -1153,13 +1192,9 @@ int Tiers::add_layer(const LayerSpec& spec, std::string& err) {
                               (double) a.codec.record_bytes() * (1048576.0 / (double) a.page) / 1048576.0);
         }
         a.zrecs.assign((size_t) (kvtc::Codec::kBatch * a.codec.record_bytes()), 0);
-        // the parts' scoring scratch (allocated while the layers are built)
-        if (cudaMalloc((void**) &a.d_half, (size_t) (kScoreRows * spec.key_dim) * 2) != cudaSuccess ||
-            cudaMalloc((void**) &a.d_keys, (size_t) ((kScoreRows + 2) * spec.key_dim) * sizeof(__half)) != cudaSuccess ||
-            cudaMalloc((void**) &a.d_scores, (size_t) (kProbeRows * (kScoreRows + 2)) * 4) != cudaSuccess) {
-            (void) cudaGetLastError();
-            err = "K/V archive: no room for the parts' scratch";
-            return -1;
+        if (a.zone_cells > 0) {
+            a.search = std::make_unique<PartSearch>();
+            if (!a.search->reserve(spec.key_dim, err)) return -1;
         }
         a.cpath = live_records_path(a.dir);
         a.cf = std::fopen(a.cpath.c_str(), "w+b");
@@ -1492,10 +1527,10 @@ ProbeSchedule::Due Tiers::probe_due(int layer, int64_t pos0, int64_t end, int64_
         L->heat.clear();   // a new conversation: nothing archived
         return {};
     }
-    return L->schedule.at(pos0, end, p0, T, a.epoch, has_zone, has_own, a.goes_on);
+    return L->schedule.at(pos0, end, p0, T, a.epoch, has_zone, has_own, a.read_of);
 }
 
-void Tiers::read_goes_on(bool on) { s_->goes_on = on; }
+void Tiers::read_is(ReadOf of) { s_->read_of = of; }
 
 bool Tiers::magnify(int layer, const int32_t* ids, int64_t rows, int64_t stride, const int32_t* width,
                     const int32_t* n_kv, int64_t p0, int64_t T, double probe_ms, bool log, std::string& err,
@@ -1536,17 +1571,50 @@ void Tiers::enable_parts() {
     if (!a.coded || a.parts_on) return;
     std::string err;
     const PartLayout layout{(uint64_t) a.codec.record_bytes(), (int64_t) a.order.size(), (int64_t) a.key_dim,
-                            a.codec.id()};
-    if (!a.store.open(a.dir, layout, kPartsDiskBytes, err) || !a.search_parts()) {
+                            a.codec.id(), kMinPartCells / a.page};
+    if (!a.store.open(a.dir, layout, kPartsDiskBytes, err)) {
         basalt::log::warn("basalt", "%s: no parts", err.c_str());
         return;
     }
+    a.search_parts();
     a.parts_on = true;
     a.skip_part = true;
     int64_t blocks = 0;
     for (const PartInfo& p : a.store.parts()) blocks += p.end - p.first;
-    basalt::log::info("basalt", "K/V archive: %zu parts of earlier conversations on disk (%lld positions), %zu blocks "
-                      "searched", a.store.parts().size(), (long long) (blocks * a.page), a.src_part.size());
+    basalt::log::info("basalt", "K/V archive: %zu parts of earlier conversations on disk (%lld positions); %s",
+                      a.store.parts().size(), (long long) (blocks * a.page), a.searched_line().c_str());
+}
+
+void Tiers::prompt_tokens(const int32_t* ids, int64_t n, int64_t from) {
+    State& a = *s_;
+    if (!a.parts_on) return;
+    if (from == 0) {
+        a.next_tokens.assign(ids, ids + n);
+        return;
+    }
+    a.next_tokens.clear();
+    a.tokens_from(0, ids, n);
+    a.tokens.resize((size_t) n);
+    a.chain.resize(std::min(a.chain.size(), (size_t) (n / a.page)));
+}
+
+bool Tiers::begins_anew(const int32_t* ids, int64_t n, int64_t from) {
+    State& a = *s_;
+    const int64_t most = a.zone_cells / a.page;
+    if (!a.parts_on || a.zone >= most) return false;
+    std::vector<uint64_t> of;
+    extend_chain(of, ids, n, a.page);
+    a.pool.beside(of);
+    const int64_t now = a.pool.candidates();
+    if (std::min(most, now) - a.zone < kMinPartCells / a.page || (now - a.zone) * a.page < from) return false;
+    basalt::log::info("basalt", "K/V archive: begun anew instead of going on from token %lld: the parts hold %lld positions "
+                      "besides this prompt, the zone has room for %lld", (long long) from, (long long) (now * a.page),
+                      (long long) (a.zone * a.page));
+    return true;
+}
+
+void Tiers::window_tokens(int64_t pos, const int32_t* ids, int64_t n) {
+    if (s_->parts_on) s_->tokens_from(pos, ids, n);
 }
 
 bool Tiers::keep_conversation(const std::vector<int>& layers, int64_t cells, const Drain& drain, std::string& err) {
@@ -1566,10 +1634,14 @@ int64_t Tiers::begin_conversation(const std::vector<int>& layers, int64_t cells,
     a.unread = 0;
     // keeping the old conversation is best effort: when it fails the new one still starts, without that part
     if (!a.keep_current(Ls, cells, drain, err)) return -1;
+    if (a.coded && !a.empty_records(err)) return -1;
     a.skip_part = false;   // the new conversation is kept when it ends
-    // the new conversation: a zone as large as the searched parts allow
+    // the new conversation: a zone as large as what the searched parts hold besides its own prompt allows
+    a.tokens = std::exchange(a.next_tokens, {});
+    a.chain.clear();
+    a.pool.beside(a.live_chain());
     a.end = 0;
-    a.zone = a.coded && a.parts_on ? std::min<int64_t>(a.zone_cells / a.page, (int64_t) a.src_part.size()) : 0;
+    a.zone = a.coded && a.parts_on ? std::min<int64_t>(a.zone_cells / a.page, a.pool.candidates()) : 0;
     a.arch_hi = a.zone;
     a.packed.reset();
     a.disk_hi = a.zone;
@@ -1589,101 +1661,64 @@ bool Tiers::zone_probe(int layer, int64_t R, const ScoreKeys& score, std::string
     State& a = *s_;
     a.drop_choice();
     Layer* L = a.at(layer);
-    const int64_t nS = (int64_t) a.src_part.size();
-    if (L == nullptr || a.zone == 0 || nS == 0) return true;
-    R = std::min(R, kProbeRows);
+    if (L == nullptr || a.zone == 0) return true;
+    // what the conversation holds itself is no memory: its prompt's blocks, and those it has written since
+    a.pool.beside(a.live_chain());
+    const int64_t nS = a.pool.candidates();
+    if (nS == 0) return true;
+    R = std::min(R, kZoneRows);
     const int dim = a.key_dim;
-    const std::vector<uint16_t>& pool = a.pool[(size_t) L->index];
-    const int64_t nominal = a.zone * a.page / 2 / a.page * a.page;   // the parts are scored as if in mid-zone
-    std::vector<std::vector<std::pair<float, int32_t>>> cand((size_t) R);
-    // a row's cut so far: no score at or under it can enter its kRowTop (the same picks, a fraction of the pushes)
-    std::vector<float> cut((size_t) R, -INFINITY);
     // --exp prefill_profile=1: a line a probe, its scoring, picking and loading times
     static const bool prof = basalt::core::exp_flag("prefill_profile", 0) != 0;
     const auto pt0 = std::chrono::steady_clock::now();
-    for (int64_t i0 = 0; i0 < nS; i0 += kScoreRows) {
-        const int64_t n = std::min(kScoreRows, nS - i0), stride = n + 2;
-        if (cudaMemcpyAsync(a.d_half, pool.data() + i0 * dim, (size_t) (n * dim) * 2, cudaMemcpyHostToDevice,
-                            a.stream) != cudaSuccess ||
-            cudaMemsetAsync(a.d_keys + n * dim, 0, (size_t) (2 * dim) * sizeof(__half), a.stream) != cudaSuccess)
-            break;
-        basalt::kernels::kvtc_pooled_rope(a.d_half, n, dim, L->n_rot, L->cos_tab, L->sin_tab, nominal, 0, a.d_keys,
-                                          a.stream);
-        if (!score(a.d_keys, n, a.d_scores, stride, a.stream, err)) return false;
-        a.h_scores.resize((size_t) (R * stride));
-        if (cudaMemcpyAsync(a.h_scores.data(), a.d_scores, a.h_scores.size() * 4, cudaMemcpyDeviceToHost, a.stream) !=
-                cudaSuccess ||
-            cudaStreamSynchronize(a.stream) != cudaSuccess)
-            break;
-        for (int64_t r = 0; r < R; ++r) {
-            auto& c = cand[(size_t) r];
-            const float* sc = a.h_scores.data() + r * stride;
-            const float f = cut[(size_t) r];
-            for (int64_t j = 0; j < n; ++j)
-                if (sc[j] > f) c.emplace_back(sc[j], (int32_t) (i0 + j));
-            if ((int64_t) c.size() > 2 * kRowTop) {
-                std::nth_element(c.begin(), c.begin() + kRowTop, c.end(), std::greater<>());
-                cut[(size_t) r] = c[(size_t) kRowTop].first;
-                c.resize((size_t) kRowTop);
-            }
-        }
-    }
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
-        err = std::string("K/V archive: scoring the parts failed: ") + cudaGetErrorString(e);
-        return false;
-    }
+    std::vector<PartSearch::Picks> cand;
+    // (the parts are scored as if in mid-zone)
+    const PartSearch::Turn turn{L->cos_tab, L->sin_tab, L->n_rot, a.zone * a.page / 2 / a.page * a.page};
+    if (!a.search->run(a.pool, L->index, R, turn, score, a.stream, cand, err)) return false;
     const auto pt1 = std::chrono::steady_clock::now();
-    // heat: the earlier probes' share halved, this probe's rows' picks added
-    std::vector<int32_t> votes((size_t) nS, 0);
-    for (auto& c : cand) {
-        if ((int64_t) c.size() > kRowTop) {
-            std::nth_element(c.begin(), c.begin() + kRowTop, c.end(), std::greater<>());
-            c.resize((size_t) kRowTop);
+    // heat: the earlier probes' share halved, this probe's rows' picks added, each row's own best before the common ones
+    std::vector<int32_t> votes((size_t) a.pool.blocks(), 0), firsts((size_t) (R * kRowFirst), -1);
+    for (size_t r = 0; r < cand.size(); ++r) {
+        auto& c = cand[r];
+        if ((int64_t) c.size() > PartSearch::kKeep) {
+            std::nth_element(c.begin(), c.begin() + PartSearch::kKeep, c.end(), std::greater<>());
+            c.resize((size_t) PartSearch::kKeep);
         }
-        for (const auto& pick : c) ++votes[(size_t) pick.second];
+        for (auto& pick : c) {
+            pick.second = (int32_t) a.pool.number(pick.second);
+            ++votes[(size_t) pick.second];
+        }
+        const size_t few = std::min<size_t>((size_t) kRowFirst, c.size());
+        std::partial_sort(c.begin(), c.begin() + few, c.end(), std::greater<>());
+        for (size_t j = 0; j < few; ++j) firsts[r * (size_t) kRowFirst + j] = c[j].second;
     }
+    add_row_best(firsts.data(), R, kRowFirst, 1, 0, a.pool.blocks(), votes);
+    L->part_heat.clear_outside(a.pool.open());
     L->part_heat.add(votes, R);
     const int64_t Z = a.zone;
-    const std::vector<int32_t> order = L->part_heat.hottest(0, nS, Z);
-    const std::vector<float>& heat = L->part_heat.heat();
-    std::vector<uint8_t> want((size_t) nS, 0), held((size_t) nS, 0);
-    for (int32_t g : order) want[(size_t) g] = 1;
-    std::vector<int32_t> free_slots, incoming;
-    for (int64_t z = 0; z < Z; ++z) {
-        const int32_t g = L->zone_src[(size_t) z];
-        if (g >= 0 && want[(size_t) g]) held[(size_t) g] = 1;
-        else free_slots.push_back((int32_t) z);
-    }
-    for (int32_t g : order)
-        if (!held[(size_t) g]) incoming.push_back(g);
-    // the hottest newcomers into the empty slots first, then in place of the coldest blocks no longer wanted
-    if ((int64_t) incoming.size() > kZoneSwapMax) incoming.resize((size_t) kZoneSwapMax);
-    std::stable_sort(free_slots.begin(), free_slots.end(), [&](int32_t x, int32_t y) {
-        const int32_t gx = L->zone_src[(size_t) x], gy = L->zone_src[(size_t) y];
-        const float hx = gx < 0 ? -1.0f : heat[(size_t) gx], hy = gy < 0 ? -1.0f : heat[(size_t) gy];
-        return hx < hy;
-    });
+    const std::vector<int32_t> order = L->part_heat.hottest(a.pool.open(), Z);
+    ZoneSwap swap = zone_swap(order, L->zone_src, L->part_heat.heat(), kZoneSwapMax);
+    std::vector<int32_t>& incoming = swap.incoming;
+    const std::vector<int32_t>& free_slots = swap.slots;
     const auto pt2 = std::chrono::steady_clock::now();
     const int64_t rec = a.codec.record_bytes();
     // a part whose records cannot be read (deleted or cut while the engine runs) is left out of the zone, said once:
     // never an error of the request
     incoming.erase(std::remove_if(incoming.begin(), incoming.end(),
-                                  [&](int32_t g) {
-                                      return a.bad_parts.count(a.store.parts()[(size_t) a.src_part[(size_t) g]].id) != 0;
-                                  }),
+                                  [&](int32_t g) { return a.bad_parts.count(a.pool.place(g).part->id) != 0; }),
                    incoming.end());
     size_t next_slot = 0;
     for (size_t at = 0; at < incoming.size(); at += (size_t) kvtc::Codec::kBatch) {
         const size_t m = std::min<size_t>((size_t) kvtc::Codec::kBatch, incoming.size() - at);
         std::vector<uint8_t> ok(m, 1);
         // the batch's records, one read pass per part
-        std::map<int32_t, std::vector<size_t>> by_part;
-        for (size_t i = 0; i < m; ++i) by_part[a.src_part[(size_t) incoming[at + i]]].push_back(i);
-        for (const auto& [pi, idx] : by_part) {
-            const PartInfo& p = a.store.parts()[(size_t) pi];
+        std::map<int64_t, std::vector<size_t>> by_part;
+        for (size_t i = 0; i < m; ++i) by_part[a.pool.place(incoming[at + i]).part->id].push_back(i);
+        for (const auto& [part, idx] : by_part) {
+            const PartInfo& p = *a.pool.place(incoming[at + idx[0]]).part;
             std::vector<int64_t> blocks(idx.size());
             std::vector<uint8_t> got(idx.size() * (size_t) rec);
-            for (size_t k = 0; k < idx.size(); ++k) blocks[k] = a.src_block[(size_t) incoming[at + idx[k]]];
+            for (size_t k = 0; k < idx.size(); ++k) blocks[k] = a.pool.place(incoming[at + idx[k]]).block;
             if (!a.store.read_records(p, blocks.data(), (int64_t) blocks.size(), got.data())) {
                 if (a.bad_parts.insert(p.id).second)
                     basalt::log::warn("basalt", "K/V archive: the records of part %lld cannot be read: left out of the "
@@ -1704,8 +1739,8 @@ bool Tiers::zone_probe(int layer, int64_t R, const ScoreKeys& score, std::string
             slots.push_back(z);
             phys.push_back(L->ring.page_of(z));
             L->zone_src[(size_t) z] = g;
-            std::copy(pool.begin() + (int64_t) g * dim, pool.begin() + ((int64_t) g + 1) * dim,
-                      L->zone_half.begin() + (int64_t) z * dim);
+            const PartPool::Place from = a.pool.place(g);
+            std::copy_n(from.keys + L->index * from.stride, dim, L->zone_half.begin() + (int64_t) z * dim);
         }
         if (!slots.empty() && !a.codec.decompress(a.pools_of(0), a.pools_of(1), L->index, slots.data(), phys.data(),
                                                   (int64_t) slots.size(), L->cos_tab, L->sin_tab, a.zrecs.data(),
@@ -1714,13 +1749,13 @@ bool Tiers::zone_probe(int layer, int64_t R, const ScoreKeys& score, std::string
     }
     if (!incoming.empty()) {
         // the zone's block keys, each turned to its slot's position
-        if (cudaMemcpyAsync(a.d_half, L->zone_half.data(), L->zone_half.size() * 2, cudaMemcpyHostToDevice, a.stream) !=
+        uint16_t* const d_half = a.search->scratch();
+        if (cudaMemcpyAsync(d_half, L->zone_half.data(), L->zone_half.size() * 2, cudaMemcpyHostToDevice, a.stream) !=
             cudaSuccess) {
             err = std::string("K/V archive: uploading the zone's keys failed: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
-        basalt::kernels::kvtc_pooled_rope(a.d_half, Z, dim, L->n_rot, L->cos_tab, L->sin_tab, 0, a.page, L->keys,
-                                          a.stream);
+        basalt::kernels::kvtc_pooled_rope(d_half, Z, dim, L->n_rot, L->cos_tab, L->sin_tab, 0, a.page, L->keys, a.stream);
         if (cudaStreamSynchronize(a.stream) != cudaSuccess) {
             err = std::string("K/V archive: filling the zone failed: ") + cudaGetErrorString(cudaGetLastError());
             return false;

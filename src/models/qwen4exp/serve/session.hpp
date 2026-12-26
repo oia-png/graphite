@@ -108,6 +108,10 @@ public:
     int64_t disk_min_tokens() const override { return 2048; }
     basalt::model::Result set_history(const int32_t* tokens, int64_t n) override;
     basalt::model::Result keep_conversation() override;
+    void prompt_tokens(const int32_t* ids, int64_t n, int64_t from) override;
+    bool begins_anew(const int32_t* ids, int64_t n, int64_t from) override;
+    // (its running state goes back to a checkpoint only, and a part of a few tokens reads fast)
+    int64_t asked_stop_tokens() const override { return 16384; }
 
     // pictures
     bool reads_patches() const override;

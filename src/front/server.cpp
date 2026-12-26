@@ -2290,7 +2290,8 @@ bool Front::render_messages(const Json& messages_in, const Json& tools, Json kwa
         };
         const double t0 = now_f();
         Recall::Side found;
-        const int64_t n = recall_.apply(recalled, aside ? kSeenWell : window_, cfg_.recall_tokens, count, &pages, side ? &found : nullptr, !aside);
+        const int64_t n = recall_.apply(recalled, aside ? kSeenWell : window_, cfg_.recall_tokens, count, &pages, side ? &found : nullptr, !aside,
+                                        ctx_.load() / 2);   // half: room for the talk
         if (side && found.key) *side = {std::move(found), messages_in, tools, kwargs};
         if (n > 0) {
             std::printf("[server] recall: %lld tokens of %s (%.0f ms)\n", (long long) n,

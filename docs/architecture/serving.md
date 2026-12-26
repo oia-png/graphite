@@ -68,6 +68,15 @@ The read then stops at the header of the message that holds this place, saves a 
 the conversation's anchor instead of the last turn's end. A model with a running state can only go back to a checkpoint,
 so without it every such request would read the conversation again from its first turn.
 
+A model can ask for one more stop (`ModelSession::asked_stop_tokens`; Qwen4 does): a prompt of which at least that many
+tokens are read before its last message stops at that message's header as well and saves a checkpoint there. The turn's
+checkpoint lies behind the message, so without this one an edited last message, or another question on top of the same
+text, would read all of it again. The other models read such a prompt in one part.
+
+A model can also refuse a checkpoint (`ModelSession::begins_anew`): the prompt is then read from its start as a new
+conversation. Qwen4 does so when its memory of earlier conversations was laid out for a longer prompt that this one was
+cut back from (`docs/design/kv-tiers.md`, "Earlier conversations"). A prompt that goes on from the live end never asks.
+
 A solo request of token ids can carry a prompt of its own behind the conversation (`fresh=N`: the first `N` ids are the
 conversation's, `docs/design/side-reading.md`). No source of the prompt's start counts beyond `N`; there the read stops,
 saves the checkpoint that leads back, and the rest is read and answered as a conversation of its own. However the request

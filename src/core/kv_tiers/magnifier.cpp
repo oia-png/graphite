@@ -2,7 +2,6 @@
 #include "basalt/core/kv_tiers/magnifier.hpp"
 
 #include <algorithm>
-#include <numeric>
 
 namespace basalt::core::kv_tiers {
 
@@ -13,6 +12,15 @@ void Magnifier::init(int64_t blocks, float decay, float hold) {
 }
 
 void Magnifier::clear() { std::fill(heat_.begin(), heat_.end(), 0.0f); }
+
+void Magnifier::clear_outside(const std::vector<BlockRange>& among) {
+    int64_t at = 0;
+    for (const BlockRange& r : among) {
+        std::fill(heat_.begin() + at, heat_.begin() + r.first, 0.0f);
+        at = r.end;
+    }
+    std::fill(heat_.begin() + at, heat_.end(), 0.0f);
+}
 
 void Magnifier::add(const std::vector<int32_t>& votes, int64_t rows) {
     for (float& h : heat_) h *= decay_;
@@ -29,11 +37,15 @@ void Magnifier::plan(const std::vector<int32_t>& touched, const std::vector<int3
     for (int32_t b : touched) planned_[(size_t) b] += (float) tally[(size_t) b] / (float) rows;
 }
 
-std::vector<int32_t> Magnifier::hottest(int64_t lo, int64_t hi, int64_t keep, const std::vector<uint8_t>* held) const {
-    lo = std::max<int64_t>(lo, 0);
-    hi = std::min<int64_t>(hi, blocks());
-    std::vector<int32_t> order((size_t) std::max<int64_t>(hi - lo, 0));
-    std::iota(order.begin(), order.end(), (int32_t) lo);
+std::vector<int32_t> Magnifier::hottest(const std::vector<BlockRange>& among, int64_t keep,
+                                        const std::vector<uint8_t>* held) const {
+    keep = std::max<int64_t>(keep, 0);
+    std::vector<BlockRange> in = among;
+    for (BlockRange& r : in) r = {std::max<int64_t>(r.first, 0), std::min<int64_t>(r.end, blocks())};
+    std::vector<int32_t> order;   // the blocks with heat; most have none and rank by their number alone
+    for (const BlockRange& r : in)
+        for (int64_t b = r.first; b < r.end; ++b)
+            if (heat_[(size_t) b] > 0.0f) order.push_back((int32_t) b);
     const auto rank = [&](int32_t b) {
         const float h = heat_[(size_t) b];
         return held != nullptr && (size_t) b < held->size() && (*held)[(size_t) b] ? h * (1.0f + hold_) : h;
@@ -43,13 +55,14 @@ std::vector<int32_t> Magnifier::hottest(int64_t lo, int64_t hi, int64_t keep, co
         if (ra != rb) return ra > rb;
         return a > b;   // the newer block
     };
-    keep = std::max<int64_t>(keep, 0);
     if (keep < (int64_t) order.size()) {
-        std::partial_sort(order.begin(), order.begin() + keep, order.end(), hotter);
+        std::nth_element(order.begin(), order.begin() + keep, order.end(), hotter);
         order.resize((size_t) keep);
-    } else {
-        std::sort(order.begin(), order.end(), hotter);
     }
+    std::sort(order.begin(), order.end(), hotter);
+    for (size_t i = in.size(); i-- > 0;)
+        for (int64_t b = in[i].end; b-- > in[i].first && (int64_t) order.size() < keep;)
+            if (!(heat_[(size_t) b] > 0.0f)) order.push_back((int32_t) b);
     return order;
 }
 
@@ -77,6 +90,33 @@ VoteCount count_votes(const int32_t* ids, int64_t rows, int64_t stride, const in
     return c;
 }
 
+ZoneSwap zone_swap(const std::vector<int32_t>& order, const std::vector<int32_t>& src, const std::vector<float>& heat,
+                   int64_t swap_max) {
+    ZoneSwap s;
+    std::vector<uint8_t> want(heat.size(), 0), held(heat.size(), 0);
+    for (int32_t g : order) want[(size_t) g] = 1;
+    int64_t empty = 0;
+    for (size_t z = 0; z < src.size(); ++z) {
+        const int32_t g = src[z];
+        if (g >= 0 && want[(size_t) g]) {
+            held[(size_t) g] = 1;
+            continue;
+        }
+        s.slots.push_back((int32_t) z);
+        empty += g < 0;
+    }
+    for (int32_t g : order)
+        if (!held[(size_t) g]) s.incoming.push_back(g);
+    const size_t most = std::min((size_t) (empty + std::max<int64_t>(swap_max, 0)), s.slots.size());
+    if (s.incoming.size() > most) s.incoming.resize(most);
+    std::stable_sort(s.slots.begin(), s.slots.end(), [&](int32_t x, int32_t y) {
+        const int32_t gx = src[(size_t) x], gy = src[(size_t) y];
+        const float hx = gx < 0 ? -1.0f : heat[(size_t) gx], hy = gy < 0 ? -1.0f : heat[(size_t) gy];
+        return hx < hy;
+    });
+    return s;
+}
+
 int64_t add_row_best(const int32_t* ids, int64_t rows, int64_t cells, int64_t block_cells, int64_t lo, int64_t hi,
                      std::vector<int32_t>& votes) {
     std::vector<int32_t> best;
@@ -92,11 +132,12 @@ int64_t add_row_best(const int32_t* ids, int64_t rows, int64_t cells, int64_t bl
 }
 
 ProbeSchedule::Due ProbeSchedule::at(int64_t pos0, int64_t end, int64_t p0, int64_t T, int64_t epoch, bool has_zone,
-                                     bool has_own, bool goes_on) {
+                                     bool has_own, ReadOf of) {
     Due d;
     const int64_t at = p0 + T;
     if (p0 == pos0) {   // a read starts: after an answer or a rewind it is a new turn, not the last read's next part
-        turn_ = read_epoch_ == epoch && (turn_ || (pos0 != read_to_ && !goes_on));   // (until it has chosen: its first part may be a few tokens)
+        turn_ = read_epoch_ == epoch &&   // (until it has chosen: its first part may be a few tokens)
+                (turn_ || (pos0 != read_to_ && of != ReadOf::Reply));
         read_epoch_ = epoch;
     }
     read_to_ = end;
@@ -104,15 +145,17 @@ ProbeSchedule::Due ProbeSchedule::at(int64_t pos0, int64_t end, int64_t p0, int6
         // a conversation's first read chooses its zone whatever its length (a short first question too); a read of
         // kZoneMinRead or more chooses again when the choice came from a shorter one (a short opener, then the real
         // question), after a rewind, every kZoneEvery tokens and at the end of a long read; a new turn's first chunk
-        // chooses from kZoneTurn tokens on; a shorter later read keeps the zone (a turn is read in parts: the question,
-        // the reply's header, the wrap-up after thinking)
+        // chooses from kZoneTurn tokens on, a question's last chunk at any length; another short read keeps the zone (a
+        // turn is read in parts: the text before the question, the question, the reply's header, the wrap-up after
+        // thinking)
         const bool first = zone_at_ < 0 || zone_epoch_ != epoch;
         const bool longer = end - pos0 >= kZoneMinRead;
         const bool rewind = !first && at < zone_at_;
         const bool due = !first && at - zone_at_ >= kZoneEvery;
         const bool long_end = at >= end && end - pos0 >= kZoneEvery;
         const bool turn = turn_ && p0 == pos0 && end - pos0 >= kZoneTurn;
-        if (first || turn || (longer && (zone_short_ || rewind || due || long_end))) {
+        const bool question = of == ReadOf::Question && at >= end;
+        if (first || turn || question || (longer && (zone_short_ || rewind || due || long_end))) {
             d.zone = true;
             zone_at_ = at;
             zone_epoch_ = epoch;

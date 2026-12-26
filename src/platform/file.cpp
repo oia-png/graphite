@@ -540,6 +540,12 @@ bool rename_replace(const std::string& from, const std::string& to) {
     return !ec;
 }
 
+bool cut_file(const std::string& path, uint64_t bytes) {
+    std::error_code ec;
+    std::filesystem::resize_file(fs_path(path), bytes, ec);
+    return !ec;
+}
+
 bool remove_file(const std::string& path) {
     std::error_code ec;
     std::filesystem::remove(fs_path(path), ec);

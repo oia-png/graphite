@@ -150,6 +150,9 @@ bool list_files(const std::string& dir, std::vector<DirFile>& out);
 /// Moves `from` to `to`, replacing a file already there, in one step on the same volume.
 bool rename_replace(const std::string& from, const std::string& to);
 
+/// Cuts a file to its first `bytes` bytes (no more than it has). False when it cannot be cut.
+bool cut_file(const std::string& path, uint64_t bytes);
+
 /// Deletes a file. True when it is gone afterwards.
 bool remove_file(const std::string& path);
 

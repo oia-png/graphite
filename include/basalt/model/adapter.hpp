@@ -187,6 +187,7 @@ struct PrefillRequest : PrefillCallbacks {
     PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true
     int chunk_rows = 0;                  ///< the original chunk partition of a cooperatively resumed part
     bool goes_on = false;                ///< these tokens go on with the model's own reply (its thinking was closed): no new turn
+    bool asks = false;                   ///< these tokens end with the prompt's last message, what the reply is asked for
     bool beside = false;                 ///< other sessions' decode windows run while this reads (read_beside): the read may
                                          ///< leave them part of the card
     bool between = false;                ///< other sessions' decode windows run between this read's chunks (on the same thread)
@@ -469,6 +470,17 @@ public:
     /// parts) keeps it there, best effort. The server calls it when it shuts down; a new conversation in the session
     /// ends the one before by itself. Nothing for a model without such a memory.
     virtual Result keep_conversation() { return {}; }
+    /// The whole prompt, before the part of it from position `from` on is read (0: it begins a new conversation). Rows of
+    /// a picture stand as ids made of its content, none of them a token's. For a model with a memory of earlier
+    /// conversations: it knows by them which of those this one goes on from.
+    virtual void prompt_tokens(const int32_t* ids, int64_t n, int64_t from) { (void) ids; (void) n; (void) from; }
+    /// The prompt could go on from a checkpoint at `from`, the conversation cut back there: true when the model had rather
+    /// read it from its start as a new conversation (its memory of earlier ones was laid out for the prompt before).
+    virtual bool begins_anew(const int32_t* ids, int64_t n, int64_t from) { (void) ids; (void) n; (void) from; return false; }
+    /// A read of at least so many tokens before the prompt's last message stops at that message's header for a checkpoint,
+    /// so the message written anew, or another in its place, does not read them again. 0: no such stop, for a model whose
+    /// read in two parts costs time or changes its rounding.
+    virtual int64_t asked_stop_tokens() const { return 0; }
     /// Conversations shorter than this are cheaper to read again than to keep on disk.
     virtual int64_t disk_min_tokens() const { return 8192; }
     /// Positions per pooled indexer row in the conversation disk store (1 when the model has no pooled rows).

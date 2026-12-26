@@ -76,7 +76,8 @@ code page), or whose name is not valid Unicode, is left out with a warning.
 
 What a message gets is a function of its text and the folder, so every user message keeps its passages in all later
 requests and the prompt's beginning stays the same. They are part of the conversation's length: with many turns they
-add up, `recall-tokens` each.
+add up, `recall-tokens` each, up to half the context for all of them together. A message whose passages would pass
+that gets none (the log says so); the earlier ones keep theirs.
 
 The folder's index is built whole: words and their places are counted first and laid into arrays of their size, so the
 memory while building stays near what is held. A search walks the places of the asked words from the rarest until their
@@ -86,9 +87,9 @@ what it would over a text that grew, but for the words of a few places, which al
 
 ## Limits
 
-- The library's passages are not bounded by the context: every user message adds up to `recall-tokens` of them, and their
-  files' names, to all later requests. A conversation that no longer fits is refused as any other; the refusal does not
-  name the passages (the server's log does, each request). A smaller `recall-tokens` or a new conversation helps.
+- The library's passages may take half the context. In a long conversation the later questions then get none, and one
+  whose own text takes more than the other half is refused as any other; the refusal does not name the passages (the
+  server's log does). A smaller `recall-tokens` or a new conversation helps.
 - In a large library, a passage that holds only common words of a long question is not found, and a chain goes on only
   from words that stand at few places in the whole folder.
 - The search knows words, not meaning: a question that shares no telling word with the passage (another language, a

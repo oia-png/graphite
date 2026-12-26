@@ -25,6 +25,7 @@ int64_t probe_rows() {
     return n;
 }
 constexpr int64_t kZoneRowStep = 2;   // rows between two that choose the memory zone at the end of a read
+constexpr int64_t kScoreRows = 8;     // rows a call of the parts' scoring: they share the reads of the keys
 int64_t row_best() {
     static const int64_t n = std::clamp<int64_t>((int64_t) basalt::core::exp_flag("kv_row_best", 16), 0, 128);
     return n;
@@ -294,8 +295,11 @@ bool before_window(SessionState& s, const kv_tiers::NextWindow& w, std::string& 
 }
 
 int64_t zone_max() { return tiers().zone_max(); }
-void read_goes_on(bool on) { tiers().read_goes_on(on); }
+void read_is(kv_tiers::ReadOf of) { tiers().read_is(of); }
 void enable_parts() { tiers().enable_parts(); }
+void prompt_tokens(const int32_t* ids, int64_t n, int64_t from) { tiers().prompt_tokens(ids, n, from); }
+bool begins_anew(const int32_t* ids, int64_t n, int64_t from) { return tiers().begins_anew(ids, n, from); }
+void window_tokens(int64_t pos, const int32_t* ids, int64_t n) { tiers().window_tokens(pos, ids, n); }
 void close() { tiers().close(); }
 
 int64_t begin_conversation(SessionState& s, int64_t cells, const kv_tiers::Drain& drain, std::string& err) {
@@ -381,60 +385,66 @@ bool probe(const QsaState& st, int qsa_index, int64_t pos0, int64_t end, int64_t
     const cudaStream_t cs = (cudaStream_t) stream;
     // the probe rows: R rows `step` apart, ending at the chunk's last row
     const int64_t R = std::max<int64_t>(1, std::min({probe_rows(), T, scratch_rows}));
-    const int64_t step = R > 1 ? std::max<int64_t>(1, (T - 1) / (R - 1)) : 1;
-    const int64_t t0 = (T - 1) - (R - 1) * step;
-    // the memory zone at a read's end is the question's: its rows are the last ones, not a document's or a recalled page's
-    // before it
-    const int64_t near = p0 + T >= end ? std::min(step, kZoneRowStep) : step;
+    const auto step_of = [T](int64_t rows) { return rows > 1 ? std::max<int64_t>(1, (T - 1) / (rows - 1)) : 1; };
     Probe& P = probe_buf();
     if (P.rows < R || P.idxq < idxq || P.cap < cap) {
         err = "magnifier: the probe's buffers are too small";
         return false;
     }
-    const auto gather = [&](int64_t from, int64_t apart) {
+    const auto gather = [&](int64_t rows, int64_t apart) {
+        const int64_t from = (T - 1) - (rows - 1) * apart;
         if (cudaMemcpy2DAsync(P.q, (size_t) idxq * 4, q_idx + from * idxq, (size_t) (apart * idxq) * 4, (size_t) idxq * 4,
-                              (size_t) R, cudaMemcpyDeviceToDevice, cs) == cudaSuccess &&
+                              (size_t) rows, cudaMemcpyDeviceToDevice, cs) == cudaSuccess &&
             cudaMemcpy2DAsync(P.steps, (size_t) k::kStepCount * 4, steps_dev + from * k::kStepCount,
-                              (size_t) (apart * k::kStepCount) * 4, (size_t) k::kStepCount * 4, (size_t) R,
+                              (size_t) (apart * k::kStepCount) * 4, (size_t) k::kStepCount * 4, (size_t) rows,
                               cudaMemcpyDeviceToDevice, cs) == cudaSuccess)
             return true;
         err = "magnifier: the probe rows could not be gathered";
         return false;
     };
     if (due.zone) {
-        if (!gather((T - 1) - (R - 1) * near, near)) return false;
+        // the memory zone at a read's end is the question's: its rows are the last ones, not a document's or a recalled
+        // page's before it
+        const int64_t Z = std::min(R, kv_tiers::Tiers::kZoneRows), step = step_of(Z);
+        if (!gather(Z, p0 + T >= end ? std::min(step, kZoneRowStep) : step)) return false;
         if (const cudaError_t e = cudaStreamSynchronize(cs); e != cudaSuccess) {
             err = std::string("magnifier: the prompt path failed before the zone: ") + cudaGetErrorString(e);
             return false;
         }
-        // the indexer's scores of the parts' block keys: R rows over n blocks, the tail and spare rows zero
+        // the indexer's scores of the parts' block keys: the rows over n blocks, the tail and spare keys zero
         const int64_t page = s.idx_block;
-        const kv_tiers::ScoreKeys score = [&](const __half* keys, int64_t n, float* scores, int64_t stride, void* zs,
-                                              std::string& e) {
-            P.h_steps.assign((size_t) (R * k::kStepCount), 0);
-            for (int64_t r = 0; r < R; ++r) {
-                int32_t* st4 = P.h_steps.data() + r * k::kStepCount;
-                st4[k::kStepPos] = (int32_t) (n * page);
-                st4[k::kStepNKv] = (int32_t) (n * page + 1);
-                st4[k::kStepNBid] = (int32_t) n;
-                st4[k::kStepWidth] = (int32_t) s.idx_top_k;
+        int64_t stepped = -1;   // the blocks a pass has by the step rows on the card
+        const kv_tiers::ScoreKeys score = [&](const __half* keys, int64_t n, int64_t rows, float* scores, int64_t stride,
+                                              void* zs, std::string& e) {
+            if (n != stepped) {
+                P.h_steps.assign((size_t) (rows * k::kStepCount), 0);
+                for (int64_t r = 0; r < rows; ++r) {
+                    int32_t* st4 = P.h_steps.data() + r * k::kStepCount;
+                    st4[k::kStepPos] = (int32_t) (n * page);
+                    st4[k::kStepNKv] = (int32_t) (n * page + 1);
+                    st4[k::kStepNBid] = (int32_t) n;
+                    st4[k::kStepWidth] = (int32_t) s.idx_top_k;
+                }
+                if (cudaMemcpyAsync(P.zsteps, P.h_steps.data(), P.h_steps.size() * 4, cudaMemcpyHostToDevice,
+                                    (cudaStream_t) zs) != cudaSuccess) {
+                    e = "K/V archive: the zone's step rows could not be written";
+                    return false;
+                }
+                stepped = n;
             }
-            if (cudaMemcpyAsync(P.zsteps, P.h_steps.data(), P.h_steps.size() * 4, cudaMemcpyHostToDevice,
-                                (cudaStream_t) zs) != cudaSuccess) {
-                e = "K/V archive: the zone's step rows could not be written";
-                return false;
-            }
-            k::qsa_block_scores(keys, s.idx_dim, keys + (n + 1) * s.idx_dim, P.q, P.zsteps, R, stride, s, scores, zs,
-                                n + 1);
+            for (int64_t r = 0; r < rows; r += kScoreRows)
+                k::qsa_block_scores(keys, s.idx_dim, keys + (n + 1) * s.idx_dim, P.q + r * idxq, P.zsteps + r * k::kStepCount,
+                                    std::min(kScoreRows, rows - r), stride, s, scores + r * stride, zs);
             return true;
         };
-        if (!tiers().zone_probe(st.tier_layer, R, score, err)) {
+        if (!tiers().zone_probe(st.tier_layer, Z, score, err)) {
             if (err.empty()) err = std::string("magnifier: the zone failed: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
     }
     if (!due.own) return true;
-    if (!gather(t0, step)) return false;
+    const int64_t step = step_of(R), t0 = (T - 1) - (R - 1) * step;
+    if (!gather(R, step)) return false;
     P.h_rows.resize((size_t) (R * k::kStepCount));
     for (int64_t i = 0; i < R; ++i)
         std::copy_n(steps_host + (size_t) ((t0 + i * step) * k::kStepCount), (size_t) k::kStepCount,

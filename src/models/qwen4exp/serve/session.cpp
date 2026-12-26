@@ -213,6 +213,7 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r0) {
         if (Result br = begin_if_new(0); !br.ok()) return br;
         if (!e_.zero_slot(b_, err)) return {Status::Error, err};
     }
+    basalt::core::qsa_tiers::window_tokens(r0.pos, r0.tokens, r0.n_tokens);
     basalt::model::DecodeRequest r = r0;
     r.pos += off_;   // the engine's position (the memory zone first)
     // a read folded into the windows that goes back into what the archive holds: handled as a prompt chunk would be
@@ -872,6 +873,14 @@ Result Session::keep_conversation() {
     return {};
 }
 
+void Session::prompt_tokens(const int32_t* ids, int64_t n, int64_t from) {
+    basalt::core::qsa_tiers::prompt_tokens(ids, n, from);
+}
+
+bool Session::begins_anew(const int32_t* ids, int64_t n, int64_t from) {
+    return basalt::core::qsa_tiers::on() && basalt::core::qsa_tiers::begins_anew(ids, n, from);
+}
+
 Result Session::prefill_chunk(const basalt::model::PrefillRequest& r0) {
     clear_drawn();
     std::string err;
@@ -880,7 +889,8 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r0) {
     if (!r0.beside && !e_.commit_settle(err)) return {Status::Error, err};
     if (Result br = begin_if_new(r0.pos); !br.ok()) return br;
     basalt::model::PrefillRequest r = r0;
-    basalt::core::qsa_tiers::read_goes_on(r0.goes_on);
+    using basalt::core::kv_tiers::ReadOf;
+    basalt::core::qsa_tiers::read_is(r0.goes_on ? ReadOf::Reply : r0.asks ? ReadOf::Question : ReadOf::Text);
     r.pos += off_;   // the engine's position (the memory zone first)
     std::vector<basalt::model::PrefillImageSpan> spans;   // the pictures' positions shifted with it
     if (off_ != 0 && r0.n_images > 0) {
@@ -893,7 +903,13 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r0) {
     reading_ = true;
     read_end_ = r.pos + r.n_tokens;
     seq_end_ = read_end_;   // a read from an earlier position (a rewind) ends the conversation there
+    int64_t done = 0;       // the tokens of the chunks read
+    r.progress = [&](int k) {
+        done = k;
+        if (r0.progress) r0.progress(k);
+    };
     const int64_t stopped = e_.slot_read(b_, r, err, this);
+    if (stopped != 0) seq_end_ = r.pos + done;   // what was not read is no part of the conversation
     if (stopped == 0) {
         // windows run before the next chunk on the whole expert cache: the loan goes back
         if (r.between && r.rows_after > 0 && !e_.read_pause(err)) return {Status::Error, err};

@@ -749,7 +749,9 @@ private:
         step("a call that drops the choice");
         const int64_t how = pick(0, 2);
         const size_t layer = (size_t) pick(0, kLayers - 1);
-        const ScoreKeys never = [](const __half*, int64_t, float*, int64_t, void*, std::string&) { return false; };
+        const ScoreKeys never = [](const __half*, int64_t, int64_t, float*, int64_t, void*, std::string&) {
+            return false;
+        };
         if (how == 0) choose(layer, pos_);
         else if (how == 1) both([this](World& w, std::string& e) { return w.tiers->keep_conversation(w.layers(), pos_, drain(), e); });
         else both([&](World& w, std::string& e) { return w.tiers->zone_probe(w.pools[layer].id, 1, never, e); });

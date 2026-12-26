@@ -781,7 +781,8 @@ std::optional<std::string> Recall::kept_note(uint64_t key) {
     return held->second;
 }
 
-int64_t Recall::apply(Json& messages, int64_t window, int tokens, const Count& count, std::string* last_pages, Side* side, bool write_pages) {
+int64_t Recall::apply(Json& messages, int64_t window, int tokens, const Count& count, std::string* last_pages, Side* side, bool write_pages,
+                      int64_t shelf_most) {
     if (last_pages) last_pages->clear();
     if (side) *side = Side{};
     if (tokens <= 0 || !messages.is_array() || (window <= 0 && !has_library())) return 0;
@@ -796,6 +797,8 @@ int64_t Recall::apply(Json& messages, int64_t window, int tokens, const Count& c
     // the library's passages of each user message: a function of its text, so every request writes them the same
     std::vector<Shelf> shelf(texts.size());
     if (has_library()) {
+        int64_t shelved = 0;
+        size_t dropped = 0;
         for (size_t i = 0; i < texts.size(); ++i) {
             if (texts[i].empty() || !asks(messages.at(i), texts[i])) continue;
             const uint64_t key = hash_text(texts[i], mix(kFnv, (uint32_t) tokens));
@@ -807,9 +810,18 @@ int64_t Recall::apply(Json& messages, int64_t window, int tokens, const Count& c
                 s.tokens = s.pages.empty() ? 0 : count(s.pages);
                 held = shelves_.emplace(key, std::move(s)).first;
             }
+            // an earlier message keeps what it had: whether one fits depends on nothing behind it
+            if (shelf_most > 0 && shelved + held->second.tokens > shelf_most) {
+                ++dropped;
+                continue;
+            }
             shelf[i] = held->second;
+            shelved += shelf[i].tokens;
             bytes += shelf[i].pages.size();
         }
+        if (dropped > 0)
+            log::warn("basalt recall", "the library's passages take %lld of at most %lld tokens: %zu messages go without",
+                      (long long) shelved, (long long) shelf_most, dropped);
     }
     // the conversation's pages: only of one longer than the window. A token takes a byte at least, so a short
     // conversation costs one pass over its lengths

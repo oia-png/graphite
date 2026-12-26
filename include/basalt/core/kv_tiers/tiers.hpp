@@ -67,10 +67,10 @@ struct LayerSpec {
 };
 
 /// Scores `n` block keys (device, FP16 [n + 2][key_dim], turned to mid-zone positions; rows n and n + 1 zero: the tail
-/// and the spare) for the zone on `stream`: the R probe rows' scores into `scores` [R][stride] (device). False with
-/// `err` on a failure.
-using ScoreKeys = std::function<bool(const __half* keys, int64_t n, float* scores, int64_t stride, void* stream,
-                                     std::string& err)>;
+/// and the spare) for the zone on `stream`: the first `rows` probe rows' scores into `scores` [rows][stride] (device),
+/// which has room for no more. False with `err` on a failure.
+using ScoreKeys = std::function<bool(const __half* keys, int64_t n, int64_t rows, float* scores, int64_t stride,
+                                     void* stream, std::string& err)>;
 
 /// Waits until no queued work reads the slots about to move. It must not wait for the whole device: a stream may be
 /// waiting for the host.
@@ -207,8 +207,8 @@ public:
     /// The magnifier of a prompt chunk [p0, p0 + T) of a read [pos0, end): what to choose now (the zone and the own
     /// archive), by core's schedule.
     ProbeSchedule::Due probe_due(int layer, int64_t pos0, int64_t end, int64_t p0, int64_t T);
-    /// The read that follows goes on with the model's own reply (true) or is what a user or a tool says.
-    void read_goes_on(bool on);
+    /// What the tokens of the read that follows are.
+    void read_is(ReadOf of);
     /// The own archive's choice from the probe rows' selections (count_votes's arguments): the hottest archived blocks
     /// come back exact in place of the least wanted ones. The caller's stream must be idle. `log` writes the chunk's
     /// line (with the caller's probe time). `best` (or null): the rows' few best archived cells, `best_cells` a row
@@ -216,7 +216,9 @@ public:
     bool magnify(int layer, const int32_t* ids, int64_t rows, int64_t stride, const int32_t* width, const int32_t* n_kv,
                  int64_t p0, int64_t T, double probe_ms, bool log, std::string& err, const int32_t* best = nullptr,
                  int64_t best_cells = 0);
-    /// The zone's choice: the parts' blocks the R probe rows (scored by `score`) want most come into the zone.
+    static constexpr int64_t kZoneRows = 64;   ///< the probe rows a zone's choice takes at most
+    /// The zone's choice: the parts' blocks the R probe rows (scored by `score`; the first kZoneRows of them) want most
+    /// come into the zone.
     bool zone_probe(int layer, int64_t R, const ScoreKeys& score, std::string& err);
 
     /// The most cells a zone takes: the server's context is max-context less this.
@@ -225,9 +227,21 @@ public:
     int64_t zone_blocks() const;
     /// After the start's warm-up: conversations become parts from now on.
     void enable_parts();
+    /// The prompt whose positions from `from` on are read next, all of it (one id a position; a picture's rows as ids made
+    /// of its content): with `from` 0 it begins the next conversation. So a part knows which tokens it holds, and a zone
+    /// takes nothing the conversation holds itself. Without these calls the tokens are not known: nothing is told apart.
+    void prompt_tokens(const int32_t* ids, int64_t n, int64_t from);
+    /// The conversation could go on as this prompt from position `from`, cut back there: whether it had better be begun
+    /// anew. The zone keeps the size it had room for at its start, and what the conversation was cut out of may be in the
+    /// parts, no memory then and one now. True when a new zone would take as many blocks more as are worth a part, and the
+    /// text it can then be chosen from is no shorter than what is read again.
+    bool begins_anew(const int32_t* ids, int64_t n, int64_t from);
+    /// The tokens of a decode window at `pos` (from the conversation's start, the zone not counted).
+    void window_tokens(int64_t pos, const int32_t* ids, int64_t n);
     /// A new conversation in the sequence: the one before (`cells` positions long, zone included) becomes a part when it
-    /// is long enough, the new one gets a zone sized by the parts there are. Returns the zone in cells (the position
-    /// shift), -1 on a failure.
+    /// is long enough and no part holds it, the new one gets a zone sized by what the parts hold besides its own prompt
+    /// (every slot of it is filled: a block without cells would be read by the prompt path).
+    /// Returns the zone in cells (the position shift), -1 on a failure.
     int64_t begin_conversation(const std::vector<int>& layers, int64_t cells, const Drain& drain, std::string& err);
     /// The conversation (`cells` positions, zone included) becomes a part now when it is long enough; the next
     /// begin_conversation does not keep it again (the server's shutdown). False only when the card's work could not be

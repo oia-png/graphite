@@ -29,12 +29,13 @@ per model instance (not a global), and a small interface each model family imple
 
 ### Shared components
 
-- **PartStore** - the parts folder. One exclusive lock file per folder (a second engine on the same folder refuses to
-  start). Files written through the platform layer (`pwrite_all`, `sync_fd`, `rename_replace`); the meta is written last,
-  through a temporary file and a rename, and holds the lengths and a hash of the other files. Records sit at offsets
-  relative to the part's first block (format 2; format 1 parts, with the zero-filled lead, are still read). The budget
-  counts every `part-*` file; leftovers without a meta are deleted; an unreadable part is skipped, never an error of a
-  request. Files are opened when a part is read, not kept open.
+- **PartStore** - the parts folder. One exclusive lock file per folder (a second engine on the same folder runs without
+  parts). Files written through the platform layer (`pwrite_all`, `sync_fd`, `rename_replace`); the meta is written last,
+  through a temporary file and a rename, and holds the lengths of the other files. Format 3 adds the conversation's token
+  chain (`part-<id>.tokens`), so that no block is stored twice, and the time of the last use; parts of formats 1 and 2 are
+  still read ([kv-tiers](kv-tiers.md), "Earlier conversations"). The budget counts every `part-*` file; leftovers without
+  a meta are deleted; an unreadable part is skipped, never an error of a request. Files are opened when a part is read,
+  not kept open.
 - **BlockRing** - per attention layer: which blocks of the conversation are resident, the free VRAM pages, the window
   and the magnifier's share. Pure host logic, testable on the CPU.
 - **Magnifier** - heat per archived block from the scores the model gives, decay between chunks, the hottest blocks
@@ -80,7 +81,7 @@ per model instance (not a global), and a small interface each model family imple
    `ModelSession::keep_conversation()` for every slot when it ends (QUIT, the input pipe closed), so the last
    conversation becomes a part; a new conversation still ends the one before inside the model (a read from position 0).
    Open: keeping at idle. Keeping moves the live records file into the part, so a conversation that goes on after an
-   idle keep would have to read its archived blocks from the part (or the part be replaced when it is kept again).
+   idle keep would have to read its archived blocks from the part (the part is replaced when it is kept again).
 4. A second family: standard-attention MoE (Qwen3.6-35B-A3B) with the lossless codec and key summaries.
 5. Dense standard attention, then MLA.
 

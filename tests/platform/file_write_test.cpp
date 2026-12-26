@@ -126,6 +126,13 @@ int main() {
     check(rename_replace(b, a), "a rename replaces the file there");
     check(list_files(dir, files) && files.size() == 1 && find(files, "a.bin") && find(files, "a.bin")->bytes == 100,
           "the replaced file has the moved bytes");
+    check(cut_file(a, 60) && file_size(a, size) && size == 60, "a file is cut");
+    std::vector<uint8_t> kept(60);
+    fd = open_fd_utf8(a);
+    check(fd >= 0 && pread_all(fd, kept.data(), kept.size(), 0) && std::memcmp(kept.data(), data.data(), 60) == 0,
+          "its first bytes stay");
+    close_fd(fd);
+    check(!cut_file(dir + "/none.bin", 0), "a file that is not there is not cut");
     check(touch_file(a), "a file is touched");
     check(disk_free_bytes(dir) > 0, "the volume reports free space");
     check(remove_file(a) && !file_size(a, size), "a file is removed");

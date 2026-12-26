@@ -170,10 +170,11 @@ protected:
     /// The start of what the prompt holds for this request alone (hold=N, hold_boundary), -1: none. Its checkpoint is the
     /// chain's anchor in place of the turn's: the next user turn leaves the prompt there.
     int64_t hold_at{-1};
-    /// Whether the read stops at `to` with a conversation checkpoint: the root, either edge of the last picture, the turn,
-    /// the end of what the next turn keeps.
+    int64_t asked_at{-1};   ///< before the last message, after a long read (asked_boundary), -1: none
+    /// Whether the read stops at `to` with a conversation checkpoint: the root, either edge of the last picture, the last
+    /// message, the turn, the end of what the next turn keeps.
     bool part_checkpoint(int64_t to) const {
-        return to == turn_at || to == root_at || to == media_at || to == media_prefix_at || to == hold_at;
+        return to == turn_at || to == root_at || to == media_at || to == media_prefix_at || to == hold_at || to == asked_at;
     }
     int64_t at{};
     int64_t fold_p0{};
@@ -230,6 +231,8 @@ protected:
     virtual Flow set_sampling() = 0;
     virtual void limit_parts() {}
     virtual void prompt_parts_begin() {}
+    /// Whether the model had rather read the prompt from its start than from the checkpoint at `from`.
+    virtual bool begins_anew(int64_t from) { (void) from; return false; }
     virtual Flow read_to(int64_t to) = 0;
     virtual Flow prompt_end() { return Flow::proceed; }
     /// The read stands at side_at: a checkpoint there, then the session reads on as from its start.

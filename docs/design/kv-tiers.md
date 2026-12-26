@@ -94,12 +94,16 @@ Built, one object per model instance (`Tiers`, no global inside core):
 - `Magnifier`: heat per block from a probe's votes (the share of probe rows whose selection named it), decay between
   probes, the hottest within the magnifier's slots, a held block ranked with a margin (`hold`, 0 for Qwen4 as before);
   `count_votes` turns selections into votes and `add_row_best` puts each probe row's own best 16 blocks before them (a
-  common vote loses what one row of many looks for); `ProbeSchedule` decides when a prompt read probes (the zone at a
-  conversation's first read, at a new turn's first chunk (16 tokens or more), every 16K tokens and at a long read's end; the own archive at a read's first and last chunk
-  and every 8K tokens). Host.
+  common vote loses what one row of many looks for), for the memory zone's choice too; `zone_swap` fills the zone's empty
+  slots whole and replaces only so many held blocks a probe; `ProbeSchedule` decides when a prompt read probes. The zone:
+  at a conversation's first read, at the first chunk of a new turn (16 tokens or more), at the end of the part that ends
+  with the prompt's last message (`ReadOf::Question`: of any length, whatever was read before it), every 16K tokens and at
+  a long read's end. The own archive: at a read's first and last chunk and every 8K tokens. Host.
 - `FollowRule`, `Chooser`, `RecordReads` and the private `Follow` (`follow.hpp`): the magnifier follows an answer beside
   its windows (below).
-- `PartStore`: parts on disk, their budget, the codec mark `part-<id>.codec` (below), the live files (below).
+- `PartStore`: parts on disk, which of them hold a conversation's blocks, their budget, the codec mark
+  `part-<id>.codec` (below), the live files (below). `PartPool`: the parts' block keys in RAM and the ones a conversation
+  may take from. `PartSearch` (`part_search.hpp`, private): their scoring and the pick on the card.
 - `kvtc::Codec`: the calibration, compress and decompress batches, `id()`, and a diagnostic (`--exp kvtc_error=1`:
   every compressed batch decoded again and compared with its exact pages, logged as relative RMS).
 - `Tiers`: the layers, the records (exact: one file a layer; KVTC: one record a block for every layer), the moves
@@ -141,6 +145,42 @@ Rules that hold whatever the drive, the card and the threads take:
 `kv_follow_fresh` (the most blocks a layer), `kv_follow_readers` (threads, 0: the worker reads), `kv_follow_slow` (ms the
 worker sleeps at most before each layer), `kv_follow_check=1` (after each landing the card's tables and pages are read
 back and compared).
+
+### Earlier conversations
+
+A part keeps the token chain of its conversation beside its records and keys: a hash a block of all tokens up to the
+block's end (`token_chain.hpp`), so two conversations have in common exactly the blocks before the first number that
+differs. The server hands the tokens over (`ModelSession::prompt_tokens`: the whole prompt before it is read, a picture's
+rows as ids made of its content; the decode windows bring the answer's). From the chains follows:
+
+- **Nothing is stored twice** (`PartStore::plan`). A conversation that goes on from a part takes its place; one that
+  repeats a part, or a beginning of it, keeps nothing; one that leaves a part for an ending of its own keeps that ending
+  alone when both endings are worth a part (4,096 cells), and otherwise the later of the two stays. The new part is
+  whole on disk, its meta last, before the reading of the folder deletes what it holds: a run that ends between the two
+  leaves a double, which the next reading finds.
+- **What a conversation holds itself is no memory.** The zone's candidates are the searched blocks less those of its own
+  prompt and answer, and less those a newer part holds as well. They are worked out at each probe, so a conversation
+  that grows into an earlier one, or is taken back out of it, sees the right ones.
+- **The zone keeps its size.** It has room for the candidates there were when the conversation began, 4,096 blocks at
+  most, since its own positions follow it and no slot of it may stay empty. A conversation cut back out of an earlier
+  one, in an archive that holds little else, would have no room for what it was cut out of; the server asks
+  (`Tiers::begins_anew`) and reads it from its start as a new one when a new zone takes a part's worth of blocks more
+  and the text it was cut out of is no shorter than what is read again. Otherwise it goes on with the zone it has.
+- **The order of use, not of birth**, decides which parts the disk budget (20 GiB) drops and which are searched first. A
+  part is used when a conversation that holds a part's worth of its blocks (or half of them) is kept, or found kept
+  already. The blocks a zone takes are no use: a full zone has some of every part, so they would tell nothing. A book
+  read once and only asked about from other conversations therefore goes with its age. A part is in use while one that
+  goes on from its blocks is, so an ending goes before the beginning it needs.
+- **A part holds its own conversation's records only**: the live file is cut at the conversation's end before it moves,
+  and a new conversation starts with an empty one.
+
+Stored keys and values have no RoPE in them, so a block means the same whatever its place, and an ending can lie alone.
+Parts of formats 1 and 2 know no tokens: they are searched as before, never told apart, and go with age.
+
+The search takes the newest 1,048,576 blocks (4M positions), a part of a part too, bounded by a quarter of the RAM that
+is free past the engine's reserve but never under 262,144 blocks; the log says how many are searched and how many are
+not. Their keys go through page-locked memory in pieces of 32,768 blocks, one filled while the other goes up and is
+scored; `best_rows_take` holds each probe row's best 512 on the card from piece to piece, and only these come back.
 
 ### Exact copies beside a codec
 
@@ -190,11 +230,11 @@ bytes E2M1 nibbles (value j the low nibble of byte j, j + 16 the high one); valu
 - Calibration files (KVTCQW40 v1) come from the engine's own tap over NVFP4-decoded pages and `basalt kvtc fit`
   ([kvtc-native](kvtc-native.md)); a file fitted on q4_0 pages also loads. `--kv-archive-codec` needs `--kv nvfp4`;
   `none` is exact records.
-- Codec identity: `Codec::id()` = FNV-1a 64 of the calibration file. A part gets the mark `part-<id>.codec`; the meta
-  stays format 2 (the 0.7.0-based build reads such parts and leaves the mark). A part marked by another codec is not
-  searched, nor is a part without a mark (its codec is not known; a warning names the folder, and a part-<id>.codec
-  holding the id of the codec it was made with makes it searchable). One engine per parts folder: the first holds
-  `parts/.lock`, a second runs without parts (a warning).
+- Codec identity: `Codec::id()` = FNV-1a 64 of the calibration file. A part gets the mark `part-<id>.codec`. A part
+  marked by another codec is not searched, nor is a part without a mark (its codec is not known; a warning names the
+  folder, and a part-<id>.codec holding the id of the codec it was made with makes it searchable). The meta is format 3;
+  a build from before it does not search such parts, and deletes them first when the folder is over its budget. One
+  engine per parts folder: the first holds `parts/.lock`, a second runs without parts (a warning).
 
 ## Flags (one set, every model that implements the hooks)
 
@@ -210,9 +250,12 @@ Built:
 
 - CPU: `kv_tiers_block_ring_test`, `kv_tiers_tier_table_test` (start from the ring, entries, changed ranges, sync,
   a random run), `kv_tiers_magnifier_test` (heat, decay, ties, the held margin, votes, the schedule),
-  `kv_tiers_part_store_test` (plus codec marks and live files), `kv_tiers_follow_rule_test` (when a choice is asked for,
-  lands and is dropped), `kv_tiers_chooser_test` (an answer's choice against the pieces of a prompt's, bit for bit),
-  `kv_tiers_record_reads_test` (pieces, short files, second tries, cancel, stop).
+  `kv_tiers_part_store_test` (every format, codec marks, live files, what is kept of a conversation that repeats, goes on
+  or branches off, runs that end between two steps, the size of a part's file, the order the budget drops parts in),
+  `kv_tiers_part_pool_test` (what is searched and what a conversation may take, against a plain list; keys that cannot be
+  read), `kv_tiers_follow_rule_test` (when a choice is asked for, lands and is dropped), `kv_tiers_chooser_test` (an
+  answer's choice against the pieces of a prompt's, bit for bit), `kv_tiers_record_reads_test` (pieces, short files,
+  second tries, cancel, stop).
 - GPU: `qsa_tier_select_parity`: every QSA scorer with a table of hidden, host and permuted exact entries against itself
   with no table and the same blocks masked on the host (scores bitwise, hidden `-inf`, top-k ids bitwise, no cell of a
   hidden block). `kvtc_nvfp4_parity`: the codec's pages against `kv_append_q4` / `kv_gather_q4_step` with `fp4` (writer
@@ -221,11 +264,15 @@ Built:
   window), `kv_tiers_union_test` (the MEMORY mode's prompt path: a chunk's packed blocks decoded into the reserved
   slots byte for byte as `Codec::decompress` decodes them, every entry back after; past the slots nothing changed, or
   when asked the most chosen decoded and the rest hidden), `kv_tiers_exact_test` (blocks the magnifier brings back
-  against what was archived: byte for byte with the exact records, not without them), `kv_tiers_follow_test` (random
+  against what was archived: byte for byte with the exact records, not without them), `kv_tiers_parts_test`
+  (conversations that become parts in turn: each part's file, the zone's size and its slots, when to begin anew),
+  `kv_tiers_follow_test` (random
   conversations on tiers that follow the answer beside tiers that get the same choices between two windows: the same
   blocks visible and the right cells in them after every step, with delays in the scores, the choosing and the reads;
   lost records, failed asks, layers that go under a choice). `kv_pages_parity`: the page copies and the table updates
-  against the CPU. `qsa_scores_parity` scores 16 rows of 245,152 blocks with every scorer.
+  against the CPU. `qsa_scores_parity` scores 16 rows of 245,152 blocks with every scorer. `best_rows_parity`: the picks,
+  the cuts and the order on the card against the pick on the CPU after every piece, ties and NaN included;
+  `kv_tiers_part_search_test`: a whole search against the one that picked on the CPU, and the time of both.
 
 Step 3: GQA decode, decode MMA, window and prompt (f16, i8) with blocks exact by identity, exact in a ring slot, packed,
 hidden and host, at head widths 64, 128 and 256; the packed form against a CPU reference over the decoded pages

@@ -460,6 +460,19 @@ int main() {
         r.notes_in(file);
         CHECK(!r.kept_note(high) && !r.kept_note(1003) && r.kept_note(1004) && r.kept_note(5099) && fs::file_size(file) < before);
     }
+    {   // the library's passages of all messages together are bounded, and an earlier message keeps its own
+        Recall r;
+        std::string err;
+        r.load((dir / "books").string(), err);
+        const int64_t one = count(r.library(question, 1024));
+        Json m = Json::array();
+        for (int k = 0; k < 3; ++k) {
+            m.push_back(msg("user", question));
+            m.push_back(msg("assistant", "OK"));
+        }
+        CHECK(one > 0 && r.apply(m, 0, 1024, count, nullptr, nullptr, true, 2 * one) == 2 * one);
+        CHECK(m.at(0) == m.at(2) && m.at(0).get_string("content") != question && m.at(4).get_string("content") == question);
+    }
     fs::remove_all(dir);
     std::printf("recall_test: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;

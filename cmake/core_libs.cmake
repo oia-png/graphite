@@ -121,6 +121,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/kitty_encode.cu
                         src/kernels/cuda/kv_pages.cu
                         src/kernels/cuda/kv_votes.cu
+                        src/kernels/cuda/best_rows.cu
                         src/kernels/cuda/kvtc.cu
                         src/kernels/cuda/kvtc_attn.cu
                         src/kernels/cuda/kvtc_union.cu
@@ -165,7 +166,8 @@ target_link_libraries(kvtc_fit PUBLIC Threads::Threads PRIVATE warnings)
 # the K/V tiers (docs/design/kv-tiers.md): the window, the archive, the magnifier and the parts of the models that
 # register their attention layers (kernels: the page copies and the KVTC codec)
 add_library(kv_tiers STATIC src/core/kv_tiers/block_ring.cpp src/core/kv_tiers/tier_table.cpp src/core/kv_tiers/magnifier.cpp
-                            src/core/kv_tiers/part_store.cpp src/core/kv_tiers/kvtc_codec.cpp src/core/kv_tiers/kvtc_tap.cpp
+                            src/core/kv_tiers/part_store.cpp src/core/kv_tiers/part_pool.cpp src/core/kv_tiers/part_search.cpp
+                            src/core/kv_tiers/kvtc_codec.cpp src/core/kv_tiers/kvtc_tap.cpp
                             src/core/kv_tiers/packed_ring.cpp src/core/kv_tiers/follow_choice.cpp
                             src/core/kv_tiers/record_reads.cpp src/core/kv_tiers/follow.cpp src/core/kv_tiers/tiers.cpp)
 target_include_directories(kv_tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -323,11 +325,18 @@ if(BUILD_TESTING)
   target_include_directories(conversation_memory_test PRIVATE include)
   target_link_libraries(conversation_memory_test PRIVATE platform)
   basalt_cpu_test(NAME conversation_memory_test COMMAND conversation_memory_test)
-  # the parts folder of the K/V tiers: keep, read back, both formats, layouts, cut parts, ids, budget, codec marks (CPU)
+  # the parts folder of the K/V tiers: keep, read back, every format, layouts, cut parts, ids, budget, codec marks, and what
+  # is kept of a conversation that repeats, goes on from or branches off an earlier one (CPU)
   add_executable(kv_tiers_part_store_test tests/core/kv_tiers/part_store_test.cpp src/core/kv_tiers/part_store.cpp)
   target_include_directories(kv_tiers_part_store_test PRIVATE include)
   target_link_libraries(kv_tiers_part_store_test PRIVATE platform warnings)
   basalt_cpu_test(NAME kv_tiers_part_store_test COMMAND kv_tiers_part_store_test)
+  # the parts' keys in RAM: what is searched of them and what a conversation may take, against a plain list (CPU)
+  add_executable(kv_tiers_part_pool_test tests/core/kv_tiers/part_pool_test.cpp src/core/kv_tiers/part_pool.cpp
+                 src/core/kv_tiers/part_store.cpp)
+  target_include_directories(kv_tiers_part_pool_test PRIVATE include)
+  target_link_libraries(kv_tiers_part_pool_test PRIVATE platform warnings)
+  basalt_cpu_test(NAME kv_tiers_part_pool_test COMMAND kv_tiers_part_pool_test)
   # the Q4_K tile format (docs/design/tile-format.md): round trip, dequantization, the mma A fragments, padding (CPU)
   add_executable(tile_format_test tests/kernels/tile_format_test.cpp src/kernels/tile_format.cpp)
   target_include_directories(tile_format_test PRIVATE include)

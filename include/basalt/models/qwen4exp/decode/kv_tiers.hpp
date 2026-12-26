@@ -65,11 +65,15 @@ bool before_window(SessionState& s, const kv_tiers::NextWindow& w, std::string& 
 bool ensure(SessionState& s, int64_t hi, const kv_tiers::Drain& drain, std::string& err);
 
 int64_t zone_max();
-/// The read that follows goes on with the model's own reply: it is no new turn for the magnifier.
-void read_goes_on(bool on);
+/// What the tokens of the read that follows are, for the magnifier's schedule.
+void read_is(kv_tiers::ReadOf of);
 /// The engine's normal exit: the run's live archive files go (kv_tiers::Tiers::close).
 void close();
 void enable_parts();
+/// The tokens the sequence holds and reads (kv_tiers::Tiers::prompt_tokens, begins_anew, window_tokens).
+void prompt_tokens(const int32_t* ids, int64_t n, int64_t from);
+bool begins_anew(const int32_t* ids, int64_t n, int64_t from);
+void window_tokens(int64_t pos, const int32_t* ids, int64_t n);
 int64_t begin_conversation(SessionState& s, int64_t cells, const kv_tiers::Drain& drain, std::string& err);
 bool keep_conversation(SessionState& s, int64_t cells, const kv_tiers::Drain& drain, std::string& err);
 

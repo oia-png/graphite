@@ -204,6 +204,7 @@ Flow Request::restore() {
                 resume = (int64_t) c.ids.size();
                 from_live = false;
             }
+        if (resume > 0 && !from_live && side_at <= 0 && begins_anew(resume)) resume = 0;
     }
     // a long live conversation the prompt does not go on from: where it parts from it and why, so a prompt read again
     // from far back can be traced to the client (an edited old message, a picture sent again in other bytes) or to us
