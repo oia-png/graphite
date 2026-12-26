@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 2cd30caf75efb8d7c93064ee0200d200e4821916cf5b20883ed9c5553453bb97
+// table sha256 d6711de355aa942ea0a6f7883cde0ab876854f83db1345cab836d4999bd39022
 // models sha256 982033b0d6dc3a0157f6932d68ce060b2d7817a86567d983a60c83444d390af7
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -95,7 +95,7 @@ BASALT_FLAG(kv_magnifier_cells, "--kv-magnifier-cells", I64, false, false, 0x380
 BASALT_FLAG(kv_magnifier_follow, "--kv-magnifier-follow", I64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(kv_pool, "--kv-pool", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(kv_resident, "--kv-resident", I64, false, false, 0xd, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(kv_window, "--kv-window", I64, false, false, 0x3801, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(kv_window, "--kv-window", I64, false, false, 0x3a01, 0x0, 0, "", "", "basalt")
 BASALT_FLAG_COMMAND(list_flags, "--list-flags")
 BASALT_FLAG(max_context, "--max-context", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(max_new, "--max-new", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")

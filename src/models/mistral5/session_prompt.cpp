@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 namespace basalt::models::mistral5 {
 
@@ -28,7 +29,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     if (windows || tail) {
         // windows run with the tier's room back: they move copies between the card's slots and reads into its places, and an
         // open path takes the experts from where they were when it opened. A chunk after them opens it again.
-        if (prompt_->began() && !prompt_->end(stream_, err)) return false;
+        if (!prompt_end(err)) return false;
         rows = std::min(kRows, rows);
         if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "cannot copy the picture's rows";
@@ -71,10 +72,22 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                     break;
                 }
             }
+            const int moe = m_.blocks()[(size_t) bi].moe.layer;
+            const bool once = moe >= 0 && prompt_->together();   // one sweep of the layer's experts for every chunk's rows
+            for (int s = 0; once && s < S; ++s) {
+                prompt_->use(s);
+                body(w, n_of(s), 0, 0, false, bi, Part::Route);
+            }
+            if (once) {
+                prompt_->pass_experts(moe, rows, stream_);
+                prompt_->tick(PromptPath::kExperts, stream_);
+                stopped = prompt_->stopped();
+                if (stopped) break;
+            }
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
                 prompt_->hold(s + 1 < S);
-                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi);
+                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, once ? Part::Rest : Part::Whole);
             }
         }
         prompt_->hold(false);
@@ -116,13 +129,35 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 }
 
 // The prompt path's room back to the tier, before windows decode.
-bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
+bool Session::prompt_end(std::string& err) {
+    if (!end_failed_.empty()) {
+        err = std::exchange(end_failed_, {});
+        return false;
+    }
+    if (!prompt_->end(stream_, err)) return false;
+    return !keys_aside_ || (keys_in(err) && take_back(err));   // (another session's read took this one's place in on_room)
+}
+
+// A read that is over, or was stopped, gives its room back at once: no window may follow for long.
+void Session::end_prompt() {
+    if (follows_) return;
+    if (std::string err; !prompt_end(err)) end_failed_ = err.empty() ? "the prompt's end failed" : err;   // (the next call returns it)
+}
 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
     constexpr int kCopiedFrom = 320;
     return m_.experts()->off_card() ? std::max(kRows, (int) core::exp_flag("chunk-from", kCopiedFrom)) : 2 * kRows;   // (A/B)
+}
+
+// A read of `rows` rows up to `positions` gives the keys' room to its chunks when they are a good part of it and the read is
+// long enough to pay for moving them.
+bool Session::keys_leave(int64_t positions, int64_t rows) const {
+    constexpr uint64_t kWorth = 96ull << 20;
+    const int ask = (int) core::exp_flag("keys-out", 1);   // (A/B: 0 never, 2 however few they are)
+    return m_.kv_window() > 0 && ask != 0 && rows >= PromptPath::kHomeChunk &&
+           (ask > 1 || key_bytes(g_, m_.kv_fmt(), m_.mtp() != nullptr) * (uint64_t) positions >= kWorth);
 }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
@@ -143,7 +178,7 @@ uint64_t Session::prompt_room_wanted(int64_t tokens) {
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
-    if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;
+    if (model::Result b = read_room(r.pos + r.n_tokens, r.n_tokens); !b.ok()) return b;
     std::string err;
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     struct StopScope {

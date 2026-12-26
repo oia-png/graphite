@@ -15,6 +15,7 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -45,6 +46,8 @@ constexpr int kAdmitUses = 2;
 constexpr int kClaimsPerRow = 128;
 constexpr int kVictimHalfLife = 256;
 constexpr int kWordRows = 16384;      // rows of the token table in memory while experts stay on the SSD
+constexpr int64_t kLeastWindow = 1024;   // --kv-window
+constexpr int64_t kFirstCells = 65536;   // with it, the positions whose cells the start's placement leaves room for
 constexpr int kAdmitMargin = 2;
 // The main card's copies by layer (core::ExpertTierSpec::layer_weights): the 28 routed layers, then the MTP block. The early
 // layers route more widely and miss far more often (at equal copies layers 0-5 give 43% of the CPU's expert work). Derived
@@ -166,6 +169,15 @@ void* Mistral5Model::device_buf(uint64_t bytes) {
     return p;
 }
 
+uint64_t Mistral5Model::head_room() const {
+    if (slots_ > 1 || head_mem_.plain() || core::exp_flag("head-aside", 1) == 0 || core::vmm::host_granularity() == 0) return 0;
+    return head_mem_.mapped();
+}
+
+bool Mistral5Model::head_aside(bool aside, uint64_t keep_free, std::string& err) {
+    return aside ? head_mem_.front_to_host(head_mem_.backed(), err) : head_mem_.to_card(keep_free, err);
+}
+
 float* Mistral5Model::small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err) {
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeF32 || t->bytes != floats * 4) {
@@ -188,13 +200,14 @@ float* Mistral5Model::small(const std::string& name, uint64_t floats, core::Load
 }
 
 bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m,
-                        std::string& err) {
+                        std::string& err, core::ElasticArray* own) {
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeMxfp8 || K % 128 || rows % 16 || t->bytes != mx8_bytes(rows, K)) {
         err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
+    std::string why;   // (without an array of its own it is a weight like the others)
+    void* p = own && own->open(t->bytes, why, /*step_granules=*/8, /*step_extents=*/true) && own->ensure(t->bytes, 0, why) ? own->data() : device_buf(t->bytes);
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
@@ -305,7 +318,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const TensorRef* const words = pack_.find("token_embd");
     if (!words || words->type != kTypeBF16 || words->bytes != (uint64_t) V * E * 2)
         return fail("token_embd is not BF16 [n_vocab][n_embd]");
-    if (!mx8("output", V, E, reads, file, head_, err) || !(output_norm_ = small("output_norm", (uint64_t) E, reads, file, err)) ||
+    if (!mx8("output", V, E, reads, file, head_, err, &head_mem_) || !(output_norm_ = small("output_norm", (uint64_t) E, reads, file, err)) ||
         !(readout_ = small("readout", kStreams, reads, file, err)))
         return fail(err);
 
@@ -391,14 +404,36 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
     // the expert tier's slots when the card is short (Session::ensure), unless the tier is frozen and cannot give any up:
     // then every slot's state is left free at the start.
-    const uint64_t cells = cell_bytes(g, kv_, mtp_) * (uint64_t) want + (uint64_t) slots_ * (4ull << 20);
+    // With --kv-window the rows before each slot's newest positions lie in page-locked RAM: the card holds the windows' and
+    // every indexer key.
+    if (req.kv_window > 0 && req.kv_window < want) {
+        if (req.kv_window < kLeastWindow) return fail("--kv-window below " + std::to_string(kLeastWindow));
+        if (core::vmm::host_granularity() == 0)
+            return fail("--kv-window keeps the older rows in page-locked RAM at the card's addresses: this driver or card cannot");
+        window_ = req.kv_window;
+    }
+    const uint64_t far_rows = window_ > 0 ? row_bytes(g, kv_, mtp_) : 0;   // a position's bytes that may lie in RAM
+    const auto cells_of = [&](int64_t n) {
+        const uint64_t granules = (uint64_t) slots_ * ((window_ > 0 ? 2ull * (g.sdsa_layers() + 2) : 4ull) << 20);
+        if (window_ == 0) return cell_bytes(g, kv_, mtp_) * (uint64_t) n + granules;
+        return key_bytes(g, kv_, mtp_) * (uint64_t) n + granules +
+               std::min(core::rows_on_card(far_rows, n, 0), (uint64_t) slots_ * core::rows_on_card(far_rows, n, window_));
+    };
+    const uint64_t cells = cells_of(want);
     kv_pool_.pool.set_budget(cells + (uint64_t) slots_ * slot_bytes(g, mtp_));
     const uint64_t need = cells + core::policy::slot_state_room(slot_bytes(g, mtp_), slots_, req.diag_tier_frozen) +
                           batch_bytes(g, batch_rows_, want) + kModuleRoom;
+    // A window is given for contexts far longer than most conversations get: the start leaves room for the first positions'
+    // cells, and a longer conversation's keys take the tier's copies as it grows (Session::ensure). Not from a frozen tier.
+    const uint64_t first = window_ > 0 && !req.diag_tier_frozen ? need - cells + cells_of(std::min(want, kFirstCells)) : need;
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_.pool.budget() / 1048576.0, (double) cells / 1048576.0,
                       (double) slot_bytes(g, mtp_) / 1048576.0, (double) batch_bytes(g, batch_rows_, want) / 1048576.0);
+    if (window_ > 0)
+        basalt::log::info("basalt mistral5", "attention rows: the newest %lld positions' on the card, the older ones' in page-locked RAM "
+                          "(%.2f GiB of it at the whole context)", (long long) window_,
+                          (double) (far_rows * (uint64_t) (want - window_)) / (double) kGiB);
     ctx_ = want;
     // The token embedding: BF16 rows in mapped host memory, gathered by the card (in VRAM when host pinning fails). Where
     // experts will stay on the SSD for the visits to read, some of its rows, read from the pack as the windows name them:
@@ -425,7 +460,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +
                                                             " MiB available; lower --max-context or use --kv int8")};
-    if (!open_tier(req, need, free_b, reads, err)) return fail(err);
+    if (!open_tier(req, need, first, reads, err)) return fail(err);
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
     const int layers = (int) pack_.experts.size();
@@ -452,9 +487,8 @@ bool Mistral5Model::reads_experts(const model::LoadRequest& req, uint64_t table)
 
 // The tier: copies of the experts on the card beside what the context needs (every expert in RAM where it holds them),
 // which a long prompt and SLEEP give back.
-bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads,
+bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64_t first, core::LoadPlan& reads,
                               std::string& err) {
-    (void) free_b;
     const Geometry& g = pack_.geo;
     uint64_t slot = 0;
     for (const ExpertLayer& el : pack_.experts) slot = std::max(slot, (el.blob_bytes + 255) / 256 * 256);
@@ -505,6 +539,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     }
     s.expert_cache = req.expert_cache;
     s.resident_budget = req.resident_budget;
+    if (window_ > 0) s.pinned_beside = row_bytes(g, kv_, mtp_) * (uint64_t) (ctx_ - window_) + key_bytes(g, kv_, mtp_) * (uint64_t) ctx_;
+    if (req.gpus.cards.size() <= 1) s.pinned_beside += head_room();   // (a swept prompt sets it aside)
     s.pool_workers = req.pool_workers;
     s.pool_affinity = req.pool_affinity;
     s.pool_affinity_given = req.pool_affinity_given;
@@ -535,14 +571,14 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     core::PeerExperts::set_capacity(window_rows() * g.n_used);   // a second card takes a whole window's pairs in one launch
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     core::ExpertTier::Reserve res;
-    res.copies = need;
+    res.copies = first;
     // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
-    const uint64_t prompt_room = PromptPath::reserve_bytes(g, ctx_);
+    const uint64_t prompt_room = PromptPath::reserve_bytes(g, ctx_, window_ > 0);
     res.homes = need + prompt_room;
     res.per_off = 2 * slot;
     // attach() still needs the full sum for plan_ext(). On reclaim the session is already
     // backed, so a copies-only tier needs just the module allowance above its free floor.
-    res.beside_homes = res.homes - kModuleRoom;
+    res.beside_homes = first + prompt_room - kModuleRoom;
     res.modules = kModuleRoom;
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
@@ -568,7 +604,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                 off += tier_->locate(l, e).dev == nullptr;
             max_off = std::max(max_off, off);
         }
-        prompt_reserve_bytes_ = PromptPath::reserve_bytes(pack_.geo, ctx_) + 2ull * (uint64_t) max_off * stage_slot_;
+        prompt_reserve_bytes_ = PromptPath::reserve_bytes(pack_.geo, ctx_, window_ > 0) + 2ull * (uint64_t) max_off * stage_slot_;
         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
     }

@@ -277,6 +277,37 @@ bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     return false;
 }
 
+unsigned long long create_host(uint64_t bytes, bool* out_of_memory) {
+    if (out_of_memory) *out_of_memory = false;
+    CUmemAllocationProp prop{};
+    size_t g = 0;
+    if (!host_prop(prop, g) || bytes == 0 || bytes % g != 0) return 0;
+    CUmemGenericAllocationHandle h = 0;
+    const CUresult r = fns().create(&h, (size_t) bytes, &prop, 0);
+    if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
+    return r == CUDA_SUCCESS ? (unsigned long long) h : 0;
+}
+
+bool map_host_handle(uint8_t* va, uint64_t bytes, unsigned long long handle, bool* out_of_memory) {
+    if (out_of_memory) *out_of_memory = false;
+    const Fns& v = fns();
+    CUmemAllocationProp prop{};
+    size_t g = 0;
+    if (handle == 0 || !host_prop(prop, g)) return false;
+    const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
+    CUresult r = v.map(p, (size_t) bytes, 0, (CUmemGenericAllocationHandle) handle, 0);
+    if (r == CUDA_SUCCESS) {
+        const std::vector<CUmemAccessDesc> access = host_access(prop.location, current_device(), false);
+        r = v.set_access(p, (size_t) bytes, access.data(), access.size());
+        if (r == CUDA_SUCCESS) return true;
+        v.unmap(p, (size_t) bytes);
+    }
+    if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
+    basalt::log::warn("basalt memory", "host memory at a card's address: %s (%d) for %llu B", error_name(r), (int) r,
+                      (unsigned long long) bytes);
+    return false;
+}
+
 bool unmap_only(uint8_t* va, uint64_t bytes) {
     if (va == nullptr || bytes == 0) return true;
     const Fns& v = fns();

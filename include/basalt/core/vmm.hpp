@@ -59,6 +59,12 @@ bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle);
 unsigned long long create(uint64_t bytes, bool* out_of_memory = nullptr);
 /// Maps the first `bytes` of `handle` at `va`, readable and writable by the current device.
 bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle);
+/// A physical allocation of `bytes` of page-locked host memory (a multiple of host_granularity()), mapped nowhere yet (0 on
+/// failure, or without host VMM): what `map_host_handle` puts under a reserved range the card's own memory is mapped in too.
+unsigned long long create_host(uint64_t bytes, bool* out_of_memory = nullptr);
+/// Maps the first `bytes` of a create_host allocation at `va`, readable and writable there by the current device (over its
+/// link) and by the CPU. False with nothing mapped there; `out_of_memory` is set when the driver had no room for the mapping.
+bool map_host_handle(uint8_t* va, uint64_t bytes, unsigned long long handle, bool* out_of_memory = nullptr);
 /// Unmaps `[va, va + bytes)` without releasing any handle (the mapping's reference goes with it).
 bool unmap_only(uint8_t* va, uint64_t bytes);
 bool release(unsigned long long handle);

@@ -13,6 +13,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -21,6 +22,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
+#include <utility>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -148,31 +151,34 @@ bool PromptPath::init(std::string& err) {
 }
 
 // The bytes of the buffers alloc_all takes (the staging apart).
-uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) {
-    const int64_t R = rows, P = R * g.n_used, LT = g.n_latent;
+uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows, bool far, uint64_t keys, int together) {
+    const int64_t R = rows, T = R * together, P = T * g.n_used, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
     Work w;
     uint64_t sum = 0;
-    work_layout(w, g, rows, context, nullptr, &sum);
+    work_layout(w, g, rows, context, nullptr, &sum, far, keys);
     sum += std::max<uint64_t>(mx::act_bytes(R, wide), (uint64_t) R * g.n_embd * 2);
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
-    sum += mx::act_bytes(R, LT);
+    sum += mx::act_bytes(T, LT);
+    if (together > 1) sum += (uint64_t) (together - 1) * (uint64_t) R * pass_row_bytes(g) + (uint64_t) P * (8 + (uint64_t) LT * 4) + (uint64_t) T * LT * 4;
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += kBlasWorkspace;
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
-uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
-    return buffer_bytes(g, context, kHomeChunk) + kMargin;
+uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context, bool far) {
+    return buffer_bytes(g, context, kHomeChunk, far) + kMargin;
 }
 
-uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows); }
+uint64_t PromptPath::work_bytes(int rows, int together) const {
+    return buffer_bytes(m_.geo(), m_.context(), rows, m_.kv_window() > 0, keys_, together);
+}
 
 cudaError_t PromptPath::alloc_all() {
     const Geometry& g = m_.geo();
-    const int64_t R = rows_, P = R * g.n_used, LT = g.n_latent;
+    const int64_t R = rows_, T = R * pass_, P = T * g.n_used, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
-    bool ok = work_layout(*w_, g, rows_, m_.context(), &bufs_, nullptr);
+    bool ok = work_layout(*w_, g, rows_, m_.context(), &bufs_, nullptr, m_.kv_window() > 0, keys_);
     const auto a = [&](size_t b) { return core::device_take(bufs_, b, ok); };
     xq_ = a(std::max(mx::act_bytes(R, wide), (size_t) R * g.n_embd * 2));
     xb_ = (uint16_t*) xq_;   // a product of either kind rounds its rows right before it runs
@@ -183,7 +189,17 @@ cudaError_t PromptPath::alloc_all() {
     eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
     eb_.xq_h = w_->proj;
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
-    xq_lat_ = a(mx::act_bytes(R, LT));
+    xq_lat_ = a(mx::act_bytes(T, LT));
+    pass_streams_.assign(1, w_->streams);
+    pass_io_.assign(1, w_->io);
+    if (pass_ > 1) {
+        pass_ids_ = (int32_t*) a((size_t) P * 4), pass_rw_ = (float*) a((size_t) P * 4);
+        pass_lat_ = (float*) a((size_t) T * LT * 4), pass_ex_ = (float*) a((size_t) P * LT * 4);
+        for (int s = 1; s < pass_; ++s) {
+            pass_streams_.push_back((float*) a((size_t) R * kStreams * g.n_embd * 4));
+            pass_io_.push_back((int32_t*) a((size_t) 2 * R * 4));
+        }
+    }
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     blas_ws_ = a(kBlasWorkspace);
@@ -206,14 +222,28 @@ void PromptPath::free_all() {
     eb_ = ExpertBufs{};
     pass_streams_.clear();
     pass_io_.clear();
+    pass_ = 1;
+    pass_ids_ = nullptr;
+    pass_rw_ = pass_lat_ = pass_ex_ = nullptr;
     hold_ = false;
 }
 
 int PromptPath::pass_limit() const { return kPassChunks; }
 
 void PromptPath::use(int s) {
+    now_ = s;
     w_->streams = pass_streams_[(size_t) s];
     w_->io = pass_io_[(size_t) s];
+    if (!together()) return;
+    const Geometry& g = m_.geo();
+    const size_t at = (size_t) s * rows_;
+    w_->ids = pass_ids_ + at * g.n_used, w_->rw = pass_rw_ + at * g.n_used;
+    w_->lat = pass_lat_ + at * g.n_latent, w_->ex_rows = pass_ex_ + at * g.n_used * g.n_latent;
+}
+
+void PromptPath::pass_experts(int l, int rows, cudaStream_t st) {
+    latent(pass_lat_, rows, st);
+    experts(l, pass_ids_, rows, pass_ex_, st);
 }
 
 bool PromptPath::fall_back(cudaStream_t st, bool& windows, std::string& err) {
@@ -225,7 +255,7 @@ bool PromptPath::fall_back(cudaStream_t st, bool& windows, std::string& err) {
 
 // Every byte beside the two groups goes to the chunk's rows: a pass over the experts takes about as long however many rows it
 // serves.
-bool PromptPath::begin_swept(cudaStream_t st, int rows, bool& windows, std::string& err) {
+bool PromptPath::begin_swept(cudaStream_t st, int rows, int all, bool& windows, std::string& err) {
     core::ExpertTier* tier = m_.tier();
     const int group = std::max(1, (int) core::exp_flag("sweep-group", kSweepGroup));   // (A/B: the bits do not depend on it)
     uint64_t turn = core::exp_flag("card-turn", 1) != 0 ? core::ExpertSweep::turn_bytes(*tier) : 0;
@@ -243,13 +273,53 @@ bool PromptPath::begin_swept(cudaStream_t st, int rows, bool& windows, std::stri
         basalt::log::warn("basalt mistral5", "no room for prompt buffers and staging, reading in decode windows");
         return fall_back(st, windows, err);
     };
-    for (rows_ = rows; !room(work_bytes(rows_) + kMargin + staging()); rows_ -= kMinChunk) {
-        if (rows_ > kMinChunk) continue;
-        if (turn == 0) return no_room();
-        turn = 0;   // a sweep without the card's turning needs less, and is still far faster than windows
-        rows_ = rows + kMinChunk;
+    // The pass that serves the most of the read's `all` rows: one wide chunk, or several of a width whose fixed buffers are small,
+    // each more for its streams and its rows of the experts alone. An expert's rows of a pass fit the hidden planes of one chunk.
+    struct Shape {
+        int rows, chunks, served;
+        uint64_t need;
+    };
+    std::vector<Shape> shapes;
+    const auto shape = [&](int r, int s) { shapes.push_back({r, s, std::min(all, r * s), work_bytes(r, s) + kMargin}); };
+    const int only = (int) core::exp_flag("chunk-rows", 0), most = (int) core::exp_flag("pass-chunks", kMaxPass);   // (A/B)
+    for (int r = rows; r >= kMinChunk; r -= kMinChunk)
+        if (only == 0 || r == only || rows < only) shape(r, 1);
+    for (const int r : {2048, 1024})
+        for (int s = 2; s <= most && (s - 1) * r < all && s * r <= r * m_.geo().n_used - mx::kBlockTokens; ++s)
+            if (only == 0 || r == only) shape(r, s);
+    std::stable_sort(shapes.begin(), shapes.end(), [](const Shape& a, const Shape& b) { return a.served != b.served ? a.served > b.served : a.need < b.need; });
+    const uint64_t turned = turn;
+    const auto widest = [&] {
+        for (const uint64_t t : {turned, (uint64_t) 0}) {   // a sweep without the card's turning needs less, and is still far faster than windows
+            turn = t;
+            for (const Shape& s : shapes) {
+                rows_ = s.rows, pass_ = s.chunks;
+                if (room(s.need + staging())) return true;
+            }
+            if (turned == 0) break;
+        }
+        return false;
+    };
+    bool fits = widest();
+    // Nothing reads the output head before the prompt's last row: a read that its room saves a pass has it too.
+    head_stuck_ = false;
+    const auto count = [&](int rows) { return (all + rows - 1) / rows; };
+    const auto passes = [&] { return fits ? count(rows_ * pass_) : INT_MAX; };
+    if (const int before = passes(); !shapes.empty() && before > count(shapes.front().rows * shapes.front().chunks) && m_.head_room() > 0) {
+        const int r = rows_, p = pass_;
+        const uint64_t t = turn;
+        tier->settle();
+        (void) m_.experts()->follow_ram(m_.head_room());
+        const bool ram = platform::ram_room(m_.head_room()).has(m_.head_room());
+        if (std::string why; ram && m_.head_aside(true, 0, why)) fits = widest();
+        else if (!m_.head_usable()) return (err = why, false);
+        if (passes() >= before) {   // it did not help
+            if (!head_back(err)) return false;
+            fits = before != INT_MAX, rows_ = r, pass_ = p, turn = t;
+        }
     }
-    fit_ = rows_ < rows ? rows_ : kMaxChunk;   // (narrower only when the card was short: a longer piece opens the path wider)
+    if (!fits) return no_room();
+    fit_ = rows_ * pass_ < all ? rows_ : kMaxChunk;   // (narrower only when the card was short: a longer piece opens the path wider)
     tier->settle();
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     cudaError_t status = alloc_all();
@@ -270,10 +340,8 @@ bool PromptPath::begin_swept(cudaStream_t st, int rows, bool& windows, std::stri
     }
     addr_.assign((size_t) m_.geo().n_expert, nullptr);
     ptrs_h_.assign((size_t) 2 * m_.geo().n_expert, nullptr);
-    pass_streams_.assign(1, w_->streams);
-    pass_io_.assign(1, w_->io);
-    basalt::log::info("basalt mistral5", "prompt path: chunks of up to %d rows (%llu MiB), the experts off the card %d at a time", rows_,
-                      (unsigned long long) (work_bytes(rows_) >> 20), group);
+    basalt::log::info("basalt mistral5", "prompt path: passes of up to %d x %d rows (%llu MiB), the experts off the card %d at a time%s", pass_, rows_,
+                      (unsigned long long) (work_bytes(rows_, pass_) >> 20), group, m_.head_bytes_aside() > 0 ? ", the output head in RAM meanwhile" : "");
     began_ = true;
     return true;
 }
@@ -282,8 +350,15 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
-    if (began_ && rows_ >= want) return true;
-    if (began_ && !end(st, err)) return false;
+    if (began_ && (rows_ >= want || rows_ * pass_ >= rows)) return true;
+    if (began_) {   // wider buffers for the same read: what waits for the path's room (on_room) waits on
+        auto f = std::exchange(room_, nullptr);
+        const bool ended = end(st, err);
+        room_ = std::move(f);
+        if (!ended) return false;
+    }
+    profile_ = core::exp_flag("prefill_profile") != 0;
+    tick_at_ = std::chrono::steady_clock::now();
     rows_ = want;
     const Geometry& g = m_.geo();
     core::ExpertTier* tier = m_.tier();
@@ -307,7 +382,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                               core::exp_flag("prompt-windows") > 0 ? "--exp prompt-windows" : "the visits read the file experts");
         return fall_back(st, windows, err);
     }
-    if (tier->visit_reads()) return begin_swept(st, want, windows, err);   // the pack is not mapped: nothing to stage a layer from
+    if (tier->visit_reads()) return begin_swept(st, want, rows, windows, err);   // the pack is not mapped: nothing to stage a layer from
     const auto most_off = [&] {
         int most = 0;
         for (int l = 0; l < NL; ++l) {
@@ -351,7 +426,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         if (!lent) {
             basalt::log::info("basalt mistral5", "prompt path: %llu MiB short after %d lends (%d experts a layer off the card)",
                               (unsigned long long) (short_b >> 20), round, most);
-            return sweeps ? begin_swept(st, want, windows, err) : fallback();
+            return sweeps ? begin_swept(st, want, rows, windows, err) : fallback();
         }
         tier->settle();
         most = most_off();
@@ -385,8 +460,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         err = std::string("cannot prepare the prompt buffers: ") + cudaGetErrorString(status);
         return false;
     }
-    pass_streams_.assign(1, w_->streams);
-    pass_io_.assign(1, w_->io);
     for (int s = 1; s < pass; ++s) {
         bool ok = true;
         float* sb = (float*) core::device_take(bufs_, (size_t) rows_ * kStreams * g.n_embd * 4, ok);
@@ -441,11 +514,49 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     return true;
 }
 
+void PromptPath::tick_now(Part part, cudaStream_t st) {
+    cudaStreamSynchronize(st);
+    const auto now = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(now - tick_at_).count();
+    if (began_) part_ms_[part] += ms;
+    const size_t n_moe = (size_t) m_.geo().n_moe;
+    if (began_ && part == kExperts && layer_ms_.size() >= n_moe) layer_ms_[layer_ms_.size() - n_moe + (size_t) tick_layer_] += ms;
+    tick_at_ = now;
+}
+
 bool PromptPath::end(cudaStream_t st, std::string& err) {
-    if (!began_) return true;
+    if (!began_) return !room_ && (m_.head_bytes_aside() == 0 || head_stuck_) ? head_back(err) : restore_tier(st, err);
     began_ = false;
     cudaStreamSynchronize(st);
     cudaStreamSynchronize(copy_);
+    if (far_passes_ > 0) {
+        basalt::log::info("basalt mistral5", "prompt path: old attention rows read in %llu passes, %.1f GiB", (unsigned long long) far_passes_,
+                          (double) far_bytes_ / 1073741824.0);
+        far_passes_ = far_bytes_ = 0;
+    }
+    if (picked_left_ > 0)
+        basalt::log::info("basalt mistral5", "prompt path: %llu of %llu rows' keys picked from the scores of the whole past, a sample of it misjudged them",
+                          (unsigned long long) picked_left_, (unsigned long long) picked_);
+    picked_ = picked_left_ = 0;
+    if (profile_) {
+        static const char* const names[kParts] = {"streams", "mixer", "keys", "scores", "top-k", "old rows", "attention", "attention out", "route",
+                                                  "sort", "experts", "combine", "shared", "mlp", "rest"};
+        std::string line;
+        for (int p = 0; p < kParts; ++p) {
+            char s[48];
+            std::snprintf(s, sizeof s, "%s%s %.0f", p ? ", " : "", names[p], part_ms_[p]);
+            line += s;
+            part_ms_[p] = 0;
+        }
+        basalt::log::info("basalt mistral5", "prompt path, ms: %s", line.c_str());
+        const size_t n_moe = (size_t) m_.geo().n_moe;
+        for (size_t p = 0; p < layer_ms_.size(); p += n_moe) {
+            line.clear();
+            for (size_t l = p; l < p + n_moe; ++l) line += " " + std::to_string((int64_t) layer_ms_[l]);
+            basalt::log::info("basalt mistral5", "prompt path, ms of a pass's experts by layer:%s", line.c_str());
+        }
+        layer_ms_.clear();
+    }
     if (sweep_.is_open()) {
         const core::ExpertSweep::Totals& t = sweep_.totals();
         basalt::log::info("basalt mistral5", "prompt path: %lld experts from the file (%.1f GiB), %lld from RAM (%.1f GiB) in %.2f s, "
@@ -458,11 +569,39 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
 
 uint64_t PromptPath::held_bytes() const {
     if (!began_) return 0;
-    return work_bytes(rows_) + (staging_ ? 2 * (uint64_t) stage_n_ * m_.stage_slot() + 4096 : 0);
+    return work_bytes(rows_, pass_) + (staging_ ? 2 * (uint64_t) stage_n_ * m_.stage_slot() + 4096 : 0);
+}
+
+// The output head back on the card, before the keys and the experts' copies take the room. One the card had no room for waits
+// in RAM, where the answers read it, until the card has it free.
+bool PromptPath::head_back(std::string& err) {
+    if (!m_.head_usable()) return (err = "the output head's memory was lost in a move", false);
+    const uint64_t need = m_.head_bytes_aside();
+    if (need == 0) return true;
+    core::ExpertTier* const tier = m_.tier();
+    size_t free_b = 0, total_b = 0;
+    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
+    if (free_b < tier->free_floor() + need) {
+        if (head_stuck_) return true;
+        (void) tier->lend(need);
+        tier->settle();
+    }
+    std::string why;
+    if (m_.head_aside(false, tier->free_floor(), why)) return (head_stuck_ = false, true);
+    if (!m_.head_usable() || cudaDeviceSynchronize() != cudaSuccess) return (err = why, false);
+    if (!std::exchange(head_stuck_, true))
+        basalt::log::warn("basalt mistral5", "%llu MiB of the output head stay in RAM, answers are slower: %s",
+                          (unsigned long long) (m_.head_bytes_aside() >> 20), why.c_str());
+    return true;
 }
 
 bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
     core::ExpertTier* tier = m_.tier();
+    if (!head_back(err)) return false;
+    if (const auto f = std::exchange(room_, nullptr)) {
+        keys_ = 0;
+        if (!f(err)) return false;
+    }
     // Only a capacity shortfall can leave the copies lent. Decode windows can still read the experts from RAM.
     bool no_room = false;
     if (!tier->reclaim(err, true, &no_room)) {
@@ -485,6 +624,7 @@ bool PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
         io_h_[kMaxChunk + i] = (int32_t) (pos0 + i);
     }
     Work& w = *w_;
+    pass_first_[now_] = pos0;
     cudaMemcpyAsync(w.io, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(w.io + w.R, io_h_ + kMaxChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
@@ -658,12 +798,16 @@ size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
 
 namespace {
 
-// The products of the experts [e0, e1) over their sorted pairs, in at most `blocks` GEMM blocks (expert_products).
+// The products of the experts [e0, e1) over their sorted pairs, in at most `blocks` GEMM blocks (expert_products). `from`, a multiple
+// of 128 at most their first pair: the hidden planes, of `max_pairs` rows, begin at that pair.
 void range_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                     const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, int64_t max_pairs, int e0, int e1,
-                    int64_t blocks, float* out, cudaStream_t st) {
+                    int64_t blocks, float* out, cudaStream_t st, int64_t from = 0) {
     if (blocks < 1) return;
     const int n = e1 - e0, LT = g.n_latent, F = g.n_ff_exp;
+    // pair i's codes lie at i * F and its scales at rows * F + i * F / 32 from the planes' start: both land `from` rows earlier so
+    void* const hidden = (uint8_t*) b.xq_h - from * F;
+    const int64_t hidden_rows = max_pairs + from - from / 32;
     mx::plan_blocks(b.bounds + e0, n, b.blk, st);
     mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
     up.blobs = up_blobs + e0;
@@ -677,8 +821,8 @@ void range_products(const Geometry& g, const ExpertBufs& b, const unsigned long 
     up.blocks = blocks;
     up.ids = b.tok;
     up.w_mxfp4 = true;
-    up.relu2_act = b.xq_h;   // the squared ReLU rounded to MXFP8 in the product's epilogue: H never lands in FP32
-    up.relu2_rows = max_pairs;
+    up.relu2_act = hidden;   // the squared ReLU rounded to MXFP8 in the product's epilogue: H never lands in FP32
+    up.relu2_rows = hidden_rows;
     up.relu2_cap = g.clamp;
     mx::run(up, st);
     mx::Product dn = up;
@@ -686,8 +830,8 @@ void range_products(const Geometry& g, const ExpertBufs& b, const unsigned long 
     dn.blobs = dn_blobs + e0;
     dn.w_rows = LT;
     dn.w_cols = F;
-    dn.act = b.xq_h;
-    dn.act_rows = max_pairs;
+    dn.act = hidden;
+    dn.act_rows = hidden_rows;
     dn.ids = nullptr;
     dn.dst_ids = b.dst;
     dn.dst = out;
@@ -722,6 +866,9 @@ void PromptPath::sweep(int l, const int32_t* ids, int rows, float* out, cudaStre
     cudaMemcpyAsync(bounds_h_, eb_.bounds, (size_t) (NE + 1) * 4, cudaMemcpyDeviceToHost, st);
     cudaEventRecord(routed_, st);
     need(sweep_.wait(routed_, err));
+    tick(kSort, st);
+    if (profile_ && l == 0) layer_ms_.resize(layer_ms_.size() + (size_t) g.n_moe);
+    tick_layer_ = l;
     (void) m_.experts()->follow_ram();   // a long prompt too leaves other programs their RAM
     sweep_.plan(l, bounds_h_, addr_.data());
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
@@ -735,11 +882,15 @@ void PromptPath::sweep(int l, const int32_t* ids, int rows, float* out, cudaStre
     const void** const dn = dn_ptrs_ + (size_t) l * NE;
     cudaMemcpyAsync((void*) up, ptrs_h_.data(), (size_t) NE * sizeof(void*), cudaMemcpyHostToDevice, st);   // (pageable: taken at once)
     cudaMemcpyAsync((void*) dn, ptrs_h_.data() + NE, (size_t) NE * sizeof(void*), cudaMemcpyHostToDevice, st);
+    const int64_t cap = (int64_t) rows_ * g.n_used;   // the pairs the hidden planes hold: one chunk's
     need(sweep_.run(st, l + 1 < g.n_moe ? l + 1 : -1, [&](int e0, int e1) {
-        int64_t blocks = 0;
-        for (int e = e0; e < e1; ++e) blocks += mx::max_blocks(bounds_h_[e + 1] - bounds_h_[e], 0);
-        range_products(g, eb_, reinterpret_cast<const unsigned long long*>(up), reinterpret_cast<const unsigned long long*>(dn), xq_lat_,
-                       rows, (int64_t) rows * g.n_used, e0, e1, blocks, out, st);
+        for (int a = e0, z; a < e1; a = z) {
+            const int64_t from = bounds_h_[a] / mx::kBlockTokens * mx::kBlockTokens;
+            int64_t blocks = mx::max_blocks(bounds_h_[a + 1] - bounds_h_[a], 0);
+            for (z = a + 1; z < e1 && bounds_h_[z + 1] - from <= cap; ++z) blocks += mx::max_blocks(bounds_h_[z + 1] - bounds_h_[z], 0);
+            range_products(g, eb_, reinterpret_cast<const unsigned long long*>(up), reinterpret_cast<const unsigned long long*>(dn), xq_lat_,
+                           rows, cap, a, z, blocks, out, st, from);
+        }
         core::progress_beat();   // the serve watchdog: a group is in, the drive is slow and not stuck
     }, err));
 }

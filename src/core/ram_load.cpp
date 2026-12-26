@@ -397,7 +397,9 @@ const char* ram_kind_name(RamKind kind) {
 }
 
 RamKind ram_kind() {
-    const int v = (int) exp_flag("ram-kind", 0);
+    int cards = 0;
+    if (cudaGetDeviceCount(&cards) != cudaSuccess) (void) cudaGetLastError();
+    const int v = (int) exp_flag("ram-kind", cards == 1 ? 2 : 0);
     return v == 1 ? RamKind::HostAlloc : v == 2 ? RamKind::Registered : RamKind::Vmm;
 }
 
@@ -429,7 +431,7 @@ void RamAllocation::free_pinned() {
     host_alloc_ = false;
 }
 
-bool RamAllocation::allocate(uint64_t bytes, RamKind kind, bool huge, bool all_devices) {
+bool RamAllocation::allocate(uint64_t bytes, RamKind kind, bool huge, bool all_devices, uint64_t leave) {
     reset();
     if (!bytes) return true;
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
@@ -451,7 +453,8 @@ bool RamAllocation::allocate(uint64_t bytes, RamKind kind, bool huge, bool all_d
             uint64_t budget = 0;
             std::string why;
             const bool known = host_vmm_pin_budget(budget, why, /*all_devices=*/shared);
-            const uint64_t host_cap = known ? host_vmm_cap(budget, shared) : ~uint64_t(0);
+            uint64_t host_cap = known ? host_vmm_cap(budget, shared) : ~uint64_t(0);
+            if (known) host_cap -= std::min(host_cap, leave);
             uint64_t cur_safe = host_cap;
             // On WDDM, mapping host VMM pages into a GPU context can hit a hidden local VidMm residency ceiling
             // that cudaMemGetInfo() does not deduct incrementally until it abruptly fails with code 2 (out of memory).
@@ -681,7 +684,7 @@ RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bou
     return pin_ram(allocation.data(), allocation.capacity(), allocation.bytes(), bounds, mapped, device);
 }
 
-std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped) {
+std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped, uint64_t leave, uint64_t pageable) {
     std::vector<uint8_t*> ordinary;
     std::vector<uint64_t> bytes;
     bool has_ordinary = false;
@@ -691,7 +694,7 @@ std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations,
         bytes.push_back(a.bytes());
         has_ordinary = has_ordinary || ordinary.back() != nullptr;
     }
-    auto pins = has_ordinary ? pin_ram_spans(ordinary, bytes, mapped) : std::vector<RamPin>(allocations.size());
+    auto pins = has_ordinary ? pin_ram_spans(ordinary, bytes, mapped, leave, pageable) : std::vector<RamPin>(allocations.size());
     for (size_t i = 0; i < allocations.size(); ++i) {
         if (allocations[i].allocation_pinned()) {
             pins[i] = pin_ram(allocations[i], {}, mapped);
@@ -704,13 +707,18 @@ std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations,
     return pins;
 }
 
-std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped) {
+std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped, uint64_t leave,
+                                  uint64_t pageable) {
     uint64_t budget = 0;
     std::string why;
     const size_t n = std::min(spans.size(), bytes.size());
     const bool known = platform::kBoundHostRegistration ? host_pin_budget(budget, why) : platform::pin_budget(budget, why);
+    if (known) budget -= std::min(budget, leave);
     std::vector<RamPin> pins(spans.size());
-    uint64_t pinned = 0;
+    uint64_t pinned = 0, total = 0;
+    for (size_t i = 0; i < n; ++i)
+        if (spans[i] != nullptr) total += ram_padded(bytes[i]);
+    const uint64_t most = pageable > 0 ? total - std::min(total, pageable) : ~uint64_t(0);   // what may be locked at all
     if constexpr (platform::kBoundHostRegistration) {
         {
             std::lock_guard<std::mutex> lk(g_host_vmm_mu);
@@ -734,19 +742,18 @@ std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std:
             if (spans[i] == nullptr) continue;
             const uint64_t padded = ram_padded(bytes[i]);
             // Adapter usage can lag registration; also charge each span against the initial allowance.
-            const uint64_t remaining = known ? (budget > pinned ? budget - pinned : 0) : ~uint64_t(0);
+            const uint64_t bound = std::min(known ? budget : ~uint64_t(0), most);
+            const uint64_t remaining = bound == ~uint64_t(0) ? bound : bound > pinned ? bound - pinned : 0;
             pins[i] = pin_ram_bounded(spans[i], padded, bytes[i], {}, mapped, nullptr, remaining);
             pinned += pins[i].registered_bytes;
         }
     } else {
-        uint64_t total = 0;
-        for (size_t i = 0; i < n; ++i)
-            if (spans[i] != nullptr) total += ram_padded(bytes[i]);
-        const bool limited = known && budget < total;
+        const uint64_t bound = std::min(known ? budget : ~uint64_t(0), most);
+        const bool limited = bound < total;
         for (size_t i = 0; i < n; ++i) {
             if (spans[i] == nullptr) continue;
             const uint64_t padded = ram_padded(bytes[i]);
-            const bool room = !limited || (pinned <= budget && padded <= budget - pinned);
+            const bool room = !limited || (pinned <= bound && padded <= bound - pinned);
             pins[i] = pin_ram(spans[i], room ? padded : 0, bytes[i], {}, mapped);
             pinned += pins[i].registered_bytes;
         }

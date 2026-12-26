@@ -30,7 +30,7 @@ int64_t proj_width(const Geometry& g) {
 // `batch`: a batch window's (every row on the window kernels, the attention a segment of at most kRows rows at a time);
 // otherwise more rows than kRows are a prompt chunk's, whose products have their own planes (prompt.hpp).
 template <class A>
-void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false) {
+void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false, bool far = false, uint64_t keys = 0) {
     const int64_t E = g.n_embd, P = (int64_t) R * g.n_used;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     w.R = R;
@@ -48,7 +48,10 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     // experts' outputs, the attention's values and a sublayer's update, each done with before the next is written; then the
     // inputs of the experts and of the MLPs (and the indexer's normed ones), the final states, the mixer's inputs.
     const int64_t front = std::max<int64_t>({(int64_t) g.n_used * g.n_latent, (int64_t) g.n_head * g.head_dim, E});
-    w.conv = f((int64_t) R * (chunk ? std::max<int64_t>(g.gdp.conv_cols(), front + 3 * E) : g.gdp.conv_cols()));
+    // Before the attention's values, a layer's indexer keys that a long prompt has in RAM (Session::keys_out).
+    const int64_t conv = std::max<int64_t>((int64_t) R * (chunk ? std::max<int64_t>(g.gdp.conv_cols(), front + 3 * E) : g.gdp.conv_cols()),
+                                           (int64_t) ((keys + 3) / 4));
+    w.conv = f(conv), w.conv_bytes = (uint64_t) conv * 4;
     if (chunk) {
         w.ex_rows = w.att = w.upd = w.conv;
         w.xr = w.xf = w.xln = w.conv + (int64_t) R * front;
@@ -83,7 +86,12 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
     w.scores = f(w.score_cap);
-    w.sel = (int32_t*) a((size_t) (batch ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
+    w.sel = (int32_t*) a((size_t) (batch || far ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
+    if (far) {
+        const size_t words = (size_t) (context + 31) / 32 * 4;
+        w.far_bits = (uint32_t*) a(words), w.far_rank = (int32_t*) a(words);
+        w.far_list = (int32_t*) a((size_t) std::min<int64_t>(context, far_rows(w, KvFmt::Fp8)) * 4);
+    }
     w.attn_scr = a(attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context));   // windows only: a chunk's rows take sdsa_attend_rows
     w.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes(batch ? R : w.pass, g.top_k, context), 256));
     w.io = (int32_t*) a((size_t) 2 * R * 4);
@@ -96,6 +104,18 @@ std::vector<uint64_t> cell_sizes(const Geometry& g, KvFmt kv, bool mtp) {
     for (int i = 0; i < g.sdsa_layers(); ++i) per.insert(per.end(), {(uint64_t) kv_row_bytes(kv), (uint64_t) kIdxRowBytes});
     if (mtp) per.insert(per.end(), {(uint64_t) kv_row_bytes(KvFmt::Bf16), (uint64_t) kIdxRowBytes});
     return per;
+}
+// ... with --kv-window the rows (`from` 0) and the keys (1) in a range each: every key is read for every token, of the rows a
+// few thousand the keys choose, so the older rows may lie in RAM (core::PooledKv::add_rows).
+std::vector<uint64_t> every_other(const std::vector<uint64_t>& cells, size_t from) {
+    std::vector<uint64_t> per;
+    for (size_t i = from; i < cells.size(); i += 2) per.push_back(cells[i]);
+    return per;
+}
+uint64_t laid(const std::vector<uint64_t>& cells) {
+    uint64_t sum = 0;
+    for (const uint64_t b : cells) sum += (b + 15) / 16 * 16;
+    return sum;
 }
 
 // A session's own state, one fixed region of its KV pool (core::PooledKv::add_fixed), backed with its first position: the
@@ -165,7 +185,7 @@ size_t lp_floats(const Geometry& g) {
 
 }  // namespace
 
-bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes) {
+bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes, bool far, uint64_t keys) {
     bool ok = true;
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
@@ -175,17 +195,15 @@ bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector
             return mark;
         }
         return core::device_take(*bufs, b, ok);
-    });
+    }, /*batch=*/false, far, keys);
     if (bytes) *bytes = sum;
     // PromptPath::alloc_all distinguishes a recoverable allocation failure from other CUDA errors.
     return ok;
 }
 
-uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
-    uint64_t sum = 0;
-    for (const uint64_t b : cell_sizes(g, kv, mtp)) sum += (b + 15) / 16 * 16;
-    return sum;
-}
+uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) { return laid(cell_sizes(g, kv, mtp)); }
+uint64_t row_bytes(const Geometry& g, KvFmt kv, bool mtp) { return laid(every_other(cell_sizes(g, kv, mtp), 0)); }
+uint64_t key_bytes(const Geometry& g, KvFmt kv, bool mtp) { return every_other(cell_sizes(g, kv, mtp), 1).size() * (uint64_t) kIdxRowBytes; }
 
 uint64_t slot_bytes(const Geometry& g, bool mtp) {
     return fixed_bytes(g, mtp) + (64ull << 20);   // and its windows' graphs
@@ -320,6 +338,7 @@ bool Mistral5Model::shared_init(std::string& err) {
 
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
+    if (keys_aside_) prompt_->on_room(nullptr);
     if (backed_ > 0) pk_.trim(0, m_.kv_pool());
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
@@ -342,14 +361,30 @@ bool Session::init(std::string& err) {
     w_ = m_.batch().solo;
     // the cells: every cache's of a position side by side in one range of the pool, backed as the conversation grows
     const bool mtp = m_.mtp() != nullptr;
-    std::vector<void*> at;
-    cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err);
-    if (cs_ == 0) return false;
-    cells_ = (uint8_t*) *std::min_element(at.begin(), at.end());
+    const std::vector<uint64_t> sizes = cell_sizes(g_, m_.kv_fmt(), mtp);
+    std::vector<void*> at, rows;
+    int64_t cs = 0, ks = 0;
+    if (m_.kv_window() > 0) {   // the rows before the window in RAM, every key on the card
+        cs = pk_.add_rows(every_other(sizes, 0), m_.context(), rows, err);
+        if (cs == 0) return false;
+        ks = kIdxRowBytes;   // a range a layer: a long prompt has them in RAM and brings one layer's at a time (keys_out)
+        pk_.keep_window(m_.kv_window());
+        cells_ = {{(uint8_t*) rows[0], cs}};
+        for (size_t i = 0; i < rows.size(); ++i) {
+            void* const k = pk_.add_whole((uint64_t) ks, m_.context(), err);
+            if (!k) return false;
+            at.insert(at.end(), {rows[i], k});
+            cells_.push_back({(uint8_t*) k, ks});
+        }
+    } else {
+        cs = pk_.add_cells(sizes, m_.context(), at, err);
+        if (cs == 0) return false;
+        cells_ = {{(uint8_t*) at[0], cs}};
+    }
     caches_.assign((size_t) g_.sdsa_layers(), SdsaCache{});
     for (size_t i = 0; i < caches_.size(); ++i)
-        caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_};
-    if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_};
+        caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs, ks};
+    if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs, ks};
     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
     uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp), err);
     if (!fixed) return false;

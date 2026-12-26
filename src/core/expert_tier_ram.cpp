@@ -172,7 +172,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, kind, huge, all_devices)) {
+        if (!ram_allocations_[(size_t) l].allocate(span, kind, huge, all_devices, s_.pinned_beside)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }
@@ -249,10 +249,20 @@ bool ExpertTier::release_shared_fd(const std::vector<ExpertTier*>& tiers, int& f
     return true;
 }
 
-int64_t ExpertTier::follow_ram() {
+int64_t ExpertTier::follow_ram(uint64_t wanted) {
     if (!visit_) return -1;
     uint64_t avail = 0, floor = 0;
     (void) platform::ram_guard_level(&avail, &floor);
+    if (wanted > 0 && avail == 0 && !platform::ram_fixed()) {   // no guard runs (a program that does not serve)
+        const platform::RamRoom room = platform::ram_room(wanted);
+        avail = room.avail;
+        floor = std::max<uint64_t>(room.floor, 1);
+    }
+    if (wanted > 0 && avail > 0) {
+        if (avail <= wanted && floor > 0) floor += wanted - avail + 1;   // more is wanted than is free: the step gives back the difference too
+        avail = avail > wanted ? avail - wanted : 1;
+        elastic_.next_ms = 0;   // now, whatever the last step's settling
+    }
     follow_ram(avail, floor, std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now().time_since_epoch()).count());
     return (int64_t) evicted_.size();
@@ -479,7 +489,7 @@ bool ExpertTier::land_ram(std::string& err) {
         uint64_t host_pinned = 0;
         for (const auto& a : ram_allocations_)
             if (a.allocation_pinned()) host_pinned += a.capacity();
-        ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
+        ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false, s_.pinned_beside, visit_ ? s_.pinned_beside : 0);
         for (size_t l = 0; s_.diag_pageable_from >= 0 && l < ram_pins_.size(); ++l) {
             if ((int) l < s_.diag_pageable_from) continue;
             core::unpin_ram(ram_[l], ram_pins_[l]);

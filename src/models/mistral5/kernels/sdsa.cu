@@ -11,8 +11,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -173,15 +175,20 @@ constexpr int kKeyWords = kIdxDim / 4 + 1;
 template <int kKeys, int kThreads>
 constexpr int kKeyTileLoads = (kKeys * kKeyWords + kThreads - 1) / kThreads;
 
-template <int kKeys, int kThreads>
+struct KeyItself {
+    __device__ __forceinline__ int64_t operator()(int64_t key) const { return key; }
+};
+
+// Keys key0.. of n into a tile's words; `at`: where in the cache a key lies.
+template <int kKeys, int kThreads, class At>
 __device__ __forceinline__ void key_tile_load(uint32_t (&kw)[kKeyTileLoads<kKeys, kThreads>],
-                                              const uint8_t* __restrict__ idx, int64_t cs, int64_t key0, int64_t n) {
+                                              const uint8_t* __restrict__ idx, int64_t cs, int64_t key0, int64_t n, const At& at) {
 #pragma unroll
     for (int it = 0; it < kKeyTileLoads<kKeys, kThreads>; ++it) {
         // The address is clamped into the cache and the word selected afterwards, so no load sits behind a branch.
         const int i = min(threadIdx.x + it * kThreads, kKeys * kKeyWords - 1), kk = i / kKeyWords, c = i % kKeyWords;
         const int64_t key = key0 + kk;
-        const uint32_t w = *reinterpret_cast<const uint32_t*>(idx + (size_t) min(key, n - 1) * cs + 4 * c);
+        const uint32_t w = *reinterpret_cast<const uint32_t*>(idx + (size_t) at(min(key, n - 1)) * cs + 4 * c);
         kw[it] = key < n ? w : 0u;
     }
 }
@@ -219,7 +226,7 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
     __syncthreads();
     if (key0 >= s_n) return;
     uint32_t kw[kKeyTileLoads<kScoreKeys, kScoreWarps * 32>];
-    key_tile_load<kScoreKeys, kScoreWarps * 32>(kw, idx, cs, key0, s_n);
+    key_tile_load<kScoreKeys, kScoreWarps * 32>(kw, idx, cs, key0, s_n, KeyItself{});
     for (int i = threadIdx.x; i < kScoreRows * kIdxHeads * kIdxDim / 4; i += kScoreWarps * 32) {
         const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
         uint32_t w = 0;
@@ -300,7 +307,7 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
     __syncthreads();
     if (key0 >= s_n) return;
     uint32_t kw[kKeyTileLoads<kDecScoreKeys, kDecScoreWarps * 32>];
-    key_tile_load<kDecScoreKeys, kDecScoreWarps * 32>(kw, idx, cs, key0, s_n);
+    key_tile_load<kDecScoreKeys, kDecScoreWarps * 32>(kw, idx, cs, key0, s_n, KeyItself{});
     for (int i = threadIdx.x; i < kDecScoreRows * kIdxHeads * (kIdxDim / 4); i += kDecScoreWarps * 32) {
         const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
         uint32_t w = 0;
@@ -356,6 +363,14 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_kern
     bk::pdl_wait();
     idx_scores_decode_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
+
+}  // namespace
+}  // namespace basalt::models::mistral5
+
+#include "sdsa_select.cuh"
+
+namespace basalt::models::mistral5 {
+namespace {
 
 // ---- thin top-k and attention kernel wrappers -------------------------------------------------------------------------
 
@@ -501,6 +516,31 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_kernel(const floa
                                                                       const uint8_t* __restrict__ cache, int64_t cs,
                                                                       float* __restrict__ out, int r0) {
     attend_tiles_stage<F, true>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, 1, nullptr, nullptr, out, r0);
+}
+
+__global__ void rows_mark_kernel(const int32_t* __restrict__ sel, int64_t n, uint32_t* __restrict__ bits) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const uint32_t p = (uint32_t) sel[i], bit = 1u << (p & 31);
+    if (!(((volatile const uint32_t*) bits)[p >> 5] & bit)) atomicOr(bits + (p >> 5), bit);   // most picks are marked already
+}
+
+// neighbouring threads take neighbouring 16 bytes of a row, so a row crosses the link in whole lines
+__global__ void rows_fetch_kernel(const uint8_t* __restrict__ kv, int64_t cs, int row, const int32_t* __restrict__ list,
+                                  int64_t n, uint8_t* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int parts = row / 16;
+    const int64_t s = i / parts, j = i % parts;
+    if (s >= n) return;
+    reinterpret_cast<uint4*>(out + s * row)[j] = reinterpret_cast<const uint4*>(kv + (int64_t) list[s] * cs)[j];
+}
+
+__global__ void rows_point_kernel(int32_t* __restrict__ sel, int64_t n, const uint32_t* __restrict__ bits,
+                                  const int32_t* __restrict__ rank) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const uint32_t p = (uint32_t) sel[i];
+    sel[i] = rank[p >> 5] + __popc(bits[p >> 5] & ((1u << (p & 31)) - 1u));
 }
 
 template <bool Q8>
@@ -691,6 +731,74 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
     check("idx_topk");
 }
 
+// ---- idx_select: the scratch holds the packed queries, a floor and a count a row, then each row's samples or candidates ----
+namespace {
+constexpr int64_t kPickFrom = 8192;    // keys from which a sample is worth its pass
+constexpr int64_t kPickStride = 9;     // keys to a sample at least: more samples cost more than the candidates they save
+constexpr float kPickSure = 4.0f;      // how many deviations of a sample's count the floor lies below the top_k-th score
+
+struct PickPlan {
+    int cap = 0, samples = 0, rank = 0;   // a row's candidates and samples at most; the sample its floor is
+    int64_t stride = 0;
+    size_t head = 0;                      // the scratch before the rows' own
+};
+
+size_t pick_queries(int rows) { return (size_t) ((rows + kPickRows - 1) / kPickRows) * 32 * kIdxDim / 32 * sizeof(uint4); }
+
+bool pick_plan(int rows, int top_k, int64_t least_keys, int64_t most_keys, size_t bytes, PickPlan& p) {
+    if (rows <= 0 || top_k < 2 || top_k > kPickTop || least_keys < std::max<int64_t>(kPickFrom, 4 * (int64_t) top_k)) return false;
+    p.head = (pick_queries(rows) + (size_t) rows * (sizeof(float) + sizeof(int)) + 255) & ~(size_t) 255;
+    if (bytes <= p.head) return false;
+    p.cap = (int) std::min<size_t>((bytes - p.head) / (size_t) rows / sizeof(uint64_t), kPickMost) & ~1;
+    if (p.cap < top_k) return false;
+    p.stride = std::max(kPickStride, (least_keys + 2 * p.cap - 1) / (2 * p.cap));
+    p.samples = (int) (least_keys / p.stride);
+    const float root = 0.5f * (kPickSure + std::sqrt(kPickSure * kPickSure + 4.0f * (float) top_k / (float) p.stride));
+    p.rank = std::min(p.samples, (int) std::ceil(root * root));
+    // what the floor lets through, and three deviations more, with every key the sample did not know
+    return (float) p.stride * ((float) p.rank + 3.0f * std::sqrt((float) p.rank)) + (float) (most_keys - least_keys) <= (float) p.cap;
+}
+}  // namespace
+
+int idx_select_rows(int rows, int top_k, int64_t least_keys, size_t bytes) {
+    PickPlan p;
+    for (int n = rows; n >= 64; n /= 2)
+        if (pick_plan(n, top_k, least_keys, least_keys + n - 1, bytes, p)) return n;
+    return 0;
+}
+
+std::vector<int32_t> idx_select(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
+                                const SdsaCache& c, int64_t least_keys, int32_t* sel, void* scratch, size_t bytes, void* stream) {
+    if (heads != kIdxHeads) throw std::runtime_error("mistral5 idx_select: the indexer has 4 heads");
+    const int64_t most_keys = least_keys + rows - 1;
+    PickPlan p;
+    if (!pick_plan(rows, top_k, least_keys, most_keys, bytes, p)) throw std::runtime_error("mistral5 idx_select: more rows than idx_select_rows");
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int64_t cs = idx_stride(c);
+    auto* const packed = static_cast<uint4*>(scratch);
+    auto* const least = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch) + pick_queries(rows));
+    auto* const count = reinterpret_cast<int*>(least + rows);
+    void* const own = static_cast<uint8_t*>(scratch) + p.head;
+    const auto blocks = [](int64_t n) { return dim3((unsigned) ((n + kPickKeys - 1) / kPickKeys)); };
+    const dim3 threads(kPickWarps * 32);
+    bk::launch_pdl(pick_pack_kernel, dim3((unsigned) ((rows + 8 * kPickRows - 1) / (8 * kPickRows))), dim3(256), 0, st, qf, rows, packed);
+    bk::launch_pdl(pick_scan_kernel<true>, blocks(p.samples), threads, 0, st, (const uint4*) packed, qw, pos, rows, c.idx, cs, p.stride,
+                   (int64_t) p.samples, static_cast<float*>(own), (int64_t) 2 * p.cap, (const float*) nullptr, (int*) nullptr,
+                   (uint64_t*) nullptr, 0);
+    bk::launch_pdl(pick_floor_kernel, dim3((unsigned) rows), dim3(kTopThreads), 0, st, (const float*) own, (int64_t) 2 * p.cap, p.samples,
+                   p.rank, least, count);
+    bk::launch_pdl(pick_scan_kernel<false>, blocks(most_keys), threads, 0, st, (const uint4*) packed, qw, pos, rows, c.idx, cs, (int64_t) 1, most_keys,
+                   (float*) nullptr, (int64_t) 0, (const float*) least, count, static_cast<uint64_t*>(own), p.cap);
+    bk::launch_pdl(pick_choose_kernel, dim3((unsigned) rows), dim3(kTopThreads), 0, st, (const int*) count, (const uint64_t*) own, p.cap,
+                   top_k, sel);
+    std::vector<int32_t> n((size_t) rows), left;
+    if (cudaMemcpyAsync(n.data(), count, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) == cudaSuccess) (void) cudaStreamSynchronize(st);
+    check("idx_select");
+    for (int r = 0; r < rows; ++r)
+        if (n[(size_t) r] < top_k || n[(size_t) r] > p.cap) left.push_back(r);
+    return left;
+}
+
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys) {
     (void) heads;
     const size_t slice = (size_t) std::min(rows, kAttnSlice);
@@ -719,6 +827,28 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
             break;
     }
     check("sdsa_attend_rows");
+}
+
+void rows_mark(const int32_t* sel, int64_t n, uint32_t* bits, int64_t max_keys, void* stream) {
+    const cudaStream_t st = (cudaStream_t) stream;
+    cudaMemsetAsync(bits, 0, (size_t) ((max_keys + 31) / 32) * 4, st);
+    if (n > 0) rows_mark_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(sel, n, bits);
+    check("rows_mark");
+}
+
+void rows_fetch(const SdsaCache& c, const int32_t* list, int64_t n, uint8_t* out, void* stream) {
+    const int row = (int) kv_row_bytes(c.fmt);
+    static_assert(kv_row_bytes(KvFmt::Fp8) % 16 == 0 && kv_row_bytes(KvFmt::Bf16) % 16 == 0);
+    if (kv_stride(c) % 16) throw std::runtime_error("mistral5 rows_fetch: the rows' stride");
+    if (n > 0)
+        rows_fetch_kernel<<<(unsigned) ((n * (row / 16) + 255) / 256), 256, 0, (cudaStream_t) stream>>>(c.kv, kv_stride(c), row, list,
+                                                                                                        n, out);
+    check("rows_fetch");
+}
+
+void rows_point(int32_t* sel, int64_t n, const uint32_t* bits, const int32_t* rank, void* stream) {
+    if (n > 0) rows_point_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(sel, n, bits, rank);
+    check("rows_point");
 }
 
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,

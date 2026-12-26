@@ -2,12 +2,14 @@
 #include "basalt/core/elastic_array.hpp"
 
 #include "basalt/core/device.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/vmm.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 
 namespace basalt::core {
@@ -37,6 +39,7 @@ ElasticArray::~ElasticArray() {
         }
     }
     for (const Extent& e : islands_) vmm::unmap(base_ + e.off, e.bytes, e.handle);   // islands are the array's own
+    if (host_view_) vmm::release_range(host_view_, step_);
     if (!borrowed_) vmm::release_range(base_, reserved_);
 }
 
@@ -119,8 +122,25 @@ uint64_t ElasticArray::growth(uint64_t bytes) const {
     return target > backed_ ? target - backed_ : 0;
 }
 
-bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream, KvReservoir* reservoir) {
-    out_of_memory_ = false;
+uint64_t ElasticArray::on_card(uint64_t bytes, uint64_t host_before) const {
+    if (plain_) return backed_;
+    const uint64_t end = std::max(backed_, span(bytes));
+    const uint64_t hb = std::min(end, steps_before(host_before));
+    uint64_t n = end - std::max(backed_, hb);
+    for (const Extent& e : extents_)
+        if (!e.host && e.off + e.bytes > hb) n += e.bytes;
+    return n;
+}
+
+uint64_t ElasticArray::host_growth(uint64_t bytes, uint64_t host_before) const {
+    if (plain_) return 0;
+    const uint64_t end = std::max(backed_, span(bytes));
+    return end - (extents_.empty() ? backed_ : front_) - on_card(bytes, host_before) - host_;
+}
+
+bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream, KvReservoir* reservoir,
+                          uint64_t host_before) {
+    out_of_memory_ = host_short_ = false;
     if (unusable_) {
         err = "the array's backing is uncertain";
         return false;
@@ -139,21 +159,23 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
     // reservoir's one-granule pages or all its own mappings
     if (extents_.empty()) reservoir_ = reservoir != nullptr && reservoir->active() && reservoir->granule() == gran_ ? reservoir : nullptr;
     if (reservoir_) return ensure_paged(n, keep_free, err, stream, *reservoir_);
-    if (keep_free > 0) {
+    const uint64_t hb = std::min(want, steps_before(host_before));
+    const uint64_t fresh = want - std::max(backed_, hb);   // the card's part of the new bytes
+    if (keep_free > 0 && fresh > 0) {
         uint64_t free_b = 0, total_b = 0;
         std::string why;
         if (!device_memory(-1, free_b, total_b, why)) {
             err = "cannot read the free device memory: " + why;
             return false;
         }
-        if (keep_free > free_b || n > free_b - keep_free) {
+        if (keep_free > free_b || fresh > free_b - keep_free) {
             err = "the VRAM reserve of " + std::to_string(keep_free >> 20) + " MiB stays free";
             return false;
         }
     }
     while (backed_ < want) {   // what a failed step leaves backed stays
         const uint64_t m = step_extents_ ? std::min(step_, want - backed_) : want - backed_;
-        if (!map_extent(backed_, m, false, err, stream)) return false;
+        if (backed_ + m <= hb ? !map_host_extent(backed_, m, err) : !map_extent(backed_, m, false, err, stream)) return false;
         backed_ += m;
     }
     return true;
@@ -180,6 +202,184 @@ bool ElasticArray::map_extent(uint64_t off, uint64_t n, bool at_front, std::stri
     }
     record(h);
     return true;
+}
+
+// New host memory behind [off, off + n), zeroed by the CPU: nothing on the card has these addresses yet.
+bool ElasticArray::map_host_extent(uint64_t off, uint64_t n, std::string& err) {
+    const unsigned long long h = vmm::create_host(n, &out_of_memory_);
+    if (!h || !vmm::map_host_handle(base_ + off, n, h, &out_of_memory_)) {
+        if (h) vmm::release(h);
+        host_short_ = true;
+        err = h ? "host memory for the array could not be mapped" : "out of page-locked host memory for the array";
+        return false;
+    }
+    std::memset(base_ + off, 0, n);
+    extents_.push_back(Extent{off, n, h, true});
+    host_ += n;
+    return true;
+}
+
+// The card's memory behind `e` replaced by host memory with the same bytes: they are copied while the new memory lies at
+// addresses of its own, and the old one is given up only once the new one has the step's.
+bool ElasticArray::move_to_host(Extent& e, std::string& err) {
+    if (!host_view_) host_view_ = vmm::reserve(step_, gran_);
+    const unsigned long long h = host_view_ ? vmm::create_host(e.bytes, &out_of_memory_) : 0;
+    if (!h) {
+        host_short_ = true;
+        err = "out of page-locked host memory for the array";
+        return false;
+    }
+    const bool seen = vmm::map_host_handle(host_view_, e.bytes, h, &out_of_memory_);
+    const bool copied = seen && cudaMemcpy(host_view_, base_ + e.off, e.bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+    if (seen && !vmm::unmap_only(host_view_, e.bytes)) host_view_ = nullptr;   // (still mapped: never used again)
+    if (!copied) {
+        vmm::release(h);
+        host_short_ = !seen;
+        err = "host memory for the array could not be filled";
+        return false;
+    }
+    if (!vmm::unmap_only(base_ + e.off, e.bytes)) {
+        vmm::release(h);
+        unusable_ = true;
+        err = "a part of the array could not leave the card";
+        return false;
+    }
+    if (!vmm::map_host_handle(base_ + e.off, e.bytes, h, &out_of_memory_)) {   // the old memory still has the bytes
+        vmm::release(h);
+        host_short_ = true;
+        unusable_ = !vmm::map_handle(base_ + e.off, e.bytes, e.handle);
+        err = "host memory for the array could not be mapped";
+        return false;
+    }
+    vmm::release(e.handle);
+    e.handle = h;
+    e.host = true;
+    host_ += e.bytes;
+    return true;
+}
+
+// ... and back, in the same order: the old memory is given up once the new one has its bytes.
+bool ElasticArray::move_to_card(Extent& e, std::string& err) {
+    if (!host_view_) host_view_ = vmm::reserve(step_, gran_);
+    const unsigned long long h = host_view_ ? vmm::create(e.bytes, &out_of_memory_) : 0;
+    if (!h) {
+        err = "out of device memory for the array";
+        return false;
+    }
+    const bool seen = vmm::map_handle(host_view_, e.bytes, h);
+    const bool copied = seen && cudaMemcpy(host_view_, base_ + e.off, e.bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+    if (seen && !vmm::unmap_only(host_view_, e.bytes)) host_view_ = nullptr;   // (still mapped: never used again)
+    if (!copied) {
+        vmm::release(h);
+        err = "device memory for the array could not be filled";
+        return false;
+    }
+    if (!vmm::unmap_only(base_ + e.off, e.bytes)) {
+        vmm::release(h);
+        unusable_ = true;
+        err = "a part of the array could not leave host memory";
+        return false;
+    }
+    if (!vmm::map_handle(base_ + e.off, e.bytes, h)) {   // the old memory still has the bytes
+        vmm::release(h);
+        unusable_ = !vmm::map_host_handle(base_ + e.off, e.bytes, e.handle, &out_of_memory_);
+        err = "device memory for the array could not be mapped";
+        return false;
+    }
+    vmm::release(e.handle);
+    e.handle = h;
+    e.host = false;
+    host_ -= e.bytes;
+    return true;
+}
+
+bool ElasticArray::to_card(uint64_t keep_free, std::string& err) {
+    out_of_memory_ = false;
+    if (host_ == 0) return true;
+    if (unusable_) {
+        err = "the array's backing is uncertain";
+        return false;
+    }
+    const OnDevice on_device(device_);
+    uint64_t free_b = 0, total_b = 0;
+    std::string why;
+    if (keep_free > 0 && (!device_memory(-1, free_b, total_b, why) || free_b < keep_free || free_b - keep_free < host_)) {
+        err = why.empty() ? "the VRAM reserve of " + std::to_string(keep_free >> 20) + " MiB stays free" : "cannot read the free device memory: " + why;
+        return false;
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        unusable_ = true;
+        err = "the device failed";
+        return false;
+    }
+    for (Extent& e : extents_)
+        if (e.host && !move_to_card(e, err)) return false;
+    return true;
+}
+
+bool ElasticArray::fetch(void* dst, uint64_t off, uint64_t n, void* stream, std::string& err) const {
+    if (n == 0) return true;
+    if (!base_ || off + n > backed_ || off < front_) {
+        err = "a copy past the array's backed bytes";
+        return false;
+    }
+    // Both kinds are the card's own addresses: its copy engine reads the host's pages over the link. A copy keeps to one kind.
+    const auto put = [&](uint64_t at, uint64_t end) {
+        if (at >= end) return true;
+        const cudaError_t e = cudaMemcpyAsync((uint8_t*) dst + (at - off), base_ + at, end - at, cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
+        if (e != cudaSuccess) err = std::string("the array's bytes could not be copied: ") + cudaGetErrorString(e);
+        return e == cudaSuccess;
+    };
+    uint64_t at = off;
+    for (const Extent& e : extents_) {
+        const uint64_t lo = std::max(off, e.off), hi = std::min(off + n, e.off + e.bytes);
+        if (!e.host || lo >= hi) continue;
+        if (!put(at, lo) || !put(lo, hi)) return false;
+        at = hi;
+    }
+    return put(at, off + n);
+}
+
+bool ElasticArray::front_to_host(uint64_t bytes, std::string& err) {
+    out_of_memory_ = host_short_ = false;
+    if (unusable_ || plain_ || !base_ || !step_extents_ || reservoir_) {
+        err = unusable_ ? "the array's backing is uncertain" : "the array's memory cannot leave the card";
+        return false;
+    }
+    bool idle = false;
+    for (Extent& e : extents_) {
+        if (e.off + e.bytes > bytes) break;
+        if (e.host) continue;
+        const OnDevice on_device(device_);
+        if (!idle && cudaDeviceSynchronize() != cudaSuccess) {   // work may still use what moves
+            unusable_ = true;
+            err = "the device failed";
+            return false;
+        }
+        idle = true;
+        if (!move_to_host(e, err)) return false;
+    }
+    return true;
+}
+
+bool ElasticArray::copy(uint8_t* host, uint64_t off, uint64_t n, bool to_host) const {
+    if (n == 0) return true;
+    if (!base_ || off + n > backed_ || off < front_) return false;
+    const OnDevice on_device(device_);
+    const auto card = [&](uint64_t at, uint64_t end) {
+        return at >= end || (to_host ? device_copy(host + (at - off), base_ + at, end - at, cudaMemcpyDeviceToHost)
+                                     : device_copy(base_ + at, host + (at - off), end - at, cudaMemcpyHostToDevice)) == cudaSuccess;
+    };
+    uint64_t at = off;   // the card's bytes since the last host extent go in one copy
+    for (const Extent& e : extents_) {
+        const uint64_t lo = std::max(off, e.off), hi = std::min(off + n, e.off + e.bytes);
+        if (!e.host || lo >= hi) continue;
+        if (!card(at, lo)) return false;
+        if (to_host) std::memcpy(host + (lo - off), base_ + lo, hi - lo);
+        else std::memcpy(base_ + lo, host + (lo - off), hi - lo);
+        at = hi;
+    }
+    return card(at, off + n);
 }
 
 bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir& res) {
@@ -246,7 +446,9 @@ bool ElasticArray::drop_extent(const Extent& e) {
         reservoir_->give(e.handle);
         return true;
     }
-    return vmm::unmap(base_ + e.off, e.bytes, e.handle);
+    if (!vmm::unmap(base_ + e.off, e.bytes, e.handle)) return false;
+    if (e.host) host_ -= e.bytes;
+    return true;
 }
 
 uint64_t ElasticArray::front_growth(uint64_t bytes) const {
@@ -394,6 +596,7 @@ void ElasticArray::trim(uint64_t bytes, KvReservoir*) {
                 unusable_ = true;
                 return;
             }
+            backed_ = std::min(backed_, extents_.back().off);   // (what mapped() counts, should the next one fail)
             extents_.pop_back();
         }
     }

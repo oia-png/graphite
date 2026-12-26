@@ -62,6 +62,10 @@ bool check_kv_floors(const std::vector<KvFloorCheck>& cards, std::string& err);
 /// lives at dev + c * cs (cs 0: end to end there too). Synchronous.
 bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, int64_t cs, bool to_host);
 
+/// The most device bytes an add_rows range of `per_position` bytes a position takes for a conversation of `positions`
+/// positions with `window` of them kept on the card (PooledKv::keep_window; 0: all), allocation rounding included.
+uint64_t rows_on_card(uint64_t per_position, int64_t positions, int64_t window);
+
 class PooledKv {
 public:
     /// A cache of `per_cell` bytes a position over `cells` positions, reserved on the current device and backed on demand;
@@ -75,6 +79,32 @@ public:
     /// `step_extents`: the range maps each step as an allocation of its own (release_front gives back whole steps).
     int64_t add_cells(const std::vector<uint64_t>& per_cell, int64_t cells, std::vector<void*>& at, std::string& err,
                       bool step_extents = false);
+    /// add_cells for rows a kernel reads by their positions, a few of the past at a time (a sparse attention's keys and
+    /// values): with keep_window they may leave the card.
+    int64_t add_rows(const std::vector<uint64_t>& per_cell, int64_t cells, std::vector<void*>& at, std::string& err);
+    /// A cache of its own, `per_cell` bytes a position end to end, that kernels read whole (an indexer's keys): set_aside may
+    /// put it into page-locked host memory for a while. Its fixed address (null with `err`).
+    void* add_whole(uint64_t per_cell, int64_t cells, std::string& err);
+    /// Every add_whole cache leaves the card (whole steps, now and as the conversation grows), or comes back to it with
+    /// `keep_free` device bytes left free, at the same addresses: a long prompt takes their room and copies each to the card
+    /// when it reads it (fetch). False with `err` when a part could not move; it stays where it was. No work on the card
+    /// touches them meanwhile. They stay counted in the pool, since they come back: only the card's memory is lent.
+    bool set_aside(bool aside, SharedKvPool& shared, std::string& err, uint64_t keep_free = 0);
+    /// The device bytes set_aside(false) would map.
+    uint64_t aside_bytes() const;
+    /// Bytes [off, off + n) of the backed range that starts at `range` to the card's `dst` on `stream`. Asynchronous.
+    /// False with `err`.
+    bool fetch(const void* range, void* dst, uint64_t off, uint64_t n, void* stream, std::string& err) const;
+    /// Of the add_rows ranges the newest `positions` positions stay on the card (whole steps, 0: all of them): as the
+    /// conversation grows, the ones before them lie in page-locked host memory at the same addresses, where kernels read and
+    /// write them over the card's link with the same bits. Before the first back(). A held KV floor keeps them on the card.
+    void keep_window(int64_t positions) { window_ = positions; }
+    /// The host bytes behind those ranges, and what back(positions) would add to them.
+    uint64_t host_bytes() const;
+    uint64_t host_growth(int64_t positions) const;
+    /// Bytes [off, off + n) of the backed range that starts at `range` (add, add_cells, add_rows) to or from host memory,
+    /// wherever they lie. Synchronous; no work on the card touches them meanwhile.
+    bool copy(const void* range, uint8_t* host, uint64_t off, uint64_t n, bool to_host) const;
     /// The stride of the first add_cells range (0: none).
     int64_t stride() const { return stride_; }
     /// A region of `bytes` (a session's recurrent state and window buffers) backed whole while any position is: by the
@@ -131,11 +161,21 @@ public:
     bool usable() const;
     /// The last back() failed only because the device lacked the memory (nothing was mapped by the failing cache).
     bool out_of_memory() const;
+    /// The last back() failed for want of page-locked host memory (ElasticArray::host_short).
+    bool host_short() const { return host_short_; }
 
 private:
+    // The bytes of array i that belong in host memory when the conversation has `positions` positions.
+    uint64_t host_part(size_t i, int64_t positions) const;
+    // The pool's bytes array i holds now, and those it holds once `bytes` of it are backed: the card's, and an add_whole
+    // one's wherever they lie.
+    uint64_t held(size_t i) const;
+    uint64_t due(size_t i, uint64_t bytes, uint64_t host_before) const;
     std::vector<std::unique_ptr<ElasticArray>> arrays_;
     std::vector<uint64_t> cell_, fixed_;   // per array: its bytes a position, or (cell 0) its whole bytes
-    int64_t backed_ = 0, stride_ = 0;
+    std::vector<uint8_t> rows_;            // per array: 1 an add_rows range, 2 an add_whole one
+    bool aside_ = false, host_short_ = false;
+    int64_t backed_ = 0, stride_ = 0, window_ = 0;
     uint64_t unmapped_ = 0;
     bool held_ = false;   // the fixed regions and unmapped_ are taken from the pool (backed_ may be 0 when a trim into a
                           // released front left no cell backed)

@@ -95,6 +95,9 @@ struct ExpertTierSpec {
     }
     int expert_cache = 0;
     uint64_t resident_budget = 0;
+    /// Page-locked host memory the model's sessions take later (rows of a conversation before its window): the tier's own
+    /// page-locked spans leave its room in the driver's budget, the spans past that are pageable.
+    uint64_t pinned_beside = 0;
     int pool_workers = 0;
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     bool pool_affinity_given = false;
@@ -407,9 +410,9 @@ public:
     /// they are taken again once there has been room for a while (platform::ElasticRam). The visits do this by themselves;
     /// a model at rest calls it, no visit running. visit_evicted() lists the experts whose places went.
     void follow_ram(uint64_t avail, uint64_t floor, int64_t now_ms);
-    /// ... at the guard's reading of this moment. The experts whose places went, -1 without visit_reads: what a model of one
-    /// tier answers in ModelSession::follow_ram.
-    int64_t follow_ram();
+    /// ... at the guard's reading of this moment, as if the `wanted` bytes the caller is about to take were gone already. The
+    /// experts whose places went, -1 without visit_reads: what a model of one tier answers in ModelSession::follow_ram.
+    int64_t follow_ram(uint64_t wanted = 0);
     /// Whether follow_ram would give places back at this moment. A prompt whose copies out of the places run beside its layers
     /// asks this between two of them, and only then ends those copies and calls it.
     bool ram_short() const;

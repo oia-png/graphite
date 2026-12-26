@@ -62,7 +62,9 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 - **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
   of up to 16,384 rows. Up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
   streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
-  once for the pass while each chunk keeps its own residual streams and positions.
+  once for the pass while each chunk keeps its own residual streams and positions. Where the experts are swept through a small
+  room instead (every expert in RAM, or some on the SSD), the chunks are narrower and more of them share one sweep
+  ([Expert executor](../design/expert-executor.md)).
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
@@ -100,6 +102,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
   `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. What the cells take comes out
   of the copies: at 16,384 positions the card holds 270 of 512 experts a layer, at 1,048,576 positions 209.
+- **A long context on a small card:** with `--kv-window N` the attention rows of the newest N positions stay on the card and
+  the older ones lie in page-locked RAM as they are, where the card reads the ones the indexer chose: the same answers, bit
+  for bit ([how](../design/far-rows.md)). At 1,048,576 positions with a window of 16,384 the card holds 1.3 GiB of cells and
+  RAM 5.1 GiB.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
@@ -168,7 +174,8 @@ A peer trades activations with the main card over PCIe on every token, so its li
 both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a [community run](../community.md) with the
 peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
 
-On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory
+With one visible card the RAM experts are registered with the driver. On Windows with several they are pinned through host
+VMM ([RAM kinds](../design/expert-executor.md#ram-kinds)), and the shared mapping's limit follows the cards' free memory
 (`(free - 512 MiB) x 24`). A peer filled to its reserve leaves room for only part of the RAM tier, and the layers left pageable
 are copied to the main card at about half the rate in every prompt chunk and keep their experts on the CPU in decode. So with
 one peer and the default `--peer-reserve-mib`, the start leaves the peer enough extra headroom for the limit to cover the RAM
@@ -182,6 +189,8 @@ cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--kv-window N`: the newest positions whose attention rows stay on the card, at least 1,024; the older ones' lie in RAM.
+  0 (the default): all on the card.
 
 ## Speed
 

@@ -2,6 +2,7 @@
 // blocks' launches and the draw.
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
@@ -14,7 +15,11 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
+#include <algorithm>
+#include <bit>
 #include <cmath>
+#include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace basalt::models::mistral5 {
@@ -193,28 +198,60 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
 void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    int64_t keys, float* out, bool xq, int state) {
     sdsa_keys(w, s, c, x, rows, pos, false, xq, state);
+    if (prompt_rows(rows)) prompt_->tick(PromptPath::kKeys, stream_);
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
     const bool use_q8 = !prompt_rows(rows);
     const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
+    const bool far = !use_q8 && w.far_bits != nullptr && pk_.host_bytes() > 0;
+    const int64_t first = far ? prompt_->first() : 0;
+    SdsaCache near = c;   // keys in RAM: this layer's lie where the mixer's rows do not yet (attend_far runs after the last score)
+    if (const uint64_t kb = (uint64_t) ((first + rows) * idx_stride(c)); far && keys_aside_ && kb <= w.conv_bytes) {   // (`keys` is rounded up)
+        if (std::string e; !pk_.fetch(c.idx, w.conv, 0, kb, stream_, e))
+            throw std::runtime_error("the indexer's keys: " + e);
+        near.idx = (uint8_t*) w.conv;
+        prompt_->tick(PromptPath::kKeys, stream_);
+    }
+    const auto pick = [&](const SdsaCache& sc, int r0, int n, int64_t kb, int32_t* sel) {
+        idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb, w.scores, kb, stream_);
+        if (!use_q8) prompt_->tick(PromptPath::kScores, stream_);
+        idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, sel, w.top_scr, stream_);
+        if (!use_q8) prompt_->tick(PromptPath::kTopK, stream_);
+    };
+    const bool one_pass = !use_q8 && core::exp_flag("idx-select", 1) != 0;   // (A/B: the picks do not depend on it)
     const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
-        for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {   // the scores' scratch holds a pass
-            const int n = std::min(pass, row0 + nrows - r0);
-            idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb, w.scores,
-                       kb, stream_);
-            idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel, w.top_scr, stream_);
+        for (int r0 = row0, n = 0; r0 < row0 + nrows; r0 += n) {   // the scores' scratch holds a pass
+            int32_t* const sel = far ? w.sel + (size_t) r0 * g_.top_k : w.sel;
+            const int64_t least = one_pass ? prompt_->first() + r0 + 1 : 0;
+            n = one_pass ? idx_select_rows(std::min(w.pass, row0 + nrows - r0), g_.top_k, least, (size_t) w.score_cap * 4) : 0;
+            if (n > 0) {
+                const std::vector<int32_t> left = idx_select(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H,
+                                                             g_.top_k, sc, least, sel, w.scores, (size_t) w.score_cap * 4, stream_);
+                prompt_->tick(PromptPath::kScores, stream_);
+                for (size_t i = 0, z = 0; i < left.size(); i = z) {   // near ones together, with the rows between: their picks stay
+                    for (z = i + 1; z < left.size() && left[z] - left[i] < pass && left[z] - left[z - 1] <= 16; ++z) {}
+                    pick(sc, r0 + left[i], left[z - 1] - left[i] + 1, kb, sel + (size_t) left[i] * g_.top_k);
+                }
+                prompt_->picked(n, (int) left.size());
+            } else {
+                n = std::min(pass, row0 + nrows - r0);
+                pick(sc, r0, n, kb, sel);
+            }
+            if (far) continue;
             if (use_q8)
                 sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb,
                                  w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_);
             else   // a prompt chunk: a block per row, no chunk scratch
                 sdsa_attend_rows(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc,
                                  w.att + (size_t) r0 * qd, stream_);
+            if (!use_q8) prompt_->tick(PromptPath::kAttend, stream_);
         }
     };
     if (segs_.empty() || state == -1) {
-        attend(c, 0, rows, keys);
+        attend(near, 0, rows, keys);
+        if (far) attend_far(w, c, rows, pos, first, scale, ld);
     } else {
         // each segment's indexer picks into its rows of w.sel, then one attention over every row, each on its own
         // session's cache (the batch's row table): a row's chunks and merge are what its own window's are
@@ -234,6 +271,57 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     mx8(w, s.out, w.att, rows, out, !use_q8);
 }
 
+// A prompt chunk's attention with old rows in RAM (its rows' positions from `first` on): the rows its picks name cross the link
+// once, into the scores' scratch, for as many of the chunk's rows as that holds the picks of; those then attend as they would
+// over the cache. The conversation's first top_k rows have no picks: they read every row before them, by position.
+void Session::attend_far(Work& w, const SdsaCache& c, int rows, const int32_t* pos, int64_t first, float scale, int64_t ld_q) {
+    const int64_t qd = (int64_t) g_.n_head * g_.head_dim, k = g_.top_k, keys = first + rows;
+    const int64_t words = (keys + 31) / 32, cap = std::min(m_.context(), far_rows(w, c.fmt));
+    const auto need = [](cudaError_t e) {
+        if (e != cudaSuccess) throw std::runtime_error(std::string("mistral5 attend_far: ") + cudaGetErrorString(e));
+    };
+    far_h_.resize((size_t) (2 * words + cap));
+    uint32_t* const bits = far_h_.data();
+    int32_t *const rank = reinterpret_cast<int32_t*>(bits + words), *const list = rank + words;
+    SdsaCache near = c;
+    near.kv = reinterpret_cast<uint8_t*>(w.scores), near.cs = 0;
+    const auto attend = [&](int r0, int n, int64_t brought) {
+        prompt_->tick(PromptPath::kFetch, stream_);
+        sdsa_attend_rows(w.proj + r0 * ld_q, ld_q, pos + r0, w.sel + r0 * k, n, g_.n_head, g_.top_k, scale, near, w.att + r0 * qd, stream_);
+        prompt_->tick(PromptPath::kAttend, stream_);
+        prompt_->fetched((uint64_t) brought * kv_row_bytes(c.fmt));
+    };
+    const int whole = (int) std::clamp<int64_t>(k - first, 0, rows);
+    if (whole > 0) {
+        const int64_t n = first + whole;   // at most top_k, which the scratch holds
+        for (int64_t i = 0; i < n; ++i) list[i] = (int32_t) i;
+        need(cudaMemcpyAsync(w.far_list, list, (size_t) n * 4, cudaMemcpyHostToDevice, stream_));
+        rows_fetch(c, w.far_list, n, near.kv, stream_);
+        attend(0, whole, n);
+    }
+    int fit = rows;
+    for (int r0 = whole, n = 0; r0 < rows; r0 += n) {
+        int64_t picked = 0;
+        for (n = std::min(fit, rows - r0);; n = std::max(1, std::min<int>(n - 1, (int) (n * cap / picked)))) {
+            rows_mark(w.sel + r0 * k, n * k, w.far_bits, keys, stream_);
+            need(cudaMemcpyAsync(bits, w.far_bits, (size_t) words * 4, cudaMemcpyDeviceToHost, stream_));
+            need(cudaStreamSynchronize(stream_));
+            picked = 0;
+            for (int64_t i = 0; i < words; ++i) rank[i] = (int32_t) picked, picked += std::popcount(bits[i]);
+            if (picked <= cap) break;
+        }
+        fit = n;
+        int64_t at = 0;
+        for (int64_t i = 0; i < words; ++i)
+            for (uint32_t b = bits[i]; b; b &= b - 1) list[at++] = (int32_t) (i * 32 + std::countr_zero(b));
+        need(cudaMemcpyAsync(w.far_rank, rank, (size_t) words * 4, cudaMemcpyHostToDevice, stream_));   // (pageable: taken at once)
+        need(cudaMemcpyAsync(w.far_list, list, (size_t) picked * 4, cudaMemcpyHostToDevice, stream_));
+        rows_fetch(c, w.far_list, picked, near.kv, stream_);
+        rows_point(w.sel + r0 * k, n * k, w.far_bits, w.far_rank, stream_);
+        attend(r0, n, picked);
+    }
+}
+
 // The routed experts of the rows' inputs `x` (normed) into `out`: the router, the latent projection, the experts on the
 // card from the tier's table (and those off it through the doorbell, `ring`), their weighted sum's norm and the projection
 // back. moe_start up to the experts' launch (the CPU's begin at once), moe_finish from their merge: the block reads its
@@ -243,14 +331,19 @@ void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool 
     moe_finish(w, mw, rows, ring, out);
 }
 
-void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
-    const int E = g_.n_embd, k = g_.n_used;
+void Session::prompt_route(Work& w, const MoeWeights& mw, const float* x, int rows) {
     bk::RouterArgs ra;
-    ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+    ra.n_expert = g_.n_expert, ra.n_embd = g_.n_embd, ra.k = g_.n_used, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+    prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
+}
+
+void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
     if (prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
-        prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
+        prompt_route(w, mw, x, rows);
         prompt_->latent(w.lat, rows, stream_);
+        prompt_->tick(PromptPath::kRoute, stream_);
         prompt_->experts(mw.layer, w.ids, rows, w.ex_rows, stream_);
+        prompt_->tick(PromptPath::kExperts, stream_);
     } else {
         moe_route(w, mw, x, rows, ring);
         decode_own(w, mw, rows);
@@ -327,12 +420,16 @@ void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int r
 // state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
-void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block) {
+void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, Part part) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
     void* xq = prompt_rows(rows) ? nullptr : w.xq;   // a window's, a batch window's too (w.xq holds its rows)
     const bool fork = !prompt_rows(rows);
+    const auto tick = [&](PromptPath::Part p) {
+        if (!fork) prompt_->tick(p, stream_);
+    };
+    tick(PromptPath::kRest);
     struct Write {
         const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
     } pend;
@@ -340,6 +437,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         const StreamRead rd[2] = {a, b};
         stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
         pend = {};
+        tick(PromptPath::kStep);
     };
     const auto& blocks = m_.blocks();
     const size_t first = only_block < 0 ? 0 : (size_t) only_block;
@@ -350,6 +448,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
             if (prompt_rows(rows)) {
                 prompt_->mlp(b.up, b.down, w.xf, rows, w.upd, stream_);
+                tick(PromptPath::kMlp);
             } else {
                 mx8(w, b.up, w.xf, rows, w.ffh, !xq);
                 glu(w, w.ffh, (int64_t) rows * b.up.rows);
@@ -358,7 +457,17 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
             continue;
         }
-        if (b.moe.layer >= 0) {
+        if (part == Part::Route) {
+            step({b.moe.read, b.moe.norm, w.xr, nullptr}, {}, 1);
+            prompt_route(w, b.moe, w.xr, rows);
+            tick(PromptPath::kRoute);
+            return;
+        }
+        if (part == Part::Rest) {
+            moe_finish(w, b.moe, rows, true, w.routed);
+            tick(PromptPath::kCombine);
+            step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
+        } else if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
             if (fork) {   // the card's own experts beside the mixer
                 // The router, the latent projection and what leaves the card go first, on this stream: the mixer's first
@@ -383,16 +492,19 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             } else {
                 moe_start(w, b.moe, w.xr, rows, true);
                 moe_finish(w, b.moe, rows, true, w.routed);   // before the mixer, whose rows lie over the experts' (lay_work)
+                tick(PromptPath::kCombine);
             }
         } else {
             step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
+        tick(b.b.kind == Kind::Gdp ? PromptPath::kMixer : PromptPath::kAttnOut);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
         shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
+        tick(PromptPath::kShared);
         if (fork) {
             cudaStreamWaitEvent(stream_, join_ev_, 0);
             const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;

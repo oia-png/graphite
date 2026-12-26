@@ -3,6 +3,7 @@
 // mapped host memory, the routed experts (MXFP4 as released) where core::ExpertTier places them.
 #pragma once
 
+#include "basalt/core/elastic_array.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/token_table.hpp"
@@ -105,6 +106,16 @@ public:
     /// The token embedding: a window gathers from dev() by the numbers place() gives its tokens.
     core::TokenTable& embedding() const { return embd_; }
     const Mx8& head() const { return head_; }
+    /// Only an answer's rows read the head whole, so a long prompt has its room: aside, its bytes lie in page-locked RAM at the
+    /// same addresses, where what reads them meanwhile reads them over the link. False with `err` when some stayed where they
+    /// were; `keep_free`: the device bytes a return leaves free.
+    bool head_aside(bool aside, uint64_t keep_free, std::string& err);
+    uint64_t head_bytes_aside() const { return head_mem_.host_bytes(); }
+    /// False once a move could not be undone: the head's bytes are not known to be anywhere, and nothing may read them.
+    bool head_usable() const { return head_mem_.usable(); }
+    /// The device bytes head_aside gives: 0 with several slots, whose answers go on between a prompt's chunks, and with
+    /// --exp head-aside=0.
+    uint64_t head_room() const;
     /// The MTP block's head: the rows of the draft vocabulary's tokens (draft_map: a row's token), else the whole head
     /// (draft_map null).
     const Mx8& draft_head() const { return dmap_ ? dhead_ : head_; }
@@ -118,6 +129,9 @@ public:
     const float* readout() const { return readout_; }
     const float* output_norm() const { return output_norm_; }
     KvFmt kv_fmt() const { return kv_; }
+    /// --kv-window: the newest positions whose attention rows stay on the card; the older ones' lie in page-locked RAM at the
+    /// same addresses (core::PooledKv::keep_window). 0: every position's on the card.
+    int64_t kv_window() const { return window_; }
     int device() const { return device_; }
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
@@ -156,7 +170,9 @@ public:
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
-    bool mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err);
+    /// `own`: the array to put it in, not yet open.
+    bool mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err,
+             core::ElasticArray* own = nullptr);
     bool bf16(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m, std::string& err);
     bool ports(const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err);
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
@@ -164,7 +180,8 @@ private:
     void* device_buf(uint64_t bytes);
     bool draft_vocab(std::string& err);
     bool reads_experts(const model::LoadRequest& req, uint64_t table) const;
-    bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
+    /// `need`: the card's bytes beside the tier at the whole context, `first`: what of them the start leaves free.
+    bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t first, core::LoadPlan& reads, std::string& err);
 
     Pack pack_;
     model::ModelDesc desc_;
@@ -177,6 +194,7 @@ private:
     uint16_t* embd_host_ = nullptr;    // the whole table in host memory, which embd_ reads (null: in VRAM, or on demand)
     mutable core::TokenTable embd_;
     Mx8 head_;
+    core::ElasticArray head_mem_;      // the head's bytes
     Mx8 dhead_;
     int32_t* dmap_ = nullptr;
     uint8_t* head_screen_ = nullptr;   // the draft head's 2-bit copy (mx_screen)
@@ -189,7 +207,7 @@ private:
     uint64_t weight_bytes_ = 0;
     KvFmt kv_ = KvFmt::Fp8;
     int device_ = 0, fd_ = -1;
-    int64_t ctx_ = kDefaultContext;
+    int64_t ctx_ = kDefaultContext, window_ = 0;
     int reserve_mib_ = 0;
     uint64_t prompt_reserve_bytes_ = 0;
     std::unique_ptr<core::ExpertTier> tier_;
@@ -210,8 +228,11 @@ private:
 std::string& draft_vocab_file();
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
-/// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.
+/// The bytes of a position's cells (every cache's, side by side); with --kv-window the attention rows' and the indexer keys',
+/// each in a range of their own; and the device bytes of a slot's own state and graphs.
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
+uint64_t row_bytes(const Geometry& g, KvFmt kv, bool mtp);
+uint64_t key_bytes(const Geometry& g, KvFmt kv, bool mtp);
 uint64_t slot_bytes(const Geometry& g, bool mtp);
 /// The device bytes of the batch window's shared scratch for `rows` rows (0: none).
 uint64_t batch_bytes(const Geometry& g, int rows, int64_t context);

@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace basalt::models::mistral5 {
 
@@ -159,9 +160,10 @@ struct SdsaCache {
     /// The cell stride: a position's cells of every cache side by side in one range (core::PooledKv::add_cells), each
     /// cache's rows `cs` bytes apart; 0: each cache's rows packed on their own.
     int64_t cs = 0;
+    int64_t ics = 0;             ///< the indexer keys' stride where they lie in a range of their own (0: `cs`)
 };
 constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
-constexpr int64_t idx_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kIdxRowBytes; }
+constexpr int64_t idx_stride(const SdsaCache& c) { return c.ics ? c.ics : c.cs ? c.cs : (int64_t) kIdxRowBytes; }
 
 /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);
@@ -184,6 +186,14 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
               void* scratch, void* stream);
 /// Bytes of scratch for idx_topk with at most `rows` rows and `max_keys` keys: the candidates of a long row split over blocks.
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys);
+/// idx_scores and idx_topk in one for a prompt chunk over a long past, the same picks bit for bit: row r has keys 0..pos[r],
+/// pos[r] = least_keys - 1 + r, and no score leaves the chip but those that may be picked. Returns the rows it leaves to the two
+/// (scores so far from evenly spread over the past that the floor from a sample of them misjudged a row): as a rule none. Waits
+/// for the stream. `rows` is at most idx_select_rows' for the same scratch.
+std::vector<int32_t> idx_select(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
+                                const SdsaCache& c, int64_t least_keys, int32_t* sel, void* scratch, size_t bytes, void* stream);
+/// The rows one idx_select call takes, of `rows`, with `bytes` of scratch; 0: the past is short, the two serve it better.
+int idx_select_rows(int rows, int top_k, int64_t least_keys, size_t bytes);
 /// Bytes of attention scratch for `rows` rows attending to at most top_k of at most `max_keys` keys.
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 /// Each row's attention over its keys (sel's top_k when pos[r] + 1 > top_k, else 0..pos[r]): q [rows][heads][256] at
@@ -193,6 +203,13 @@ size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                  float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream,
                  const uint8_t* const* row_kv = nullptr);
+/// Picks whose rows lie across the card's link (--kv-window), read once however many rows chose them: rows_mark sets bit p of
+/// `bits` [(max_keys + 31) / 32] (cleared first) for each position p among the `n` picks; rows_fetch copies the positions
+/// `list` [n] of c's rows end to end into `out` (kv_row_bytes apart); rows_point turns each pick into its place in that
+/// list, `rank` holding the marks before each word of `bits`. The attention then reads `out` with the bits of c.kv.
+void rows_mark(const int32_t* sel, int64_t n, uint32_t* bits, int64_t max_keys, void* stream);
+void rows_fetch(const SdsaCache& c, const int32_t* list, int64_t n, uint8_t* out, void* stream);
+void rows_point(int32_t* sel, int64_t n, const uint32_t* bits, const int32_t* rank, void* stream);
 /// sdsa_attend writing its output directly as q8_1 blocks into out_q8 (bit-identical to native_quantize_q8_1 of out).
 void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, int64_t max_keys, void* scratch, void* out_q8, void* stream,

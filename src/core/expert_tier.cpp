@@ -411,6 +411,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             homes_ = with;
         }
     }
+    // The model's own page-locked memory finds its room among the visits' places, which go back to the system (shift_ram). Without
+    // them, and where the RAM is fixed, that room stays free from the start.
+    const auto beside = [&]() -> uint64_t { return platform::ram_fixed() || !visits_read() ? s_.pinned_beside : 0; };
+    if (!ram_given && beside() > 0) {
+        tier_reserve = ram_reserve + s_.pinned_beside;
+        ram_slots = ram_in();
+        homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
+    }
     bool ring_due = homes_.file > 0 && s_.host.set_ring;
     if (homes_.file > 0) {   // experts stay in the file: the ring of its reads takes RAM before the tier is sized
         if (ring_due && !(s_.lookup_reads && visits_read())) {
@@ -435,7 +443,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             uint64_t known = 0;
             std::string note;
             const bool gives = core::host_pin_budget(known, note) && known < (uint64_t) (homes_.ram + 1) * one_each_ram;
-            if (!gives && !reads.ram_gives) tier_reserve = core::plan_reserve(ram_reserve);
+            tier_reserve = (gives || reads.ram_gives ? ram_reserve : core::plan_reserve(ram_reserve)) + beside();
             reads.ram_gives = reads.ram_gives || gives;
         } else if (!ram_given) {
             const uint64_t ram_avail = ram_avail_for(avail, main_homes);
@@ -445,9 +453,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                 hm.available - hm.pinnable);
             // On unified memory, what the homes leave free is already free in the same pool for prompts/page cache; only
             // keep any file-cache requirement beyond it.
-            const uint64_t beside = homes_room(main_homes);
-            const uint64_t extra = unified ? (keep > beside ? keep - beside : 0) : keep;
-            tier_reserve = ram_reserve + extra;
+            const uint64_t room = homes_room(main_homes);
+            const uint64_t extra = unified ? (keep > room ? keep - room : 0) : keep;
+            tier_reserve = ram_reserve + extra + beside();
         }
         // On unified memory, carve a small pinned RAM LRU cache from main_homes when experts spill to the file so the
         // async file reader and VRAM promotion stay active (avoiding unpromotable synchronous mmap faults).

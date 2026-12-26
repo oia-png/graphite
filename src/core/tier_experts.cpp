@@ -579,11 +579,11 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     return p.ready(stream, err) && p.learn(err);
 }
 
-int64_t TierExperts::follow_ram() {
+int64_t TierExperts::follow_ram(uint64_t wanted) {
     Impl& p = *impl_;
     if (!p.off || !p.tier || !p.tier->visit_reads()) return -1;
     std::lock_guard<std::mutex> lk(p.tier_mu);
-    const int64_t gave = p.tier->follow_ram();
+    const int64_t gave = p.tier->follow_ram(wanted);
     p.drop_evicted();
     return gave;
 }

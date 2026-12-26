@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -495,6 +496,164 @@ void bench_idx_topk_depth(cudaStream_t st) {
     for (void* p : {(void*) d_sc, (void*) d_sel, d_scr}) cudaFree(p);
 }
 
+// A long past's prepared keys and a chunk's queries. shape 0: random keys; 1: keys of 512 kinds (a tie hundreds of keys deep at
+// every selection's edge); 2: a dense run of strong keys near the end; 3: strong keys one in nine, as far apart as a sample's at
+// these depths; 4: one in three; 5: keys of 3 kinds, a tie deeper than a row's candidates hold; 6: strong keys only where
+// idx_select's sample reads, more of them than the sample its floor is and fewer than top_k, so the floor lands too high.
+struct Past {
+    SdsaCache c;
+    float *qf = nullptr, *qw = nullptr;
+    int32_t* pos = nullptr;
+};
+Past make_past(int64_t keys, int rows, int shape, int64_t cs, cudaStream_t st) {
+    constexpr int kH = 4, kPart = 32768;
+    Past p;
+    p.c.fmt = KvFmt::Fp8;
+    p.c.cs = cs;
+    p.c.idx = zeros<uint8_t>((size_t) keys * (cs ? cs : (int64_t) kIdxRowBytes));
+    float *kn = dev(rnd(kIdxDim, 0.5f, 1.5f, 44)), *kb = dev(rnd(kIdxDim, -0.1f, 0.1f, 45));
+    std::mt19937 g(77 + shape);
+    std::normal_distribution<float> d(0.f, 1.f);
+    std::vector<float> mark((size_t) kIdxDim), kinds;
+    for (float& x : mark) x = d(g);
+    const unsigned n_kinds = shape == 1 ? 512 : shape == 5 ? 3 : 0;
+    if (n_kinds > 0) {
+        kinds.resize((size_t) n_kinds * (kIdxDim + kH));
+        for (float& x : kinds) x = d(g);
+    }
+    std::vector<bool> sampled;
+    if (shape == 6) {
+        // every 11th sample's key, placed as pick_sample places it at the stride pick_plan takes for these pasts
+        constexpr int64_t kStride = 9;
+        sampled.assign((size_t) keys, false);
+        for (int64_t i = 0; i < (keys - rows + 1) / kStride; i += 11)
+            sampled[(size_t) (i * kStride + (int64_t) ((uint64_t) ((uint32_t) i * 0x9E3779B9u) * (uint64_t) kStride >> 32))] = true;
+    }
+    for (int64_t at = 0; at < keys; at += kPart) {
+        const int n = (int) std::min<int64_t>(kPart, keys - at);
+        std::vector<float> kw((size_t) n * (kIdxDim + kH));
+        std::vector<int32_t> where((size_t) n);
+        for (int i = 0; i < n; ++i) {
+            const int64_t k = at + i;
+            float* row = kw.data() + (size_t) i * (kIdxDim + kH);
+            where[(size_t) i] = (int32_t) k;
+            if (n_kinds > 0) {
+                std::copy_n(kinds.data() + (size_t) (g() % n_kinds) * (kIdxDim + kH), kIdxDim + kH, row);
+                continue;
+            }
+            const bool strong = shape == 2 ? k > keys - 20000 && k < keys - 1000 : shape == 3 ? k % 9 == 0
+                                : shape == 6 ? (bool) sampled[(size_t) k] : shape == 4 && k % 3 == 1;
+            for (int j = 0; j < kIdxDim + kH; ++j) row[j] = d(g) + (strong && j < kIdxDim ? 1.5f * mark[(size_t) j] : 0.f);
+        }
+        float* d_kw = dev(kw);
+        int32_t* d_at = dev(where);
+        idx_prepare(nullptr, d_kw, kIdxDim + kH, kn, kb, 1e-6f, d_at, n, 0, 0.04419417f, p.c, nullptr, nullptr, st);
+        ck(cudaStreamSynchronize(st), "keys");
+        cudaFree(d_kw);
+        cudaFree(d_at);
+    }
+    std::vector<float> q((size_t) rows * kH * kIdxDim), w((size_t) rows * (kIdxDim + kH));
+    for (size_t i = 0; i < q.size(); ++i) q[i] = d(g) + (shape >= 2 ? 0.7f * mark[i % kIdxDim] : 0.f);
+    for (float& x : w) x = std::fabs(d(g)) + 0.1f;
+    std::vector<int32_t> pos((size_t) rows);
+    for (int r = 0; r < rows; ++r) pos[(size_t) r] = (int32_t) (keys - rows + r);
+    float *d_q = dev(q), *d_w = dev(w);
+    p.qf = zeros<float>(q.size()), p.qw = zeros<float>((size_t) rows * kH), p.pos = dev(pos);
+    SdsaCache own = p.c;   // (the rows' own keys are the past's: these go elsewhere)
+    own.idx = zeros<uint8_t>((size_t) keys * (cs ? cs : (int64_t) kIdxRowBytes));
+    idx_prepare(d_q, d_w, kIdxDim + kH, kn, kb, 1e-6f, p.pos, rows, kH, 0.04419417f, own, p.qf, p.qw, st);
+    ck(cudaStreamSynchronize(st), "queries");
+    for (void* x : {(void*) own.idx, (void*) d_q, (void*) d_w, (void*) kn, (void*) kb}) cudaFree(x);
+    return p;
+}
+void free_past(Past& p) {
+    for (void* x : {(void*) p.c.idx, (void*) p.qf, (void*) p.qw, (void*) p.pos}) cudaFree(x);
+}
+
+// The picks the two calls make, as many rows at a time as the scratch holds the scores of.
+void pick_apart(const Past& p, int row0, int rows, int top_k, int64_t keys, int32_t* sel, float* scores, size_t floats, void* top, cudaStream_t st) {
+    const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(16, (int64_t) floats / keys));
+    for (int r = row0; r < row0 + rows; r += pass) {
+        const int n = std::min(pass, row0 + rows - r);
+        idx_scores(p.qf + (size_t) r * 4 * kIdxDim, p.qw + (size_t) r * 4, p.pos + r, n, 4, top_k, p.c, keys, scores, keys, st);
+        idx_topk(scores, keys, p.pos + r, n, top_k, keys, sel + (size_t) r * top_k, top, st);
+    }
+}
+
+// idx_select against idx_scores and idx_topk: the same picks in every row it does not leave, and those only for a reason.
+void test_idx_select(cudaStream_t st) {
+    constexpr size_t kFloats = (size_t) 1 << 24;
+    float* scratch = zeros<float>(kFloats);
+    struct Case {
+        int64_t keys;
+        int rows, top_k, shape;
+        int64_t cs;
+        bool leaves;
+    };
+    for (const Case& k : {Case{100001, 301, 2048, 0, 0, false}, Case{100001, 301, 2048, 1, 0, false}, Case{100001, 64, 2048, 2, 0, false},
+                          Case{100001, 64, 2048, 3, 0, false}, Case{100001, 1024, 2048, 4, 0, false}, Case{100001, 70, 2048, 5, 0, true}, Case{100001, 64, 2048, 6, 0, true}, Case{300000, 1024, 2048, 0, 0, false}, Case{40000, 130, 100, 0, 720, false},
+                          Case{33000, 100, 2048, 1, 720, false}, Case{9300, 1024, 2048, 0, 0, false}, Case{16384, 1024, 2048, 1, 0, false}}) {
+        Past p = make_past(k.keys, k.rows, k.shape, k.cs, st);
+        void* top = zeros<uint8_t>(std::max<size_t>(idx_topk_scratch_bytes(16, k.top_k, k.keys), 256));
+        int32_t *a = zeros<int32_t>((size_t) k.rows * k.top_k), *b = zeros<int32_t>((size_t) k.rows * k.top_k);
+        pick_apart(p, 0, k.rows, k.top_k, k.keys, a, scratch, kFloats, top, st);
+        const int64_t least = k.keys - k.rows + 1;
+        int left = 0, calls = 0;
+        for (int r = 0, n = 0; r < k.rows; r += n, ++calls) {
+            n = idx_select_rows(k.rows - r, k.top_k, least + r, kFloats * 4);
+            if (n == 0) {   // the last few rows: too few for a pass of their own
+                n = k.rows - r;
+                pick_apart(p, r, n, k.top_k, k.keys, b, scratch, kFloats, top, st);
+                continue;
+            }
+            for (const int32_t i : idx_select(p.qf + (size_t) r * 4 * kIdxDim, p.qw + (size_t) r * 4, p.pos + r, n, 4, k.top_k, p.c, least + r,
+                                              b + (size_t) r * k.top_k, scratch, kFloats * 4, st)) {
+                pick_apart(p, r + i, 1, k.top_k, k.keys, b, scratch, kFloats, top, st);
+                ++left;
+            }
+        }
+        ck(cudaStreamSynchronize(st), "idx_select");
+        const auto x = host(a, (size_t) k.rows * k.top_k), y = host(b, (size_t) k.rows * k.top_k);
+        int wrong = 0;
+        for (int r = 0; r < k.rows; ++r) wrong += !std::equal(x.begin() + (size_t) r * k.top_k, x.begin() + (size_t) (r + 1) * k.top_k, y.begin() + (size_t) r * k.top_k);
+        std::printf("idx_select %lld keys, %d rows, top %d, shape %d: %d rows differ, %d left to a full scan, %d calls\n", (long long) k.keys, k.rows,
+                    k.top_k, k.shape, wrong, left, calls);
+        expect(wrong == 0, "idx_select picks what idx_scores and idx_topk pick");
+        expect(k.leaves ? left > 0 : left == 0, "idx_select leaves rows only when the sample misjudged them");
+        for (void* q : {(void*) a, (void*) b, top}) cudaFree(q);
+        free_past(p);
+    }
+    expect(idx_select_rows(1024, 2048, 8000, kFloats * 4) == 0 && idx_select_rows(1024, 2048, 1000000, kFloats * 4) == 1024 &&
+               idx_select_rows(2048, 2048, 1000000, kFloats * 4) == 1024, "idx_select_rows: a short past, and what 64 MiB hold");
+    cudaFree(scratch);
+}
+
+void bench_idx_select(cudaStream_t st) {
+    constexpr size_t kFloats = (size_t) 1 << 24;
+    constexpr int kRowsN = 1024, kTop = 2048;
+    float* scratch = zeros<float>(kFloats);
+    int32_t* sel = zeros<int32_t>((size_t) kRowsN * kTop);
+    for (const int64_t keys : {(int64_t) 9300, (int64_t) 16384, (int64_t) 40000, (int64_t) 100000, (int64_t) 400000, (int64_t) 900000}) {
+        Past p = make_past(keys, kRowsN, 0, 0, st);
+        void* top = zeros<uint8_t>(std::max<size_t>(idx_topk_scratch_bytes(16, kTop, keys), 256));
+        const auto ms = [&](auto&& f) {
+            ck(cudaStreamSynchronize(st), "bench");
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 5; ++i) f();
+            ck(cudaStreamSynchronize(st), "bench");
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 5;
+        };
+        size_t left = 0;
+        const double one = ms([&] { left += idx_select(p.qf, p.qw, p.pos, kRowsN, 4, kTop, p.c, keys - kRowsN + 1, sel, scratch, kFloats * 4, st).size(); });
+        const double two = ms([&] { pick_apart(p, 0, kRowsN, kTop, keys, sel, scratch, kFloats, top, st); });
+        std::printf("BENCH %d rows' picks of %lld keys: idx_select %.2f ms (%zu left), idx_scores and idx_topk %.2f ms\n", kRowsN, (long long) keys, one, left, two);
+        cudaFree(top);
+        free_past(p);
+    }
+    cudaFree(scratch);
+    cudaFree(sel);
+}
+
 void test_attend_and_q8_parity(cudaStream_t st) {
     constexpr int kHeads = 16, kTop = 2048;
     const int64_t n_keys = 4096;
@@ -781,10 +940,12 @@ int main(int argc, char** argv) {
     test_idx_scores_depth(st, do_bench);
     test_idx_topk_parity(st);
     test_idx_topk_mixed_depth(st);
+    test_idx_select(st);
     test_attend_and_q8_parity(st);
     if (do_bench) {
         run_microbenches(st);
         bench_idx_topk_depth(st);
+        bench_idx_select(st);
     }
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
 

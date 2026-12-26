@@ -14,6 +14,7 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -62,9 +63,10 @@ public:
     /// The device bytes it keeps for good (the rest is borrowed while prompts are read).
     static uint64_t bytes(const Geometry&, int64_t) { return 0; }
     /// The device bytes of the prompt path's work buffers for a chunk of `rows` rows, beside its margin.
-    static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows);
+    /// `together`: a swept pass of that many chunks, whose experts run once for all of them.
+    static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows, bool far, uint64_t keys = 0, int together = 1);
     /// The free device bytes held for at least kHomeChunk rows' buffers and margin (wider chunks use extra room).
-    static uint64_t reserve_bytes(const Geometry& g, int64_t context);
+    static uint64_t reserve_bytes(const Geometry& g, int64_t context, bool far);
 
     /// The experts a group of a swept layer holds (two groups are staged at a time).
     static constexpr int kSweepGroup = 16;
@@ -83,11 +85,23 @@ public:
     int pass_limit() const;
     /// The work's streams and rows to chunk `s` of the pass.
     void use(int s);
+    /// The first position of that chunk's rows, as stage() took them.
+    int64_t first() const { return pass_first_[now_]; }
+    /// Whether a pass's chunks share one sweep of each layer's experts: every chunk of it routes first (its choices, weights and
+    /// latent rows are kept beside each other), then pass_experts runs the pass's rows, then every chunk goes on with its outputs.
+    bool together() const { return pass_ex_ != nullptr; }
+    void pass_experts(int l, int rows, cudaStream_t st);
     /// Keep each layer's staging after its experts run: every chunk of a pass but its last.
     void hold(bool h) { hold_ = h; }
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
     bool began() const { return began_; }
+    /// `f` runs once, when the path's room is free again and before the tier takes it (null: forgotten); until then buffers that
+    /// open hold `keys` bytes of indexer keys.
+    void on_room(std::function<bool(std::string&)> f, uint64_t keys = 0) {
+        room_ = std::move(f);
+        keys_ = keys;
+    }
     /// A swept pass asks `stop` (null: nobody) once a layer; after a yes the rest of the pass reads no expert and its rows
     /// are worth nothing (stopped()).
     void stop_on(const std::function<bool()>* stop) {
@@ -122,21 +136,44 @@ public:
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
     void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
 
+    /// --exp prefill_profile=1: the wall time since the last tick goes to `part`, the stream drained first (the parts then no
+    /// longer overlap: their sum is more than a read without it takes). end() logs the read's sums.
+    enum Part { kStep, kMixer, kKeys, kScores, kTopK, kFetch, kAttend, kAttnOut, kRoute, kSort, kExperts, kCombine, kShared, kMlp, kRest, kParts };
+    /// Rows of the past brought to the card for a chunk's attention (Session::attend_far); end() logs their sum.
+    void fetched(uint64_t bytes) { ++far_passes_, far_bytes_ += bytes; }
+    /// A pass whose keys idx_select chose: its rows, and those it left to a full scan.
+    void picked(int rows, int left) { picked_ += (uint64_t) rows, picked_left_ += (uint64_t) left; }
+    void tick(Part part, cudaStream_t st) {
+        if (profile_) tick_now(part, st);
+    }
+
 private:
+    void tick_now(Part part, cudaStream_t st);
+    bool profile_ = false;
+    double part_ms_[kParts] = {};
+    int tick_layer_ = 0;
+    std::vector<double> layer_ms_;   ///< of kExperts, by pass and the experts' layer
+    uint64_t far_passes_ = 0, far_bytes_ = 0;
+    uint64_t picked_ = 0, picked_left_ = 0;
+    std::chrono::steady_clock::time_point tick_at_;
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
                  cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l);
+    bool head_back(std::string& err);
+    bool head_stuck_ = false;   // the card had no room for the head's return
     /// begin() where a layer's experts pass the staging in groups: the chunk takes all the room the tier can lend beside it.
-    bool begin_swept(cudaStream_t st, int rows, bool& windows, std::string& err);
+    bool begin_swept(cudaStream_t st, int rows, int all, bool& windows, std::string& err);
     void sweep(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
     /// No room for a chunk: the tier takes its slots back and the read goes on in decode windows.
     bool fall_back(cudaStream_t st, bool& windows, std::string& err);
     cudaError_t alloc_all();
     bool restore_tier(cudaStream_t st, std::string& err);
+    std::function<bool(std::string&)> room_;
+    uint64_t keys_ = 0;
     void free_all();
-    uint64_t work_bytes(int R) const;
+    uint64_t work_bytes(int R, int together = 1) const;
 
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
@@ -192,8 +229,13 @@ private:
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;
     static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand
+    int pass_ = 1;                          // the chunks of a swept pass; with several, their rows of the experts one after the other:
+    int32_t* pass_ids_ = nullptr;           // the choices [rows][n_used]
+    float *pass_rw_ = nullptr, *pass_lat_ = nullptr, *pass_ex_ = nullptr;   // weights, latent rows, the experts' outputs [rows * n_used][n_latent]
     std::vector<float*> pass_streams_;
     std::vector<int32_t*> pass_io_;
+    int64_t pass_first_[kMaxPass] = {};
+    int now_ = 0;                           // the chunk the work points at
     bool hold_ = false;
     // the copies of one layer in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;

@@ -679,6 +679,14 @@ void start_ram_guard(uint64_t floor_bytes) {
     }).detach();   // runs for the life of the process
 }
 
+RamRoom ram_room(uint64_t bytes) {
+    RamRoom r;
+    (void) ram_guard_level(&r.avail, &r.floor);
+    if (r.floor == 0) r.floor = ram_reserve();
+    if (r.avail == 0 || !r.has(bytes)) r.avail = ram_fixed() ? fixed_available_memory() : available_memory();
+    return r;
+}
+
 RamLevel ram_guard_level(uint64_t* avail, uint64_t* floor, MemoryStalls* stalls) {
     if (avail || stalls) {
         std::lock_guard<std::mutex> lock(g_guard_mu);

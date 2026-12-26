@@ -130,7 +130,8 @@ public:
     bool prompt_begin(cudaStream_t stream, std::string& err);
     /// At rest: the experts' RAM places follow what other programs leave (ExpertTier::follow_ram). The experts whose places
     /// went; -1 where the experts stay whatever happens.
-    int64_t follow_ram();
+    /// `wanted`: ... with that many bytes about to be taken by the caller.
+    int64_t follow_ram(uint64_t wanted = 0);
     /// Whether the doorbell's thread hit an error: the bell is aborted, for good unless a file expert's read was lost. That
     /// costs the windows launched so far: ask at a window's end, before its rows are used, for the first window or prompt
     /// begun after a call that told of it opens the bell again.

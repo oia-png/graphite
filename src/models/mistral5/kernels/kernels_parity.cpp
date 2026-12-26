@@ -21,6 +21,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -667,7 +668,74 @@ void test_sdsa(KvFmt fmt) {
             const bool same = o3 == op && o4 == o5 && sc2 == sc;
             std::printf("sdsa cells %lld bytes apart in one range: %s\n", (long long) cs, same ? "the same bits" : "DIFFER");
             expect(same, "sdsa caches in one range");
-            for (void* q : {(void*) range, (void*) d_o3, (void*) d_o4, (void*) d_o5, (void*) d_sc2}) cudaFree(q);
+            // ... and with the rows in one range and the keys in another (SdsaCache::ics), the rows' in host memory
+            const int64_t rs = kvb + 32, ks = ((int64_t) kIdxRowBytes + 15) / 16 * 16 + 16;
+            SdsaCache c3;
+            c3.fmt = fmt, c3.cs = rs, c3.ics = ks, c3.idx = zeros<uint8_t>((size_t) P * ks);
+            uint8_t* far_h = nullptr;
+            cudaHostAlloc((void**) &far_h, (size_t) (P * rs), cudaHostAllocMapped);
+            std::memset(far_h, 0, (size_t) (P * rs));
+            cudaHostGetDevicePointer((void**) &c3.kv, far_h, 0);
+            kv_store(d_kv, d_kv + D, ld, d_pos, P, c3, nullptr);
+            idx_prepare(d_iq, d_kw, kIdxDim + ih, d_kn, d_kb, 1e-6f, d_pos, P, ih, 0.125f, c3, d_qf, d_qw, nullptr);
+            // the outputs hold the expected bits of the calls above: poisoned (the scores zeroed, as the expected ones are
+            // where nothing is written), so that a call that writes nothing does not pass
+            cudaMemset(d_o3, 0xFF, (size_t) R * heads * D * sizeof(float));
+            cudaMemset(d_o4, 0xFF, (size_t) R * heads * D * sizeof(float));
+            cudaMemset(d_sc2, 0, (size_t) P * lds * sizeof(float));
+            sdsa_attend(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c3, P, scr, d_o3, nullptr);
+            sdsa_attend_rows(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c3, d_o4, nullptr);
+            idx_scores(d_qf, d_qw, d_pos, P, ih, itop, c3, P, d_sc2, lds, nullptr);
+            const bool apart = host(d_o3, (size_t) R * heads * D) == op && host(d_o4, (size_t) R * heads * D) == o5 &&
+                               host(d_sc2, (size_t) P * lds) == sc;
+            std::printf("sdsa rows in host memory, keys in a range of their own: %s\n", apart ? "the same bits" : "DIFFER");
+            expect(apart, "sdsa rows and keys apart");
+            {   // ... each row the picks name brought to the card once
+                const int64_t words = (P + 31) / 32;
+                uint32_t* d_bits = zeros<uint32_t>((size_t) words);
+                cudaMemset(d_bits, 0xFF, (size_t) words * sizeof(uint32_t));   // stale marks: rows_mark clears them
+                rows_mark(d_sel, (int64_t) R * topk, d_bits, P, nullptr);
+                const auto bits = host(d_bits, (size_t) words);
+                std::vector<int32_t> rank, list;
+                for (int64_t p = 0; p < P; ++p) {
+                    if (p % 32 == 0) rank.push_back((int32_t) list.size());
+                    if (bits[(size_t) (p / 32)] >> (p % 32) & 1u) list.push_back((int32_t) p);
+                }
+                const auto picks = host(d_sel, (size_t) R * topk);
+                expect(std::set<int32_t>(picks.begin(), picks.end()) == std::set<int32_t>(list.begin(), list.end()), "rows_mark");
+                int32_t *d_rank = dev(rank), *d_list = dev(list), *d_at = dev(picks);
+                uint8_t* d_near = zeros<uint8_t>(list.size() * kv_row_bytes(fmt));
+                rows_fetch(c3, d_list, (int64_t) list.size(), d_near, nullptr);
+                rows_point(d_at, (int64_t) R * topk, d_bits, d_rank, nullptr);
+                SdsaCache c4;
+                c4.fmt = fmt, c4.kv = d_near;
+                std::vector<int32_t> past;   // the rows with more keys than picks
+                std::vector<int32_t> all((size_t) std::min<int64_t>(topk, P));   // the others read the first top_k rows, by position
+                for (size_t i = 0; i < all.size(); ++i) all[i] = (int32_t) i;
+                int32_t* d_all = dev(all);
+                uint8_t* d_first = zeros<uint8_t>(all.size() * kv_row_bytes(fmt));
+                rows_fetch(c3, d_all, (int64_t) all.size(), d_first, nullptr);
+                SdsaCache c5 = c4;
+                c5.kv = d_first;
+                const auto qp = host(d_qp, (size_t) R);
+                bool once = true;
+                float* d_o7 = zeros<float>((size_t) R * heads * D);
+                for (int r = 0; r < R; ++r) {
+                    const bool picks_some = qp[(size_t) r] + 1 > topk;
+                    if (picks_some) past.push_back(r);
+                    sdsa_attend_rows(d_q + (size_t) r * heads * D, (int64_t) heads * D, d_qp + r, d_at + (size_t) r * topk, 1, heads, topk, scale,
+                                     picks_some ? c4 : c5, d_o7 + (size_t) r * heads * D, nullptr);
+                }
+                const auto o7 = host(d_o7, (size_t) R * heads * D);
+                for (int r = 0; r < R; ++r)
+                    once = once && std::equal(o7.begin() + (size_t) r * heads * D, o7.begin() + (size_t) (r + 1) * heads * D, o5.begin() + (size_t) r * heads * D);
+                std::printf("sdsa rows brought to the card once (%zu rows of %d, %zu of %d positions): %s\n", past.size(), R, list.size(), P,
+                            once ? "the same bits" : "DIFFER");
+                expect(once && !past.empty() && (int) past.size() < R, "sdsa rows brought to the card once");
+                for (void* q : {(void*) d_bits, (void*) d_rank, (void*) d_list, (void*) d_at, (void*) d_near, (void*) d_o7, (void*) d_all, (void*) d_first}) cudaFree(q);
+            }
+            cudaFreeHost(far_h);
+            for (void* q : {(void*) range, (void*) c3.idx, (void*) d_o3, (void*) d_o4, (void*) d_o5, (void*) d_sc2}) cudaFree(q);
         }
         // microbench: 2,048 rows at the end of 16,384 keys
         const int64_t BK = 16384;

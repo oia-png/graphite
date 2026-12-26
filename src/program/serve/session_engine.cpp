@@ -32,6 +32,7 @@ int SessionRuntime::init_before_input() {
         if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
         // the K/V bytes depend on their format: a conversation stored under another --kv is not this one's
         if (!o.kv.empty()) text += " kv " + o.kv;
+        if (o.kv_window > 0) text += " kv-window";   // (and on the ranges its cells lie in)
         const uint64_t identity = basalt::core::conversation_store_hash_file(
             o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
         std::string de;

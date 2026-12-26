@@ -45,6 +45,7 @@ struct Work {
     float *upd = nullptr, *routed = nullptr, *hn = nullptr;     // [R][E]
     float *proj = nullptr;                                      // [R][max(gdp_in, attn_qkv) rows]
     float *conv = nullptr, *ab = nullptr;                       // a prompt slice's convolution and decay rows
+    uint64_t conv_bytes = 0;
     float *go = nullptr, *gn = nullptr;                         // [R][gdp out]
     float *xln = nullptr, *iq = nullptr, *kw = nullptr, *qf = nullptr, *qw = nullptr;
     float *att = nullptr, *ffh = nullptr;
@@ -58,14 +59,20 @@ struct Work {
     float* scores = nullptr;                                    // score_cap floats: a pass's rows of scores
     int64_t score_cap = 0;
     int pass = 0;                                               // rows an attention pass takes at most
-    int32_t* sel = nullptr;                                     // [pass][top_k]
+    int32_t* sel = nullptr;                                     // [pass][top_k]; with the marks below [R][top_k]
+    uint32_t* far_bits = nullptr;                               // a chunk under --kv-window: the positions its rows picked,
+    int32_t *far_rank = nullptr, *far_list = nullptr;           // the marks before each word, the positions (Session::attend_far)
     void* attn_scr = nullptr;
     void* top_scr = nullptr;
     int32_t* io = nullptr;                                      // tokens [R], positions [R]
 };
 
 /// The forward's scratch of `R` rows for `context` positions: taken into `bufs`, or (bufs null) only counted into `bytes`.
-bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes);
+/// `far`: a prompt chunk's whose past may lie in RAM (--kv-window); `keys`: a layer's indexer key bytes it brings to the card.
+bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes, bool far = false,
+                 uint64_t keys = 0);
+/// The most rows of the past attend_far brings to the card at once: what the scores' scratch holds.
+inline int64_t far_rows(const Work& w, KvFmt f) { return w.score_cap * 4 / (int64_t) kv_row_bytes(f); }
 
 /// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.
 struct Drafts {
@@ -156,7 +163,11 @@ public:
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
-    size_t cells_bytes(int64_t positions) const override { return (size_t) positions * (size_t) cs_; }
+    size_t cells_bytes(int64_t positions) const override {
+        size_t n = 0;
+        for (const Cells& c : cells_) n += (size_t) positions * (size_t) c.stride;
+        return n;
+    }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     int batch_rows() const override { return m_.batch_rows(); }
@@ -170,6 +181,8 @@ public:
 
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    void end_prompt() override;
+    void admissions_follow(bool more) override { follows_ = more; }
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
     int prefill_window_rows() const override {
@@ -233,11 +246,21 @@ private:
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize = true);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
-    void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
+    /// Of a MoE block of a prompt pass whose chunks share the experts' sweep (PromptPath::together): the part before it, or after it.
+    enum class Part { Whole, Route, Rest };
+    void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, Part part = Part::Whole);
+    void prompt_route(Work& w, const MoeWeights& mw, const float* x, int rows);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
               float* out, bool xq = false, int state = -1);
+    /// The cells of a read of `rows` rows up to `positions`. A long one's room: every indexer key goes into RAM (keys_out) and
+    /// comes back to the card when the prompt path gives its room back (keys_in).
+    model::Result read_room(int64_t positions, int64_t rows);
+    bool keys_leave(int64_t positions, int64_t rows) const;
+    bool keys_out(std::string& err);
+    bool keys_in(std::string& err);
+    void attend_far(Work& w, const SdsaCache& c, int rows, const int32_t* pos, int64_t first, float scale, int64_t ld_q);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    bool keys_only, bool xq = false, int state = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
@@ -250,6 +273,8 @@ private:
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err);
     bool prompt_end(std::string& err);
+    bool follows_ = false;      // another admission's read follows at once: end_prompt leaves the path open for it
+    std::string end_failed_;    // what end_prompt could not say
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq = false);
     void glu(Work& w, float* h, int64_t n);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err);
@@ -272,9 +297,15 @@ private:
     Work w_;                                  // a window's (the shared BatchScratch::solo)
     core::PooledKv pk_;                       // the cells and the state, from the model's KV pool
     int64_t backed_ = 0;                      // the positions backed
-    int64_t cs_ = 0;                          // the cell stride
-    uint8_t* cells_ = nullptr;                // the cells' range: position p's at cells_ + p * cs_
+    // the cells' ranges, position p's at base + p * stride: one, or with --kv-window the attention rows' and the indexer keys'
+    struct Cells {
+        uint8_t* base;
+        int64_t stride;
+    };
+    std::vector<Cells> cells_;
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
+    bool keys_aside_ = false;
+    std::vector<uint32_t> far_h_;             // attend_far's marks, their counts and its list on the host
     SdsaCache mtp_cache_;
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
     // ([layer][conv - 1][conv_cols]); a window's rows' inputs, convolutions and decays ([layer][kRows][...])

@@ -46,7 +46,9 @@ enum class RamKind {
     Registered,   ///< ordinary memory, registered with the driver after the read
 };
 const char* ram_kind_name(RamKind kind);
-/// The kind the RAM tiers take: Vmm, or --exp ram-kind=1 HostAlloc, =2 Registered.
+/// The kind the RAM tiers take. With one visible card Registered: a card copies from it at the link's full rate, which it does not
+/// from host VMM. Several cards each count a registration against their own budget, so there it is Vmm.
+/// --exp ram-kind=0 Vmm, =1 HostAlloc, =2 Registered.
 RamKind ram_kind();
 
 /// Owns an expert RAM span. Pinning may come with the allocation (RamKind), otherwise pin_ram registers it after the read.
@@ -61,8 +63,9 @@ public:
     RamAllocation& operator=(const RamAllocation&) = delete;
     /// A span over the kind's pin budget, or refused by the driver, is ordinary memory.  `huge`: back ordinary memory with
     /// transparent huge pages (see pin_reaches_cma).  `all_devices`: map the pinned kinds on all cards (true for
-    /// shared/peer arenas, false for a card-private tier such as a per-card layer split).
-    bool allocate(uint64_t bytes, RamKind kind = RamKind::Vmm, bool huge = true, bool all_devices = true);
+    /// shared/peer arenas, false for a card-private tier such as a per-card layer split).  `leave`: page-locked bytes that
+    /// something else takes from the same budget later.
+    bool allocate(uint64_t bytes, RamKind kind = RamKind::Vmm, bool huge = true, bool all_devices = true, uint64_t leave = 0);
     void reset();
     uint8_t* data() const { return data_; }
     uint64_t bytes() const { return bytes_; }
@@ -82,7 +85,9 @@ private:
 
 RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,
                const uint8_t** device = nullptr);
-std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped);
+/// `leave`: page-locked bytes that something else takes from the same budget later. `pageable`: at least this much of the
+/// spans is not locked, whatever the budget, so that the system can have it back.
+std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped, uint64_t leave = 0, uint64_t pageable = 0);
 
 /// Keeps [base, base + bytes) of backed host memory that the CPU reads (an n-gram table: RamTable) in physical memory. Where the driver's registration is unbounded it page-locks the range, which no locked-memory limit
 /// of the process caps; where registration draws on an adapter's shared-memory budget, which the expert tiers are
@@ -220,6 +225,7 @@ bool pin_reaches_cma(uint64_t bytes);
 bool pin_reaches_cma(uint64_t bytes, const platform::HostMemory& m);
 
 /// Pins each span, stopping the driver at the shared-memory budget; the rest are locked.
-std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped);
+std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped, uint64_t leave = 0,
+                                  uint64_t pageable = 0);
 
 }  // namespace basalt::core

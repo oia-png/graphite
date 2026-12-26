@@ -144,7 +144,8 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
 
 - Portable host registrations stay within the visible adapters' DXGI non-local allowances, leaving driver headroom.
   Whole-expert slices retain their own device aliases; the unregistered tail is locked in the working set.
-  Qwen and DeepSeek's resident RAM tiers share CUDA host VMM when supported, with ordinary registration as the fallback.
+  With one visible card the experts' RAM tiers are registered with the driver; with several they share CUDA host VMM where
+  it is supported, with registration as the fallback ([RAM kinds](design/expert-executor.md#ram-kinds)).
   Allocation-backed pins stay in RAM across SLEEP/WAKE; the expert caches can still return their VRAM.
 - The driver charges every GPU allocation and all page-locked RAM to the commit charge (RAM plus page file), so a model
   with experts in RAM can need more commit than it uses RAM. A load that cannot pin its memory says how much commit was

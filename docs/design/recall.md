@@ -54,7 +54,8 @@ Tool results and assistant messages are indexed like the rest, but only user mes
 
 `recall-tokens` (a model option of the config, default 1024): tokens of passages in front of one message, 0 turns it
 off. It does nothing without `kv-window` or while the conversation is shorter than the window. The server's log says how
-many tokens were read again and how long the search took.
+many tokens were read again and how long the search took. A model whose window keeps every row visible (Mistral 5) uses
+no recall: its `--kv-window` moves the older rows to RAM ([far-rows.md](far-rows.md)) instead of archiving blocks.
 
 ## Limits
 

@@ -406,6 +406,15 @@ void start_ram_guard(uint64_t floor_bytes);
 /// The level of the guard's last reading. Requesting `avail` or `stalls` returns fields from that sample.
 /// A floor-only read returns the configured floor.
 RamLevel ram_guard_level(uint64_t* avail = nullptr, uint64_t* floor = nullptr, MemoryStalls* stalls = nullptr);
+/// The RAM a session may still take for itself: what is available (0: the OS gives no reading, nothing is refused) and what
+/// stays free of it.
+struct RamRoom {
+    uint64_t avail = 0, floor = 0;
+    bool has(uint64_t bytes) const { return avail == 0 || (avail >= floor && avail - floor >= bytes); }
+};
+/// The guard's last reading, or a new one where that has no room for `bytes` (it may be older than what was just given back)
+/// or no guard runs: a program that does not serve, --ram-mode fixed (then with the other programs' pages out).
+RamRoom ram_room(uint64_t bytes);
 /// How many times the reading has gone below the floor since the guard started: the serve loop sheds once per drop.
 uint64_t ram_guard_drops();
 /// Pauses the guard (`paused`): its readings are not judged, and the level stays the last one judged; for a sleeping

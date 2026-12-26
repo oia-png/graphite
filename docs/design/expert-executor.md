@@ -147,14 +147,22 @@ one group computes while the next comes in. The card's copies are lent to the ch
 - The drive is the slow part and never waits: its buffers take the experts of the groups to come and then the next
   layer's, before that layer's rows are routed. An expert no row chose is dropped (about one in a hundred).
 - Experts in RAM places go to the card directly where the driver knows the place, and the card itself puts a down matrix by
-  hidden unit back to rows (`kernels/mxfp4_units_rows.hpp`). The others go through buffers the pool's workers fill.
+  hidden unit back to rows (`kernels/mxfp4_units_rows.hpp`). The others go through buffers the pool's workers fill. The
+  kind of memory decides the rate ("RAM kinds" below).
 - The sweep only reads the tier: places, copies and ages stay as they were.
 - A pass takes about as long for 500 rows as for 3,000, so the chunk is as wide as the card allows. For width a chunk's
   steps share one buffer: the experts' part of a block is finished before its mixer starts, so what the one needs is free
   for the other. A short prompt (`Session::chunk_from`) still goes through decode windows, which leave its experts in the
   tier for the answer.
-- The bits do not depend on the group's size (`--exp sweep-group=N`). `--exp prompt-windows=1` reads every prompt in
-  windows.
+- Several chunks can share one sweep of each layer's experts. A chunk's fixed buffers (the scores' scratch, the products'
+  workspace, the mixer's rows) then stay narrow, and each further chunk takes only its residual streams and its rows of the
+  experts: about 80 KB a row instead of 200. A block routes chunk after chunk, runs the experts once over all their rows, and
+  goes on chunk after chunk. `PromptPath::begin_swept` takes the shape that serves the most rows of the read in the room there
+  is. A row's bits are those of the same chunks one at a time (`--exp pass-chunks=1`; `--exp chunk-rows=N` fixes their width).
+- What only an answer reads can make room too. Where a read takes several passes, Mistral 5's output head goes to page-locked
+  RAM for its length, at the same addresses (`core::ElasticArray::front_to_host`), and the passes are wider for it. It comes
+  back before the keys and the experts' copies; `--exp head-aside=0` leaves it on the card.
+- The bits do not depend on the group's size (`--exp sweep-group=N`). `--exp prompt-windows=1`: windows for every prompt.
 
 The same way serves a card that cannot stage two whole layers while the pack is mapped.
 
@@ -205,7 +213,6 @@ module and a PCIe 4 SSD. "Before" is the path where the lookups read (`--exp fil
 | prompt of 14,000 tokens | | 27 s |
 
 The answer's speed follows the RAM that is free at the start, since that is the number of places: about 24 GB in the table.
-With 20 GB free it was 22 / 27: 193 places a layer and 20 file experts a token, against 253 and 9 in the best run.
 With a second 32 GB module RAM holds every expert: 51 to 53 tok/s, and a prompt of 14,900 tokens takes 13 s.
 
 Qwen4-35B-A3B in NVFP4 (16.9 GiB of experts, 3.1 of them on the card), drafts on, the same laptop with about 11 GB of RAM free:
@@ -216,20 +223,16 @@ Qwen3.8-Flash-Next in NVFP4 (a pack of 123 GiB, 63 of them experts, 14 of those 
 
 ## What was tried and is off
 
-- **Computing experts as they land** (`read-landed=1`): saves the pool's time of the experts beyond a visit's first,
-  one to three percent at most.
-- **Reading ahead by use** (`read-ahead=N`): the last token's experts and the most used ones bring back at most 2% of
-  the misses and grow the reads by half to three times.
+- **Computing experts as they land** (`read-landed=1`): one to three percent at most.
+- **Reading ahead by use** (`read-ahead=N`): at most 2% of the misses, for half as many reads more or three times as many.
 - **Reading ahead by learned routers** (`core/route_ahead`, `basalt-route-fit`): ridge regressions from a layer's input
-  to the next layers' choices find most of the misses while RAM holds few experts. With the places above the experts
-  left to the file are the rare ones, which they cannot tell: they stay an option.
+  to the next layers' choices find most misses while RAM holds few experts, but not the rare ones the places leave.
 - **Bus copies in decode** (`expert-bus=1`): a share of a visit's RAM experts goes over the bus while the pool computes
   the rest. One RAM module feeds both, so the split saves little, and the card rounds inputs differently from the
   pool, so the text depends on timing.
-- **Keeping the experts of a prompt's last rows** in RAM as they pass: a simulation saved half of the reads at the start of
-  the answer, the runs showed no gain beyond their noise, so it was taken out again.
-- **Half an expert in RAM, the live units alone from the file, lossless compression of experts:** the parts that could
-  be left out are too few.
+- **Keeping the experts of a prompt's last rows** in RAM as they pass: no gain beyond the runs' noise.
+- **Half an expert in RAM, the live units alone from the file, lossless compression of experts:** too little to leave out.
+- **A kernel that reads a sweep's experts from RAM itself:** slower than the copy engine wherever the memory is fast.
 
 ## What a model does
 
@@ -287,13 +290,10 @@ exp((z_i - z~_i - b_i) / T), else draw again. It is worth it only if the bounds 
 ## RAM kinds
 
 The CPU reads every pinned kind at the same rate; the card copies from host VMM at about two thirds of the rate it
-copies from `cudaHostAlloc` or registered memory. `--exp ram-kind=N` picks the kind of every RAM tier
-(`core::RamKind`):
+copies from the others. `--exp ram-kind=N` picks the kind of every RAM tier (`core::RamKind`), which changes no byte of an
+expert and no kernel (host_registration_test):
 
-- 0, host VMM; 1, `cudaHostAlloc`. Both are pinned as they are allocated and share one account: at most min(the
-  shared-memory budget less a reserve, (card free by NVML - 512 MiB) x 24). The spans past it are pageable.
-- 2, ordinary memory registered with the driver after the read, bounded by the shared-memory budget alone. More of the
-  tier may come out pinned; a driver that no longer allocates after the pinning ends the start.
-
-The kind changes no byte of an expert and no kernel. It pays only through copies to the card. Test:
-host_registration_test.
+- 2, ordinary memory registered with the driver after the read, bounded by the shared-memory budget less what the model
+  leaves for its own rows (`pinned_beside`). The default with one visible card; several would each count it.
+- 0, host VMM, the default with several visible cards; 1, `cudaHostAlloc`. Both are pinned as they are allocated and share one
+  account: at most min(that budget less a reserve, (card free by NVML - 512 MiB) x 24). The spans past it are pageable.

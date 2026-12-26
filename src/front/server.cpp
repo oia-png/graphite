@@ -1502,7 +1502,7 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
     for (size_t i = 0; i + 1 < cfg.engine_args.size(); ++i)
         if (cfg.engine_args[i] == "--max-context") configured_ctx_ = std::atoll(cfg.engine_args[i + 1].c_str());
         else if (cfg.engine_args[i] == "--kv-window") window_ = std::atoll(cfg.engine_args[i + 1].c_str());
-    if (configured_ctx_ > 0 && window_ >= configured_ctx_) window_ = 0;
+    if (mistral5_ || (configured_ctx_ > 0 && window_ >= configured_ctx_)) window_ = 0;   // nothing of the past is hidden from the model
     images_ = std::find(cfg.engine_args.begin(), cfg.engine_args.end(), "--vision") != cfg.engine_args.end();
     {   // the model's line (serve/server.py model_line): its engine words and sampling defaults
         std::string line = "[server] " + cfg_.alias + " ";
