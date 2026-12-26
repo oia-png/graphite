@@ -7,8 +7,7 @@ documentation applies everywhere unless otherwise specified on this page. The cu
 Basalt 0.10.0.
 
 > **This is the alpha**: the newest code, tried on one Windows laptop so far. Expect rough edges and changes without
-> notice. The branches `beta` and `release` stay empty until it has earned them; the older published version, on Basalt
-> 0.7.0, is `qwen-1m`.
+> notice. The branches `beta` and `release` stay empty until it has earned them.
 >
 > **New: Mistral 5 Nano (95B) runs from the SSD at 26 to 32 tok/s**, with the pack's own weights, on a laptop with an 8 GB
 > card and 32 GB of RAM (before: 6 to 7). A prompt of 8,000 tokens is read in about 15 seconds.
@@ -22,8 +21,7 @@ Basalt 0.10.0.
 
 Basalt is the local inference engine for NVIDIA Blackwell GPUs by Jesús Gulfo. graphite aims it at consumer Blackwell cards
 with little memory: a model or a context larger than the card runs from the card, RAM and disk, and the engine plans its
-memory from what the machine it runs on has. The server speaks the OpenAI and Anthropic APIs, as Basalt's does. The
-tables below were measured on the older version (the branch `qwen-1m`) unless they say otherwise.
+memory from what the machine it runs on has. The server speaks the OpenAI and Anthropic APIs, as Basalt's does.
 
 ## What graphite adds
 
@@ -38,9 +36,9 @@ tables below were measured on the older version (the branch `qwen-1m`) unless th
   wanted ones back ([kv-tiers](docs/design/kv-tiers.md): in the engine core, the attention selection reading the hidden
   blocks from a block table; the reasoning behind it: [kv-archive](docs/design/kv-archive.md)). With the codec, a
   finished conversation is kept on disk as a part that later conversations search (memory across conversations). The
-  indexer's pooled keys are FP16, so the K/V of a full 1M context takes 1.42 GiB of the card instead of 2.04. On this
-  branch, single runs with drafts on: decode 81 tok/s early in a conversation and 21-45 tok/s a million tokens deep, a
-  whole 1M-token prompt read in 10-12 minutes. The version on 0.7.0 was slower: 40 tok/s early, 17-25 deep, 28 minutes.
+  indexer's pooled keys are FP16, so the K/V of a full 1M context takes 1.42 GiB of the card instead of 2.04. Single
+  runs with drafts on: decode 81 tok/s early in a conversation and 21-45 tok/s a million tokens deep, a whole 1M-token
+  prompt read in 10-12 minutes.
 - **Pages read again.** When a question needs something from far back in a conversation, the native server finds the page
   and puts its text in front of the question, for any model ([recall](docs/design/recall.md)).
 - **Long prompt reads.** A long prompt reads layer by layer when the card has room for it, and chunk by chunk otherwise.
@@ -51,8 +49,7 @@ tables below were measured on the older version (the branch `qwen-1m`) unless th
   memory is read through NVML (the driver's own figure overstates it on Windows) and the prompt chunk is sized from it.
 - **The tile format for GGUF weights** (Q4_K, Q6_K): at load the dense decoder lays the layers' matrices out for the
   tensor cores' 8-bit integer `mma`, moving the GGUF's own numbers without requantizing them
-  ([design](docs/design/tile-format.md)). A verify window of 8 drafts then costs about what one token does: Qwen3-8B
-  drafted by Qwen3-0.6B decodes about 11% faster than the same engine on MMVQ (llama.cpp's kernels, ported). On by
+  ([design](docs/design/tile-format.md)), so that a verify window of 8 drafts costs about what one token does. On by
   default with `--draft-model`; `--exp tile_gemm=1` or `=0` forces it.
 - **A native C++ server** (`basalt serve MODEL` or a config file), the default; Basalt's Python front stays available
   with `--python` ([native front](docs/design/native-front.md)). Conversation lanes reuse the longest shared prefix.
@@ -69,70 +66,32 @@ tables below were measured on the older version (the branch `qwen-1m`) unless th
 
 ## Measured
 
-The table is the version on Basalt 0.7.0 (branch `qwen-1m`); this branch's runs follow it. RTX 5070 Laptop 8 GB,
-i7-14650HX, 32 GB DDR5 (one module), Windows 11. Qwen4-35B-A3B NVFP4, cooled card, short alternating runs (one engine
-at a time).
+On one laptop: RTX 5070 Laptop 8 GB, i7-14650HX, 32 GB DDR5 (one module), Windows 11. Each figure is
+one run unless two are given.
 
-| | Basalt 0.7.0 | graphite |
-| --- | --- | --- |
-| Qwen4 decode, no drafts, 128K config | 53-55 tok/s | 54 tok/s |
-| Qwen4 100K-token prompt read, 128K config | 22.0-29.2 s | 23.0-25.5 s |
-| Qwen4 longest prompt | about 400K with the K/V on the card (437K refused); 482K read with `--kv-resident`, longer not tried | 1M (window + archive + magnifier) |
-| Qwen4 1M: one prompt of 1M tokens with six facts at 2-90% of its depth | - | 1,027,794 tokens read in 28 min (617 tok/s); the right value for 5 of 6, the sixth (a password) found but declined as an injected note |
-| Qwen4 decode on the 1M config | - | 40 tok/s early in a conversation, 17-25 tok/s a million tokens deep |
-
-Each figure is one or two runs on one machine, a range the spread between them; the 100K reads leave out the runs where
-the RAM guard fired on either engine.
-
-On this branch (Basalt 0.10.0, `--kv nvfp4`, the tiers in core), single runs on the same machine: the six facts of a
-1,027,794-token prompt read in 10.1 min (1,688 tok/s) with the KVTC codec, all six right (the password given this
-time, "4780" for 4,780), and again in 11.7 min with the codec file of graphite's own calibrator (the same six, the
-same "4780"); 383,333 tokens in 1.7 min with exact records (the password declined) and 2.5 min with the codec and its
-error check (all six with either file); three of three facts of an earlier conversation recalled in new ones, also
-after a restart (needs the codec). Decode on ten short prompts with DFlash 2 drafts on: 54 and 78 tok/s in two runs of
-the 128K configuration (the first beside the 0.7.0 version in the same session: 54 against 54.5), 81 tok/s in one run of
-the 1M one; a 3,800-token prompt read at 2,062 and 3,170 tok/s, and at 2,624.
+| Qwen4-35B-A3B NVFP4, `--kv nvfp4` | graphite |
+| --- | --- |
+| 1,027,794-token prompt with six facts at 2-90% of its depth, KVTC codec | read in 10.1 min (1,688 tok/s), all six right (one written "4780" for 4,780); with the codec file of graphite's own calibrator 11.7 min, the same six |
+| 383,333-token prompt with the same six facts | 1.7 min with exact records (one of the six, a password, declined); 2.5 min with the codec and its error check, all six |
+| Three facts of an earlier conversation, asked in new ones | all three recalled, also after a restart (needs the codec) |
+| Decode, ten short prompts, DFlash 2 drafts | 54 and 78 tok/s with the 128K configuration, 81 tok/s with the 1M one |
+| 3,800-token prompt read | 2,062 and 3,170 tok/s with the 128K configuration, 2,624 tok/s with the 1M one |
 
 Mistral 5 Nano from the SSD, on the same machine: [the design page](docs/design/expert-executor.md#measured).
-
-Dense decoders against llama.cpp b13145 (its CUDA build) on the same GGUF files: 40 prompts of mixed tasks, greedy, up
-to 300 new tokens each, one engine at a time on a cooled card, tok/s, one run each unless a range is given. With drafts:
-graphite's prompt lookup plus the draft model where there is one; llama.cpp in its simple modes only, a draft model (3
-drafts, its default; 8 was slower) or n-gram lookup. Its DFlash, EAGLE-3 and ngram-mod modes were not measured, so the
-last column is not llama.cpp's best: on this card its draft-model runs were level with or slower than its plain decoding,
-and its n-gram lookup about level with it (2% slower to 8% faster in seven sessions).
-
-| model | graphite | llama.cpp | graphite with drafts | llama.cpp with drafts |
-| --- | --- | --- | --- | --- |
-| Qwen2.5-0.5B Q8_0 | 333 | 328 | 485 (lookup; +3% to +45% over plain in four sessions, many of its answers repeat themselves) | 345 (n-gram) |
-| Qwen2.5-1.5B Q8_0 | 156 | 153 | 184 (+ Qwen2.5-0.5B) | 107 (+ Qwen2.5-0.5B) |
-| Llama-3.2-1B Q8_0 | 210 | 197 | 237 (lookup) | 203 (n-gram) |
-| Llama-3.2-3B Q4_K_M | 132 | 134 | 137 (+ Llama-3.2-1B, tiles) | 99 (+ Llama-3.2-1B) |
-| Qwen3-8B Q4_K_M | 63 | 62 | 99-102 (+ Qwen3-0.6B, tiles) | 56 (+ Qwen3-0.6B) |
-
-The rows come from 2026-12-17 (Qwen2.5, Llama-3.2-1B, and llama.cpp's drafted Llama-3.2-3B and Qwen3-8B), 2026-12-20
-(Llama-3.2-3B, Qwen3-8B plain) and the tile format's A/B of 2026-12-20 (Qwen3-8B with drafts, two rounds); on
-Llama-3.2-3B the drafts barely help graphite and plain decoding is close to the best mode of both. Prompt reads are
-within 10% of llama.cpp's on all five. Qwen3-8B with its draft model at a 4K context needs about 7 GiB
-of the card free: with a browser and other programs holding over a gigabyte of VRAM it does not start. With a draft model the tile format
-is on, whose sums run in another order than MMVQ's. On Qwen3-8B drafted answers equal the tile path's plain answers (40
-of 40). Against plain decoding on MMVQ most long greedy answers part at some point (39 of 40 on Qwen3-8B, 36 of 40 on
-Llama-3.2-3B), about as many as part between two engines; the effect on quality was not measured.
 
 ## Limits
 
 - Measured on one machine: Windows 11, an RTX 5070 Laptop GPU (sm_120, 8 GB) and 32 GB of single-channel DDR5. Like
   Basalt, graphite needs an NVIDIA Blackwell GPU; the Linux build follows Basalt's but is not tested here.
-- This branch merges Basalt 0.10.0, which removed the Q4_0 K/V cache (`--kv q4_0`) that the older version's 1M
-  configuration ran on. Here the window, archive, magnifier and parts live in the engine core and the attention
-  selection reads the archive's hidden blocks from its block table ([kv-tiers](docs/design/kv-tiers.md)); the 1M
-  configuration runs on `--kv nvfp4`, with or without `--kv-archive-codec`. Codec files are made by graphite's own
-  calibrator over NVFP4 pages ([kvtc-native](docs/design/kvtc-native.md)): on 4,096 held-out positions of a calibration
-  of 716K positions the relative error is 0.21 (K) and 0.25 (V) at 1 bit a value, 0.30 and 0.36 at 0.5 bit, 0.38 and
-  0.46 at 0.25 bit.
+- The 1M configuration runs on `--kv nvfp4`, with or without `--kv-archive-codec`
+  ([kv-tiers](docs/design/kv-tiers.md)). Codec files are made by graphite's own calibrator over NVFP4 pages
+  ([kvtc-native](docs/design/kvtc-native.md)): on 4,096 held-out positions of a calibration of 716K positions the
+  relative error is 0.21 (K) and 0.25 (V) at 1 bit a value, 0.30 and 0.36 at 0.5 bit, 0.38 and 0.46 at 0.25 bit.
 - The 1M configuration and the dense far tier keep one conversation at a time. On small dense models (1-3B) the far
   tier's compressed pages lose facts the full cache keeps; Qwen3-8B and Qwen4 keep them.
-- The dense decoder family keeps an fp16 K/V cache; the tile format runs with one session.
+- The dense decoder family keeps an fp16 K/V cache; the tile format runs with one session, and its sums run in another
+  order than plain decoding's, so a long greedy answer can part from the one without drafts. Qwen3-8B with its draft model
+  at a 4K context needs about 7 GiB of the card free.
 - No codec file ships with the repository: it is made per model (below). Without one the archive keeps the K/V pages
   as they are, about 4.5 times the disk, and conversations are not kept as parts (no memory across conversations).
 - The benchmark scripts are not in this repository yet, and the long-context checks are synthetic facts in long text,
