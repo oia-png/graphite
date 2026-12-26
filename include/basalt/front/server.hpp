@@ -84,10 +84,24 @@ private:
     void messages(const http::Request& req, http::Response& res, const Json& body, bool count_only);
     void responses(const http::Request& req, http::Response& res, const Json& body);
     void answer_now(const http::Request& req, http::Response& res, const Json& body);
+    // what a side reading is asked for, and the request's messages as render_messages took them, rendered again with the
+    // note (src/front/side.cpp)
+    struct SideAsk {
+        Recall::Side found;
+        Json messages, tools, kwargs;
+    };
+    // whether the engine reads a prompt apart from the conversation (INFO fresh=1) on the one lane; waits for a load
+    bool reads_fresh();
+    // the found pages read alone before the request's own run, their facts kept as the message's note; false: the client left
+    bool read_aside(const SideAsk& ask, const std::string& prompt, const std::vector<std::pair<size_t, size_t>>& plain, int64_t want,
+                    const std::function<bool()>& waiting, const std::atomic<bool>& answer_now);
+    // the family's encoder or the template
+    bool encode(const Json& messages, const Json& tools, const Json& kwargs, std::string& prompt, std::string& err,
+                std::vector<std::pair<size_t, size_t>>* plain);
     // template messages, tools and keywords as the prompt (the server's default effort applied; the family's encoder or the
     // template); `hold`: the byte where the pages read again for this turn alone begin (GenRequest::hold), -1 none
     bool render_messages(const Json& messages, const Json& tools, Json kwargs, std::string& prompt, std::string& err, Json* tools_out,
-                         Json* kwargs_out, std::vector<std::pair<size_t, size_t>>* plain, int64_t* hold = nullptr);
+                         Json* kwargs_out, std::vector<std::pair<size_t, size_t>>* plain, int64_t* hold = nullptr, SideAsk* side = nullptr);
     // the run every chat API shares (src/front/server.cpp): a request as its API read it, how the API shapes the output,
     // and what the run came to
     struct ChatJob;
@@ -98,7 +112,7 @@ private:
     // `shown`: the prompt is only shown, its pictures not read, so none is refused
     bool render(const Json& body, std::string& prompt, std::string& err, Json* tools_out = nullptr, Json* kwargs_out = nullptr,
                 std::vector<std::pair<size_t, size_t>>* plain = nullptr, Json* images = nullptr, bool anthropic = false, bool shown = false,
-                int64_t* hold = nullptr);
+                int64_t* hold = nullptr, SideAsk* side = nullptr);
     // whether the template messages' pictures can reach the prompt (serve/service_prompt.py _check_images); asked before
     // they are read, so that a server that takes none says so whatever their sources are
     bool takes_images(const Json& messages, std::string& err) const;

@@ -430,18 +430,31 @@ bool Session::init(std::string& err) {
 
 int64_t Session::keys_of(int64_t last) const {
     int64_t k = 1024;
-    while (k < last + 1) k <<= 1;
+    while (k < last - from_ + 1) k <<= 1;
     return std::min<int64_t>(k, m_.context());
+}
+
+void Session::clear_states() {
+    cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
+    cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
+}
+
+void Session::view_from(int64_t pos) {
+    for (SdsaCache& c : caches_) {
+        c.kv += (pos - from_) * kv_stride(c);
+        c.idx += (pos - from_) * idx_stride(c);
+    }
+    from_ = pos;
 }
 
 // The last window's first `kept` rows (its position says how many) into the kept DeltaProduct states, and the MTP
 // block's caches of the positions whose next token is now known.
 bool Session::settle(int64_t pos, std::string& err) {
     if (pos == 0) {   // a new conversation
+        view_from(0);
         win_rows_ = 0;
         mtp_next_ = 0;
-        cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
-        cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
+        clear_states();
         return true;
     }
     if (win_rows_ == 0) {
@@ -461,7 +474,7 @@ bool Session::settle(int64_t pos, std::string& err) {
     m_.experts()->settle_rows(win_row0_, n);
     // the MTP block's part first: its tokens' rows may have to be read from the pack, and a call that fails there leaves
     // the conversation as it was (the states below move in place, once)
-    if (m_.mtp()) {
+    if (m_.mtp() && from_ == 0) {
         // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
         const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)
         if (from < to) {

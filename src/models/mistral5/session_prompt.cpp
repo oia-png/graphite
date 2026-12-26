@@ -49,7 +49,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     try {
         for (int s = 0; s < S; ++s) {
             prompt_->use(s);
-            if (!prompt_->stage(tokens && !embeds ? tokens + (size_t) s * R : nullptr, n_of(s), at(s), stream_, err)) return false;
+            if (!prompt_->stage(tokens && !embeds ? tokens + (size_t) s * R : nullptr, n_of(s), at(s) - from_, stream_, err)) return false;
             if (embeds) {
                 cudaMemcpyAsync(w.hn, embeds + (size_t) s * R * E, (size_t) n_of(s) * E * 4, cudaMemcpyHostToDevice, stream_);
                 replicate_streams(w.hn, n_of(s), E, w.streams, stream_);
@@ -106,7 +106,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 const StreamRead read{m_.readout(), m_.output_norm(), w.hn, nullptr};
                 stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
             }
-            if (!m_.mtp()) continue;
+            if (!m_.mtp() || from_ > 0) continue;
             std::vector<int32_t> next((size_t) n);
             for (int i = 0; i < n; ++i) next[(size_t) i] = tk ? tk[i] : g_.img_token;
             if (p0 > 0 && mtp_next_ == p0 - 1) {   // the row before: its state is h_last_
@@ -188,7 +188,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     stop_ = r.stop ? &r.stop : nullptr;
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
-    m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
+    if (from_ == 0) m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
     int done = 0;
     bool windows = false;
     for (int t0 = 0; t0 < r.n_tokens;) {

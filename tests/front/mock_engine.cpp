@@ -8,6 +8,8 @@
 // `ms` milliseconds; special tokens in the texts (<think>, <|im_end|>, ...) are written as the special tokens. With
 // "kv_room": TEXT a request whose text holds TEXT is refused for the KV pool's room; with "dies_asleep": true the engine ends once it sleeps;
 // "image_bytes": N is the size of an encoded image (ENC); "slow": LINE makes the engine take 2 s over that command (or its "start"); with
+// "fresh": true says the engine reads a prompt apart (INFO fresh=1); a request with fresh=N writes `side`, or is refused with
+// the line `side_error`; with
 // "record": FILE each line taken from stdin, with a request's text, is added to FILE, after one that says whether the engine has a
 // terminal of its own.
 #include "basalt/front/json.hpp"
@@ -129,7 +131,8 @@ int main(int argc, char** argv) {
     }
     std::string eos_text;
     for (const int32_t id : eos) eos_text += (eos_text.empty() ? "" : ",") + std::to_string(id);
-    std::printf("INFO context=%lld logit_bias=%zu engine=mock eos_ids=%s text_prompt=1\n", (long long) context, vocab.size(), eos_text.c_str());
+    std::printf("INFO context=%lld logit_bias=%zu engine=mock eos_ids=%s text_prompt=1%s\n", (long long) context, vocab.size(), eos_text.c_str(),
+                script.get_bool("fresh", false) ? " fresh=1" : "");
     std::printf("READY %lld stop\n", (long long) context);
     std::fflush(stdout);
 
@@ -227,11 +230,12 @@ int main(int argc, char** argv) {
         const int ms_now = (int) script.get_int("ms", 2);
         stop_asked = false;
         const int64_t max_new = f.size() > 1 ? std::atoll(f[1].c_str()) : 0;
-        bool cont = false;
+        bool cont = false, fresh = false;
         int top = -1;
         int64_t prompt_n = 0;
         for (size_t i = 2; i < f.size(); ++i) {
             if (f[i].rfind("reply=", 0) == 0) cont = true;
+            if (f[i].rfind("fresh=", 0) == 0) fresh = true;
             if (f[i].rfind("logprobs=", 0) == 0) top = std::atoi(f[i].c_str() + 9);
         }
         if (f[0] == "GENT") {
@@ -255,8 +259,13 @@ int main(int argc, char** argv) {
             const std::string& last = f.back();
             prompt_n = 1 + (int64_t) std::count(last.begin(), last.end(), ',');
         }
+        if (const std::string refused = script.get_string("side_error"); fresh && !refused.empty()) {
+            std::printf("ERR %s\n", refused.c_str());
+            std::fflush(stdout);
+            continue;
+        }
         std::vector<int32_t> out;
-        vocab.encode(script.get_string(cont ? "continue" : "reply"), true, out, err);
+        vocab.encode(script.get_string(fresh ? "side" : cont ? "continue" : "reply"), true, out, err);
         int64_t n = 0;
         const char* finish = "stop";
         const auto t0 = std::chrono::steady_clock::now();

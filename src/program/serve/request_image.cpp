@@ -31,6 +31,12 @@ Flow Request::begin_quality_gate(const std::string& base, const std::string& out
 Flow Request::prepare_prompt() {
     runtime_.admit_backed = 0;   // zero first: a missed record refuses every respell instead of trusting the last request's
     if (const Flow flow = prepare_image(); flow != Flow::proceed) return flow;
+    if (side_at > 0 && geni && std::any_of(ids.begin() + side_at, ids.end(), [&](int64_t id) {
+            return id == runtime_.o.image_pad_id || (runtime_.o.video_pad_id >= 0 && id == runtime_.o.video_pad_id);
+        })) {
+        std::printf("ERR fresh: a picture behind N\n");
+        return Flow::next;
+    }
     const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
     long long& want = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : max_new;   // a slot's request: its own max_new
     if (from_text && req_clip) {

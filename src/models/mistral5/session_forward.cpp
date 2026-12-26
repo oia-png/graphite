@@ -25,7 +25,8 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
-// A call's tokens (their rows in the token table; null: the rows are not its) and positions (pos0..) to the card.
+// A call's tokens (their rows in the token table; null: the rows are not its) and positions (pos0.., counted from from_) to
+// the card.
 bool Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0, std::string& err) {
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
@@ -33,7 +34,7 @@ bool Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0, std:
     if (tokens && !m_.embedding().place(tokens, rows, io, stream_, err)) return false;
     for (int i = 0; i < rows; ++i) {
         if (!tokens) io[i] = 0;
-        io[w.R + i] = (int32_t) (pos0 + i);
+        io[w.R + i] = (int32_t) (pos0 - from_ + i);
     }
     cudaMemcpyAsync(w.io, io, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, stream_);
     cudaEventRecord(stage_ev_[slot], stream_);
@@ -62,6 +63,9 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         if (embeds) {
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
+            body(w_, rows, head, keys, true);
+        } else if (from_ > 0) {   // direct: the graphs' launches name the whole conversation's caches
+            embed_streams(m_.embedding().dev(), w_.io, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true);
         } else {
             const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
@@ -208,7 +212,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     const int64_t first = far ? prompt_->first() : 0;
     SdsaCache near = c;   // keys in RAM: this layer's lie where the mixer's rows do not yet (attend_far runs after the last score)
     if (const uint64_t kb = (uint64_t) ((first + rows) * idx_stride(c)); far && keys_aside_ && kb <= w.conv_bytes) {   // (`keys` is rounded up)
-        if (std::string e; !pk_.fetch(c.idx, w.conv, 0, kb, stream_, e))
+        const uint64_t off = (uint64_t) (from_ * idx_stride(c));   // the range begins at the conversation's first row
+        if (std::string e; !pk_.fetch(c.idx - off, w.conv, off, kb, stream_, e))
             throw std::runtime_error("the indexer's keys: " + e);
         near.idx = (uint8_t*) w.conv;
         prompt_->tick(PromptPath::kKeys, stream_);

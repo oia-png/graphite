@@ -241,6 +241,11 @@ public:
     ConsoleStats stats{};
     /// The model's expert counts so far (none for a dense model).
     virtual LookupCounts lookup_counts() { return {}; }
+    /// Whether a request may read ids beside its conversation (fresh=N): the model can, and a checkpoint is the way back.
+    bool side_reads() {
+        const basalt::model::ModelSession& s = slot_session(0);
+        return o.prompt_cache > 0 && s.reads_fresh() && s.running_bytes() > 0;
+    }
     /// Whether a request in a slot may carry a logit bias (the model applies each slot's own to its windows).
     virtual bool slot_logit_bias() { return false; }
     /// The expert map's sample: the 576 cells over all pairs, each one's home and its lookups since the last call. False for a model

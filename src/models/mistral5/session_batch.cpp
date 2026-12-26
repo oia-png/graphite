@@ -24,6 +24,10 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         err = "a failed read left the conversation's state unknown: start it over";
         return false;
     }
+    if (from_ > 0) {
+        err = "the session reads beside its conversation";
+        return false;
+    }
     bool refused = false;
     if (!ensure(r.pos + r.n_tokens, refused, err)) return false;   // a refusal leaves the state as it was
     if (!prompt_end(err)) return false;

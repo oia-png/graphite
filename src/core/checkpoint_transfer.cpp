@@ -77,6 +77,7 @@ bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t 
             at += r.bytes;
         }
     }
+    if (!queued) return true;   // a state that lies on the host alone
     if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(error, "synchronize", e);
     return true;
 }
@@ -96,6 +97,7 @@ bool checkpoint_copy_in(const std::vector<RestoreSegment>& segments, cudaStream_
             at += r.bytes;
         }
     }
+    if (!queued) return true;
     // the host bytes are free to move once the last copy has left them
     if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(error, "synchronize", e);
     return true;

@@ -9,6 +9,17 @@
 
 namespace basalt::program::serve {
 
+const char* Request::side_refusal(bool as_ids) const {
+    if (!as_ids) return "the prompt has to be a list of ids";
+    if (req_fresh < 1 || req_fresh >= n) return "N is outside the prompt";
+    if (runtime_.admit_slot >= 0 || runtime_.solo_slot >= 0) return "not in a batch slot";
+    if (runtime_.slot0_solo() && !runtime_.bs.empty() && runtime_.bs[0].active) return "the solo session is decoding";
+    if (req_ppl >= 0 || req_score >= 0) return "not with ppl or score";
+    if (req_reply >= 0 || req_gprompt >= 0) return "not with a reply to go on with";
+    if (!runtime_.side_reads()) return "this engine has no side readings (a model that keeps no checkpoint, or --prompt-cache 0)";
+    return nullptr;
+}
+
 Flow Request::parse() {
     runtime_.stop_req.store(false);   // a STOP that arrived between requests is stale
     {
@@ -73,6 +84,9 @@ Flow Request::parse() {
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
     req_hold = -1;          // hold=N: the next turn of the chat keeps the first N ids; the rest is this request's alone
     hold_tail = 0;
+    req_fresh = -1;         // fresh=N: the first N ids are the conversation, the rest a prompt read beside it
+    side_at = -1;
+    side_on = false;
     req_clip = 0;   // clip=1: the cap follows the room left after tokenizing or respelling the prompt
     auto req_script_filter = runtime_.o.script_filter;
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
@@ -101,6 +115,11 @@ Flow Request::parse() {
             else if (key == "reply") req_reply = std::atoll(tok.c_str() + eq + 1);
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
             else if (key == "hold") req_hold = std::atoll(tok.c_str() + eq + 1);
+            else if (key == "fresh") {
+                char* end = nullptr;
+                req_fresh = std::strtoll(tok.c_str() + eq + 1, &end, 10);
+                if (end == tok.c_str() + eq + 1 || *end != '\0' || req_fresh < 0) req_fresh = 0;   // refused as N outside the prompt
+            }
             else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
             else if (key == "temperature") req_temperature = fv;
             else if (key == "think_temp") req_think_temperature = fv;
@@ -219,6 +238,7 @@ Flow Request::parse() {
     }
 
     ids_ok = false;
+    bool as_ids = false;
     from_text = false;   // the ids came from a GENT request's text
     if (endp != nullptr) {
         while (*endp == ' ') ++endp;
@@ -248,7 +268,7 @@ Flow Request::parse() {
                 ids.insert(ids.end(), more.begin(), more.end());
             }
         } else {
-            ids_ok = cli::parse_i64_list(endp, ids, pe);
+            ids_ok = as_ids = cli::parse_i64_list(endp, ids, pe);
         }
     }
     if (max_new < 1 || endp == nullptr || (geni && emb_path.empty()) || !ids_ok || ids.empty()) {
@@ -259,12 +279,18 @@ Flow Request::parse() {
     n = (int64_t) ids.size();
     // counted from the end: a held conversation may stand for the ids before it with other pieces (respell_prompt)
     hold_tail = req_hold > 0 && req_hold < n ? n - req_hold : 0;
+    if (req_fresh >= 0) {
+        if (const char* why = side_refusal(as_ids)) { std::printf("ERR fresh: %s\n", why); return Flow::next; }
+        side_at = req_fresh;
+        hold_tail = 0;   // the next turn keeps the ids before side_at
+    }
+    const size_t own = side_at > 0 ? (size_t) side_at : 0;   // where this request's own prompt begins
 
     if (!req_grammar_text.empty() && runtime_.grammar_vocab) {
         std::string gerr;
         gguard = std::make_unique<basalt::program::grammar::Guard>(*runtime_.grammar_vocab);
         const size_t gp = req_gprompt > 0 && (size_t) req_gprompt < ids.size() ? (size_t) req_gprompt : ids.size();
-        if (!gguard->begin(req_grammar_text, ids.data(), gp, gerr)) gguard.reset();
+        if (!gguard->begin(req_grammar_text, ids.data() + own, gp - own, gerr)) gguard.reset();
         else if (gp < ids.size() && gguard->on()) {
             const std::vector<int32_t> done(ids.begin() + (std::ptrdiff_t) gp, ids.end());
             constexpr int kScanChunk = 4096;
@@ -287,10 +313,10 @@ Flow Request::parse() {
     } else if (!req_grammar_text.empty()) {
         basalt::log::warn("basalt grammar", "the request has a grammar but this engine runs with --grammar off; ignored");
     }
-    size_t sg_start = ids.size() > 512 ? ids.size() - 512 : 0;
+    size_t sg_start = std::max(own, ids.size() > 512 ? ids.size() - 512 : 0);
     uint16_t sys_scripts = 0;
     if (runtime_.o.turn_token >= 0) {
-        for (size_t i = ids.size(); i-- > 0;) {
+        for (size_t i = ids.size(); i-- > own;) {
             if (ids[i] != runtime_.o.turn_token) continue;
             const int64_t next = (i + 1 < ids.size()) ? ids[i + 1] : -1;
             if ((runtime_.o.reply_role_token >= 0 && next == runtime_.o.reply_role_token) ||
@@ -300,7 +326,7 @@ Flow Request::parse() {
             break;
         }
         if (runtime_.o.system_role_token >= 0 && runtime_.script_vocab) {
-            for (size_t i = 0; i + 1 < ids.size(); ++i) {
+            for (size_t i = own; i + 1 < ids.size(); ++i) {
                 if (ids[i] != runtime_.o.turn_token || ids[i + 1] != runtime_.o.system_role_token) continue;
                 size_t sys_end = ids.size();
                 for (size_t j = i + 2; j < ids.size(); ++j) {

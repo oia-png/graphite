@@ -22,6 +22,7 @@ add_library(serve_shared STATIC src/program/serve/commands.cpp
             src/program/serve/session_pool.cpp
             src/program/serve/session_request.cpp
             src/program/serve/session_request_read.cpp
+            src/program/serve/session_request_side.cpp
             src/program/serve/session_swap.cpp
             src/program/serve/session_write.cpp
             src/program/cli/tokens.cpp
@@ -32,7 +33,7 @@ target_link_libraries(serve_shared PUBLIC tiers model engine_session grammar tok
 # the native front (docs/design/native-front.md): JSON, HTTP, chat templates, the engine client, the APIs
 add_library(front STATIC src/front/machine.cpp src/front/json.cpp src/front/jinja.cpp src/front/http.cpp src/front/engine.cpp
                          src/front/tokens.cpp src/front/literals.cpp src/front/recall.cpp src/front/dialect.cpp src/front/qwen_parser.cpp src/front/qwen4.cpp
-                         src/front/mistral5.cpp src/front/server.cpp src/front/config.cpp src/front/vision.cpp src/front/companion.cpp)
+                         src/front/mistral5.cpp src/front/server.cpp src/front/side.cpp src/front/config.cpp src/front/vision.cpp src/front/companion.cpp)
 target_include_directories(front PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(front PUBLIC core tokenizer platform warnings)
 if(WIN32)

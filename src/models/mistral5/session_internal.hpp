@@ -163,6 +163,8 @@ public:
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
+    bool reads_fresh() const override { return true; }
+    model::Result fresh_from(int64_t pos) override;
     size_t cells_bytes(int64_t positions) const override {
         size_t n = 0;
         for (const Cells& c : cells_) n += (size_t) positions * (size_t) c.stride;
@@ -238,6 +240,9 @@ private:
     model::Result ensured(int64_t positions);
     bool take_back(std::string& err);
     int64_t keys_of(int64_t last) const;
+    void clear_states();
+    /// The view of the caches from position `pos` on (fresh_from; 0: the whole conversation's): their bases move by the rows.
+    void view_from(int64_t pos);
     // session_forward.cpp
     bool stage(Work& w, const int32_t* tokens, int rows, int64_t pos0, std::string& err);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
@@ -303,7 +308,8 @@ private:
         int64_t stride;
     };
     std::vector<Cells> cells_;
-    std::vector<SdsaCache> caches_;           // [sparse attention layer]
+    std::vector<SdsaCache> caches_;           // [sparse attention layer], from position from_ on
+    int64_t from_ = 0;                        // the position the kernels count from (fresh_from); the MTP block rests while it is not 0
     bool keys_aside_ = false;
     std::vector<uint32_t> far_h_;             // attend_far's marks, their counts and its list on the host
     SdsaCache mtp_cache_;

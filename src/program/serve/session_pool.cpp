@@ -4,8 +4,20 @@
 
 namespace basalt::program::serve {
 
+basalt::model::Result SessionRuntime::fresh_on(int64_t pos) {
+    const basalt::model::Result r = session().fresh_from(pos);
+    if (r.ok()) fresh_ = &session();
+    return r;
+}
+
+basalt::model::Result SessionRuntime::fresh_off() {
+    basalt::model::ModelSession* const s = std::exchange(fresh_, nullptr);
+    return s != nullptr ? s->fresh_from(-1) : basalt::model::Result{};
+}
+
 /// A checkpoint's or a parked conversation's running state back into the session.
 basalt::model::Result SessionRuntime::restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos) {
+    if (const basalt::model::Result r = fresh_off(); !r.ok()) return r;
     basalt::core::RunningState rs;
     if (const basalt::model::Result r = session().running_state(pos, false, rs); !r.ok()) return r;
     if (from.size() != rs.bytes()) return {basalt::model::Status::Error, "a checkpoint's running state has the wrong size"};

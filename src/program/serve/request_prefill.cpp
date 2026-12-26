@@ -57,10 +57,11 @@ Flow Request::read_prompt() {
     turn_at = runtime_.o.prompt_cache > 0 ? turn_boundary(ids, turn_end, resume, runtime_.o.turn_token, runtime_.o.reply_role_token,
                                                           turn_checkpoint_at_last_token())
                                           : -1;
+    if (side_at > 0) turn_at = side_at;   // the turn's checkpoint is the way back; no part ends behind it but the read
     // (opt-in) a short turn of --tail-role-token's role right before the new assistant turn (the server's
     // trailing reasoning-effort turn) stays out of the checkpoint, so the next request - another effort, or the
     // next turn of the chat - finds the conversation without it
-    if (turn_at > 0 && runtime_.o.tail_role_token >= 0)
+    if (turn_at > 0 && side_at < 0 && runtime_.o.tail_role_token >= 0)
         for (int64_t i = turn_at - 1; i > resume; --i)
             if (ids[(size_t) i] == runtime_.o.turn_token) {
                 if (ids[(size_t) i + 1] == runtime_.o.tail_role_token) turn_at = i;
@@ -111,7 +112,9 @@ Flow Request::read_prompt() {
     prompt_parts_begin();
     std::array<int64_t, 6> stops{root_at, hold_at, media_prefix_at, media_at, turn_at, n - 1};
     std::sort(stops.begin(), stops.end());
+    const auto side = [&] { return side_at > 0 && !side_on && !cancelled && at == side_at ? side_begin() : Flow::proceed; };
     for (const int64_t to : stops) {
+        if (const Flow flow = side(); flow != Flow::proceed) return flow;
         if (to <= at) continue;
         const bool time_media = first_token_timing && !runtime_.req_imgs.empty();
         const auto start = time_media ? Clock::now() : Clock::time_point{};
@@ -126,6 +129,7 @@ Flow Request::read_prompt() {
         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
         if (flow != Flow::proceed) return flow;
     }
+    if (const Flow flow = side(); flow != Flow::proceed) return flow;   // (a side prompt of one token: all of it is the first window)
     mark_first_phase(FirstTokenTiming::Other);
     if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     mark_first_phase(FirstTokenTiming::PromptEnd);

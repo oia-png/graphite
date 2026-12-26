@@ -14,6 +14,10 @@ follows hardly any chain, and neither shifting them next to the question nor giv
 changes that. The same pages written beside the question are used as any text there is. So the reading is what helps,
 not the finding alone.
 
+Where the engine can read a prompt apart from the conversation, the found pages are also read alone, and the facts they
+give are written in front of the message as a note; a model that sees its whole past gets that note and no pages
+([side-reading.md](side-reading.md)).
+
 ## What it does
 
 `front::Recall` (`include/basalt/front/recall.hpp`, `src/front/recall.cpp`) works on the messages of a request before
@@ -55,10 +59,11 @@ user message (`<tool_response>`) does not, nor a later system or developer messa
 ## Settings
 
 `recall-tokens` (a model option of the config, default 1024): tokens of passages in front of one message from each of the
-two sources, 0 turns both off. The conversation's pages need `kv-window` and a conversation longer than it;
-`recall-dir` names a library. The server's log says how many tokens were written and how long the search took.
-A model whose window keeps every row visible (Mistral 5) uses no pages of the conversation: its `--kv-window` moves the
-older rows to RAM ([far-rows.md](far-rows.md)) instead of archiving blocks.
+two sources; 0 turns both off, and the side reading with them. The conversation's pages need `kv-window` and a
+conversation longer than it, or an engine that reads them alone; `recall-dir` names a library. The server's log says how
+many tokens were written and how long the search took. A model whose window keeps every row visible (Mistral 5) gets no
+pages of the conversation, only notes: its `--kv-window` moves the older rows to RAM ([far-rows.md](far-rows.md)) instead
+of archiving blocks.
 
 ## A library
 

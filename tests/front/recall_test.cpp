@@ -353,6 +353,113 @@ int main() {
         CHECK(!has(with_edge(passages / 2), "Marta"));   // among the passages: all of the text is still attended
         CHECK(has(with_edge(passages + text / 2), "kept by Marta Quill"));
     }
+    {   // read alone, a chain is found whole wherever its steps stand, also behind questions that share the words of this one
+        const std::string keeper = "The copper ledger is kept by Marta Quill. ", town = "Marta Quill lives in the town of Osterby. ",
+                          gate = "The gate number of the town of Osterby is 48213. ";
+        const std::string ask = "Who keeps the copper ledger, in which town does that person live, and what is the gate number of that town?";
+        const auto pages_of = [&](const std::string& old, const std::string& newest, bool write) {
+            Json m = Json::array();
+            m.push_back(msg("user", filler(400, 81) + old + filler(400, 82)));
+            m.push_back(msg("assistant", "OK"));
+            m.push_back(msg("user", filler(20, 83) + newest + filler(20, 84)));
+            for (const char* other : {"tin", "zinc", "lead", "iron", "brass"}) {
+                std::string same = ask;
+                same.replace(same.find("copper"), 6, other);
+                m.push_back(msg("assistant", "Nobody."));
+                m.push_back(msg("user", same));
+            }
+            m.push_back(msg("assistant", "Nobody."));
+            m.push_back(msg("user", ask));
+            Recall r;
+            Recall::Side side;
+            std::string pages;
+            r.apply(m, count(filler(20, 83) + newest + filler(20, 84)) + 400, 1024, count, &pages, &side, write);
+            return write ? pages : side.pages;
+        };
+        const std::vector<std::pair<std::string, std::string>> cuts = {
+            {keeper + town + gate, ""}, {town + gate, keeper}, {keeper + gate, town}, {keeper + town, gate}, {gate, keeper + town}};
+        for (const auto& [old, newest] : cuts) {
+            const std::string got = pages_of(old, newest, false);
+            CHECK(has(got, "kept by Marta Quill") && has(got, "lives in the town of Osterby") && has(got, "is 48213"));
+        }
+        // pages written into the prompt are of the old text alone
+        const std::string written = pages_of(keeper + gate, town, true);
+        CHECK(has(written, "kept by Marta Quill") && !has(written, "lives in the town of Osterby"));
+    }
+    {   // a model that sees all of its past: the pages are only looked for, and the message's note is written once kept
+        Recall r;
+        Json m = talk;
+        Recall::Side side;
+        std::string pages = "old";
+        CHECK(r.apply(m, window, 1024, count, &pages, &side, false) == 0 && m == talk && pages.empty());
+        CHECK(side.key != 0 && side.question == "What is the harbour code for Lindqvist?" && has(side.pages, "harbour code is 5521"));
+        CHECK(side.pages.rfind("...", 0) == 0 && side.pages.back() == '.' && !has(side.pages, "From earlier") && !has(side.pages, "\n\n"));
+        CHECK(!r.kept_note(side.key));
+        r.keep_note(side.key, "Noted: 5521.\n\n");
+        r.keep_note(side.key, "another\n\n");   // the first one stays
+        CHECK(r.kept_note(side.key) && *r.kept_note(side.key) == "Noted: 5521.\n\n");
+        Recall::Side again;
+        Json m2 = talk;
+        CHECK(r.apply(m2, window, 1024, count, &pages, &again, false) > 0 && again.key == 0 && pages.empty());
+        CHECK(m2.at(3).get_string("content") == "Noted: 5521.\n\nWhat is the harbour code for Lindqvist?" && m2.at(1) == talk.at(1));
+        // later turns keep it; an edited message is a new one
+        Json later = talk;
+        later.push_back(msg("assistant", "5521"));
+        later.push_back(msg("user", "Thank you."));
+        r.apply(later, window, 1024, count, nullptr, &again, false);
+        CHECK(later.at(3) == m2.at(3));
+        Json edited = talk;
+        edited.items()[3]["content"] = "Again: what is the harbour code for Lindqvist?";
+        const Json was = edited;
+        CHECK(r.apply(edited, window, 1024, count, nullptr, &again, false) == 0 && edited == was && again.key != 0 && again.key != side.key);
+        // where the pages are written too the note follows them
+        Recall written;
+        Json both = talk;
+        written.apply(both, window, 1024, count, &pages, &again);
+        CHECK(again.key == side.key && !pages.empty());
+        written.keep_note(again.key, "Noted.\n\n");
+        both = talk;
+        written.apply(both, window, 1024, count, &pages);
+        CHECK(!pages.empty() && both.at(3).get_string("content") == pages + "Noted.\n\nWhat is the harbour code for Lindqvist?");
+        // a text beside a tool's result, in a message of its own or written as the user's: a step of a tool loop
+        for (const Json& told : {msg("tool", "done"), msg("user", "<tool_response>\ndone\n</tool_response>")}) {
+            Json loop = talk;
+            loop.push_back(msg("assistant", "I look it up."));
+            loop.push_back(told);
+            loop.push_back(msg("user", "Remember: what is the harbour code for Lindqvist?"));
+            Recall steps;
+            steps.apply(loop, window, 1024, count, &pages, &again);
+            CHECK(!pages.empty() && again.key == 0);
+        }
+    }
+    {   // notes in a file: a later server knows them, whatever a write cut short left there
+        const std::string file = (dir / "kept" / "notes.jsonl").string();
+        const std::string note = "\"Noted\": \xD0\xBA\xD0\xBE\xD0\xB4 5521.\nAnd more.\n\n";
+        const uint64_t high = ~0ull - 4;
+        {
+            Recall r;
+            r.notes_in(file);
+            r.keep_note(high, note);
+            r.keep_note(high, "another");
+            r.keep_note(9, "");
+        }
+        std::ofstream(file, std::ios::binary | std::ios::app) << "\n{\"key\":13,\"no";
+        for (int again = 0; again < 2; ++again) {   // (the first one writes the file anew)
+            Recall r;
+            r.notes_in(file);
+            CHECK(r.kept_note(high) && *r.kept_note(high) == note && r.kept_note(9) && r.kept_note(9)->empty() && !r.kept_note(13));
+            if (again == 0) r.keep_note(11, "Third.");
+            CHECK(r.kept_note(11) && *r.kept_note(11) == "Third.");
+        }
+        {   // the newest ones are held, and the file keeps no others
+            std::ofstream f(file, std::ios::binary | std::ios::app);
+            for (int i = 100; i < 5100; ++i) f << "\n{\"key\":" << i << ",\"note\":\"x\"}";
+        }
+        const auto before = fs::file_size(file);
+        Recall r;
+        r.notes_in(file);
+        CHECK(!r.kept_note(high) && !r.kept_note(1003) && r.kept_note(1004) && r.kept_note(5099) && fs::file_size(file) < before);
+    }
     fs::remove_all(dir);
     std::printf("recall_test: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;

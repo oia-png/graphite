@@ -75,6 +75,19 @@ const char* engine_end_error(const std::string& finish) {
     return nullptr;
 }
 
+// tokens of the newest text a model that sees its whole past reads well: recall looks behind them
+constexpr int64_t kSeenWell = 32768;
+
+// the bytes of the messages' texts
+size_t text_bytes(const Json& messages) {
+    size_t n = 0;
+    for (const Json& m : messages.items())
+        if (const Json* c = m.get("content"); c && c->is_string()) n += c->str().size();
+        else if (c && c->is_array())
+            for (const Json& p : c->items()) n += p.get_string("text").size();
+    return n;
+}
+
 // runs `f` when the scope ends
 template <class F>
 struct ScopeExit {
@@ -1508,6 +1521,15 @@ bool Front::start(const FrontConfig& cfg, std::string& err) {
         else if (cfg.engine_args[i] == "--kv-window") window_ = std::atoll(cfg.engine_args[i + 1].c_str());
     if (mistral5_ || (configured_ctx_ > 0 && window_ >= configured_ctx_)) window_ = 0;   // nothing of the past is hidden from the model
     if (!cfg_.recall_dir.empty() && !recall_.load(cfg_.recall_dir, err)) return false;
+    {   // conversations stored on disk come back after a restart: their messages' notes lie beside them
+        std::string dir;
+        bool stored = false;
+        for (size_t i = 0; i + 1 < cfg.engine_args.size(); ++i)
+            if (cfg.engine_args[i] == "--conversation-cache-dir") dir = cfg.engine_args[i + 1];
+            else if (cfg.engine_args[i] == "--conversation-cache-disk-mib") stored = std::atoll(cfg.engine_args[i + 1].c_str()) > 0;
+        const std::filesystem::path pack(pack_cache_dir(cfg.pack));
+        if (stored && !dir.empty() && !pack.empty()) recall_.notes_in((std::filesystem::path(dir) / (pack.filename().string() + "-notes.jsonl")).string());
+    }
     images_ = std::find(cfg.engine_args.begin(), cfg.engine_args.end(), "--vision") != cfg.engine_args.end();
     {   // the model's line (serve/server.py model_line): its engine words and sampling defaults
         std::string line = "[server] " + cfg_.alias + " ";
@@ -2224,7 +2246,7 @@ bool Front::takes_images(const Json& messages, std::string& err) const {
 }
 
 bool Front::render(const Json& body, std::string& prompt, std::string& err, Json* tools_out, Json* kwargs_out,
-                   std::vector<std::pair<size_t, size_t>>* plain, Json* images, bool anthropic, bool shown, int64_t* hold) {
+                   std::vector<std::pair<size_t, size_t>>* plain, Json* images, bool anthropic, bool shown, int64_t* hold, SideAsk* side) {
     Json messages, tools, kwargs;
     if (anthropic ? !anthropic_to_template(body, true, messages, tools, kwargs, err, images)
                   : !openai_to_template(body, messages, tools, kwargs, err, images))
@@ -2240,11 +2262,11 @@ bool Front::render(const Json& body, std::string& prompt, std::string& err, Json
         if (anthropic ? !anthropic_format(body, rf, err) : !check_format(&rf, json_format, err)) return false;
         kwargs["json_schema"] = mistral5_schema(rf);
     }
-    return render_messages(messages, tools, kwargs, prompt, err, tools_out, kwargs_out, plain, hold);
+    return render_messages(messages, tools, kwargs, prompt, err, tools_out, kwargs_out, plain, hold, side);
 }
 
 bool Front::render_messages(const Json& messages_in, const Json& tools, Json kwargs, std::string& prompt, std::string& err, Json* tools_out,
-                            Json* kwargs_out, std::vector<std::pair<size_t, size_t>>* plain, int64_t* hold) {
+                            Json* kwargs_out, std::vector<std::pair<size_t, size_t>>* plain, int64_t* hold, SideAsk* side) {
     // what the user's words ask for, written in front of them: passages of the library, and of a conversation longer
     // than the attention window the pages read again
     Json recalled;
@@ -2253,10 +2275,13 @@ bool Front::render_messages(const Json& messages_in, const Json& tools, Json kwa
         const size_t at = hold && !pages.empty() ? prompt.rfind(pages) : std::string::npos;
         if (hold) *hold = at == std::string::npos ? -1 : (int64_t) at;
     };
-    const bool recalls = (window_ > 0 || recall_.has_library()) && cfg_.recall_tokens > 0;
-    const bool marked = messages_in.is_array() && std::any_of(messages_in.items().begin(), messages_in.items().end(),
+    // a model that sees all of its past: pages are only looked for, to be read alone, and the prompt gets their notes
+    const bool aside = window_ == 0 && cfg_.recall_tokens > 0 && messages_in.is_array() && text_bytes(messages_in) > (size_t) kSeenWell &&
+                       reads_fresh();
+    const bool recalls = (window_ > 0 || aside || recall_.has_library()) && cfg_.recall_tokens > 0;
+    const bool has_system_keys = messages_in.is_array() && std::any_of(messages_in.items().begin(), messages_in.items().end(),
                                                              [](const Json& m) { return m.contains("_system"); });
-    if (recalls || marked) recalled = messages_in;
+    if (recalls || has_system_keys) recalled = messages_in;
     if (recalls) {
         const auto count = [&](std::string_view s) {
             std::vector<int32_t> ids;
@@ -2264,14 +2289,17 @@ bool Front::render_messages(const Json& messages_in, const Json& tools, Json kwa
             return vocab_.encode(s, false, ids, e) ? (int64_t) ids.size() : (int64_t) s.size() / 4;
         };
         const double t0 = now_f();
-        const int64_t n = recall_.apply(recalled, window_, cfg_.recall_tokens, count, &pages);
+        Recall::Side found;
+        const int64_t n = recall_.apply(recalled, aside ? kSeenWell : window_, cfg_.recall_tokens, count, &pages, side ? &found : nullptr, !aside);
+        if (side && found.key) *side = {std::move(found), messages_in, tools, kwargs};
         if (n > 0) {
             std::printf("[server] recall: %lld tokens of %s (%.0f ms)\n", (long long) n,
-                        recall_.has_library() ? "passages written" : "earlier pages read again", (now_f() - t0) * 1e3);
+                        recall_.has_library() ? "passages written" : aside ? "notes of earlier pages written" : "earlier pages read again",
+                        (now_f() - t0) * 1e3);
             std::fflush(stdout);
         }
     }
-    if (marked)
+    if (has_system_keys)
         for (Json& m : recalled.items()) m.erase("_system");
     const Json& messages = recalled.is_array() ? recalled : messages_in;
     // the server's default effort when the request names no effort and no thinking switch (serve/service.py thinking_kwargs)
@@ -2287,6 +2315,13 @@ bool Front::render_messages(const Json& messages_in, const Json& tools, Json kwa
     }
     if (tools_out) *tools_out = tools;
     if (kwargs_out) *kwargs_out = kwargs;
+    if (!encode(messages, tools, kwargs, prompt, err, plain)) return false;
+    place_pages();
+    return true;
+}
+
+bool Front::encode(const Json& messages, const Json& tools, const Json& kwargs, std::string& prompt, std::string& err,
+                   std::vector<std::pair<size_t, size_t>>* plain) {
     if (qwen4_ || mistral5_) {
         // the frontend's level as the encoder takes it (serve/models effort_level): Qwen4's are xhigh, high, low
         std::string effort;
@@ -2307,7 +2342,6 @@ bool Front::render_messages(const Json& messages_in, const Json& tools, Json kwa
             return false;
         prompt = std::move(r.text);
         if (plain) *plain = std::move(r.plain);
-        place_pages();
         return true;
     }
     // what the messages and tools quote of the special tokens stays text (Qwen4's encoder marks its own)
@@ -2324,7 +2358,6 @@ bool Front::render_messages(const Json& messages_in, const Json& tools, Json kwa
     std::vector<std::pair<size_t, size_t>> spans;
     if (any) literals_.unmark(prompt, spans);
     if (plain) *plain = std::move(spans);
-    place_pages();
     return true;
 }
 
@@ -2476,6 +2509,7 @@ struct Front::ChatJob {
     std::string prompt;               // the rendered prompt and its plain spans
     std::vector<std::pair<size_t, size_t>> plain;
     int64_t hold = -1;                // the byte where the pages read again for this turn alone begin (GenRequest::hold)
+    SideAsk side;                     // found pages to read alone first (found.key 0: none)
     std::vector<std::string> images;  // the images' bytes, in prompt order
     Json tools;                       // as the template took them (the parser reads calls against them)
     bool thinking = false;            // the reply opens in the thinking
@@ -2643,6 +2677,23 @@ Front::ChatOutcome Front::run_chat(ChatJob& job, ChatSink& sink) {
         if (!embeddings.empty()) std::filesystem::remove(embeddings, ec);
     };
     ScopeExit<decltype(drop_embeddings)> embeddings_guard{drop_embeddings};
+    if (job.side.found.key && job.force.empty() && job.images.empty()) {
+        if (!read_aside(job.side, job.prompt, job.plain, job.want, sink.waiting, live->answer_now)) {
+            o.gone = true;
+            return o;
+        }
+        // the prompt with the note, rendered as every later request renders it
+        if (const auto note = recall_.kept_note(job.side.found.key); note && !note->empty()) {
+            std::string prompt, e2;
+            std::vector<std::pair<size_t, size_t>> plain;
+            int64_t hold = -1;
+            if (!render_messages(job.side.messages, job.side.tools, job.side.kwargs, prompt, e2, nullptr, nullptr, &plain, &hold))
+                return fail(400, e2);
+            g.text = job.prompt = std::move(prompt);
+            g.plain = job.plain = std::move(plain);
+            g.hold = job.hold = hold;
+        }
+    }
     if (!job.images.empty()) {   // the prompt as ids: each image's pad as many pads as it has tokens (serve/service.py _expand_images)
         std::vector<int32_t> ids, pad, start, literal;
         std::string e2;
@@ -3032,7 +3083,7 @@ void Front::chat(const http::Request& req, http::Response& res, const Json& body
     if (!tool_choice_of(body.get("tool_choice"), tc_kind, tc_name, err)) return error_reply(res, 400, err);
     Json body_r = body;
     if (tc_kind == "none") body_r.erase("tools");
-    if (!render(body_r, job.prompt, err, &job.tools, &kwargs, &job.plain, &image_parts, false, false, &job.hold))
+    if (!render(body_r, job.prompt, err, &job.tools, &kwargs, &job.plain, &image_parts, false, false, &job.hold, &job.side))
         return error_reply(res, 400, err);
     if (!forced_opening(tc_kind, tc_name, job.tools, mistral5_, qwen4_, llama_, job.force, err)) return error_reply(res, 400, err);
     // the grammar the engine enforces: tools and JSON formats, on by default (serve/api/grammar.py)
@@ -3041,6 +3092,7 @@ void Front::chat(const http::Request& req, http::Response& res, const Json& body
     job.spec = grammar_spec(cfg_.grammar, job.tools, body.get("tool_choice"), body.get("tools"), body.get("response_format"));
     if (json_format && grammar_spec(cfg_.grammar, Json(), nullptr, nullptr, body.get("response_format")).is_null())   // structured.py unenforced
         return error_reply(res, 400, "response_format asks for JSON, which needs the grammar (the server option grammar, or strict: true)");
+    if (json_format) job.side = {};
     job.thinking = thinking_on(kwargs, job.force);
     if (!job.spec.is_null() && !job.thinking && qwen4_) job.spec["think"] = false;   // thinking off: the grammar never opens a think block
     for (const Json& part : image_parts.items()) {
@@ -3279,7 +3331,7 @@ void Front::messages(const http::Request& req, http::Response& res, const Json& 
     if (!tool_choice_of(body.get("tool_choice"), tc_kind, tc_name, err)) return error_reply(res, 400, err);
     Json body_r = body;
     if (tc_kind == "none") body_r.erase("tools");
-    if (!render(body_r, job.prompt, err, &job.tools, &kwargs, &job.plain, &image_parts, true, false, &job.hold))
+    if (!render(body_r, job.prompt, err, &job.tools, &kwargs, &job.plain, &image_parts, true, false, &job.hold, &job.side))
         return error_reply(res, 400, err);
     if (!forced_opening(tc_kind, tc_name, job.tools, mistral5_, qwen4_, llama_, job.force, err)) return error_reply(res, 400, err);
     job.stops = stop_list(body);
@@ -3295,6 +3347,7 @@ void Front::messages(const http::Request& req, http::Response& res, const Json& 
     if (!anthropic_format(body, rf, err)) return error_reply(res, 400, err);
     if (!rf.is_null() && grammar_spec(cfg_.grammar, Json(), nullptr, nullptr, &rf).is_null())
         return error_reply(res, 400, "output_config.format json_schema asks for JSON, which needs the grammar (the server option grammar)");
+    if (!rf.is_null()) job.side = {};
     job.spec = grammar_spec(cfg_.grammar, job.tools, body.get("tool_choice"), body.get("tools"), rf.is_null() ? nullptr : &rf);
     job.thinking = thinking_on(kwargs, job.force);
     if (!job.spec.is_null() && !job.thinking && qwen4_) job.spec["think"] = false;
@@ -4510,8 +4563,8 @@ void Front::responses(const http::Request& req, http::Response& res, const Json&
         }
     Json rf;
     if (!text_format(body, rf, re)) return refuse(re);
+    bool json_format = false;
     {
-        bool json_format = false;
         if (!check_format(rf.is_null() ? nullptr : &rf, json_format, err)) {
             for (size_t at; (at = err.find("response_format")) != std::string::npos;) err.replace(at, 15, "text.format");
             re.set(err, "text.format");
@@ -4543,10 +4596,11 @@ void Front::responses(const http::Request& req, http::Response& res, const Json&
     job.stops = stop_list(body);
     if (mistral5_) kwargs["json_schema"] = mistral5_schema(rf);   // as render() does for the other APIs
     if (!takes_images(messages, err) ||
-        !render_messages(messages, tools, kwargs, job.prompt, err, &job.tools, &kwargs, &job.plain, &job.hold)) {
+        !render_messages(messages, tools, kwargs, job.prompt, err, &job.tools, &kwargs, &job.plain, &job.hold, &job.side)) {
         re.set(err, "input");
         return refuse(re);
     }
+    if (json_format) job.side = {};
     // the images, in prompt order (the parts the content kept)
     for (const Json& part : image_parts.items()) {
         std::string bytes;

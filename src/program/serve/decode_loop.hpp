@@ -105,8 +105,9 @@ Flow Request::decode_loop(B& b) {
         if (hist_n > 0) {
             // the tails the penalties count over, one per row: the tokens the state has consumed, the fed-back
             // head `x` (it joins `consumed` only after this window commits), then the drafts before that row -
-            // what plain decode would have counted there
-            basalt::kernels::penalty_rows(consumed.data(), (int64_t) consumed.size(), window.data(), T,
+            // what plain decode would have counted there (a side reading's own tokens only)
+            const int64_t own = std::max<int64_t>(side_at, 0);
+            basalt::kernels::penalty_rows(consumed.data() + own, (int64_t) consumed.size() - own, window.data(), T,
                                           hist_n, b.history_stage());
             b.upload_history(T);
         }

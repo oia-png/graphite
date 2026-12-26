@@ -146,6 +146,10 @@ public:
     size_t running_bytes_at(int64_t pos);
     // session_pool.cpp
     basalt::model::Result restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos);
+    /// The active session reads as from its start at `pos` (ModelSession::fresh_from), until fresh_off: a request's end, a
+    /// restored running state and a conversation begun anew all call it.
+    basalt::model::Result fresh_on(int64_t pos);
+    basalt::model::Result fresh_off();
     bool reserve_checkpoints();
     std::vector<std::pair<double, int>> pool_idle(int keep, bool solo) const;
     /// True when idle conversation `b` (a batch slot, -1: the solo session's) stayed in VRAM in its current idle spell because
@@ -183,6 +187,7 @@ private:
     basalt::model::LoadedModel& model_;
     std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions_;
     int active_ = 0;
+    basalt::model::ModelSession* fresh_ = nullptr;   ///< the session fresh_on switched
     bool in_window_ = false;   ///< next_batch_window runs: a write from a session in it holds every slot (no window nests)
 };
 
@@ -246,7 +251,7 @@ public:
     void stamp_before_commit() {}
     bool commit(int keep, std::string& e, int phase);
     void on_token(int32_t tok) {
-        if (rt_.sfx) rt_.sfx->append(tok);
+        if (rt_.sfx && !side_on) rt_.sfx->append(tok);
     }
     void count_round() {}
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
@@ -256,7 +261,7 @@ public:
         hybrid_drafts_ = false;
         drafter_before_ = drafter_after_;
         drafter_after_ = false;
-        if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
+        if (!will_draft || max_window() < 2 || ppl != nullptr || side_on) return true;
         if (!rt_.policy->draft_next()) return true;   // drafting does not pay now: a plain round
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
         // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
@@ -323,7 +328,7 @@ public:
     void observe_policy(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match, Clock::time_point round0);
     void mark_after_window() {}
     void mark_loop_end() {
-        if (ppl == nullptr && !batch_first) rt_.prefault_during_decode((int64_t) consumed.size(), rt_.active_slot());
+        if (ppl == nullptr && !batch_first && !side_on) rt_.prefault_during_decode((int64_t) consumed.size(), rt_.active_slot());
     }
     void shed_low() { rt_.shed_if_low(); }
     void stamp_loop_end() {}
@@ -340,6 +345,11 @@ private:
     bool release_room() override;
     void set_cvec() override { rt_.session().set_control_vector(want_cvec); }
     bool checkpoint_mount(const ConvCheckpoint& c) override;
+    bool session_reset() override;
+    // session_request_side.cpp
+    Flow side_begin() override;
+    void side_end() override;
+    bool side_back();
     Flow set_sampling() override;
     Flow read_to(int64_t to) override;
     Flow read_windows(int64_t to, int fw);
@@ -380,6 +390,7 @@ private:
     std::string error_;
     bool refused_ = false;   // the last window was refused (Status::Refused): the request ends, the engine serves on
     size_t next_block_ = 0;
+    ConvCheckpoint side_check_;   // the way back to side_at, out of the chain while other slots' checkpoints trim it
     double live_ms_ = -1e9;
 };
 

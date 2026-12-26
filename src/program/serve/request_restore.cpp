@@ -11,12 +11,17 @@ namespace basalt::program::serve {
 constexpr int64_t kCutLiveMin = 16;
 
 // ---- where this request starts reading: the live session, or a checkpoint, whose tokens and pictures are
-// exactly the start of this prompt - at most n - 1 of them, the last token is always the first window
+// exactly the start of this prompt - at most n - 1 of them, the last token is always the first window (a side reading's:
+// at most the ids of its conversation)
 bool Request::starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs) {
     const int64_t L = (int64_t) pre.size();
-    if (L < 1 || L > n - 1) return false;
+    if (L < 1 || L > held_ids() - 1) return false;
     if (!basalt::core::conversation_ids_equal(pre.data(), pre.size(), ids32.data())) return false;
     return runtime_.imgs_below(runtime_.req_imgs, L) == pre_imgs;
+}
+
+bool Request::side_of_live() {
+    return side_at > 0 && runtime_.live_ok && want_cvec == runtime_.cvec_cached && starts_with(runtime_.live, runtime_.live_imgs);
 }
 
 // ---- a reply the model wrote in other pieces than the tokenizer cuts it into: the client sends it back unchanged,
@@ -42,7 +47,7 @@ void Request::respell_prompt() {
     std::string left_from;
     const auto offer = [&](const std::vector<int32_t>& held, const auto& name) {
         if ((int64_t) held.size() <= meet.held) return false;
-        const HeldMeet m = meet_held(ids32.data(), n, held.data(), (int64_t) held.size(), true, bytes);
+        const HeldMeet m = meet_held(ids32.data(), held_ids(), held.data(), (int64_t) held.size(), true, bytes);
         const RespellRefusal refusal = respell_refusal(m, meet, n, want, ctx, req_clip, first_image, runtime_.admit_backed);
         if (refusal == RespellRefusal::PastCells && m.held > left.held) {
             left = m;
@@ -96,6 +101,7 @@ void Request::respell_prompt() {
     runtime_.cur = ids;
     basalt::log::info("basalt serve", "prompt kept the ids of %s from token %lld on: the same bytes in other pieces "
                       "(%+lld tokens)", from.c_str(), (long long) at, (long long) (grown - n));
+    if (side_at > 0) side_at += grown - n;
     n = grown;
 }
 
@@ -227,10 +233,10 @@ Flow Request::restore() {
     cut_live = false;
     if (runtime_.o.prompt_cache > 0 && want_cvec == runtime_.cvec_cached && runtime_.live_ok && runtime_.live_imgs.empty() &&
         runtime_.req_imgs.empty()) {
-        const size_t m = std::min(runtime_.live.size(), (size_t) n);
+        const size_t m = std::min(runtime_.live.size(), (size_t) held_ids());
         size_t k = 0;
         while (k < m && runtime_.live[k] == ids32[k]) ++k;
-        const int64_t parts_at = std::min<int64_t>((int64_t) k, n - 1);   // the last prompt token is read: its row samples
+        const int64_t parts_at = std::min<int64_t>((int64_t) k, held_ids() - 1);   // the last prompt token is read: its row samples
         if (parts_at > resume && parts_at >= kCutLiveMin && runtime_.slot_session(in_slot ? slot_b : 0).rewinds_to(parts_at)) {
             resume = parts_at;
             from_live = true;
@@ -263,13 +269,17 @@ Flow Request::restore() {
     slot_tokens = from.tokens;
     slot_ck = from.at;
     slot_chain = from.chain;
-    parked = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
+    // what the parked tiers match the prompt by: a side reading's conversation, no further
+    std::vector<int32_t> side_ids;
+    if (side_at > 0) side_ids.assign(ids32.begin(), ids32.begin() + held_ids());
+    const std::vector<int32_t>& key = side_at > 0 ? side_ids : ids32;
+    parked = runtime_.conversations->best(key, runtime_.req_imgs, want_cvec);
 
     in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match or the disk's
     in_live = parked.live;
     // the disk tier, when it holds a longer start than every other source: read back cut at its match, after the
     // RAM guard's wait below (the read takes RAM)
-    on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
+    on_disk = runtime_.disk.enabled() ? runtime_.disk.best(key.data(), key.size(), runtime_.req_imgs, want_cvec)
                        : basalt::core::ConversationStore::Match{};
     from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
     incoming_lent = false;
@@ -378,7 +388,7 @@ Flow Request::restore() {
             runtime_.disk.touch(on_disk);   // the writes that make room for it evict it last
             admitted = runtime_.admit_streamed(need, floor, &why);
             // what left RAM for it went into the disk tier's index: the match is looked up again
-            on_disk = runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec);
+            on_disk = runtime_.disk.best(key.data(), key.size(), runtime_.req_imgs, want_cvec);
             admitted = admitted && on_disk.tokens == wanted;
         }
         if (!admitted) {
@@ -408,7 +418,7 @@ Flow Request::restore() {
             in_live = true;
         }
         if (!incoming) {   // not read: the RAM tier's match, when the shed left one
-            const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
+            const auto again = runtime_.conversations->best(key, runtime_.req_imgs, want_cvec);
             if (again.tokens > std::max(resume, slot_tokens)) {
                 incoming_lent = runtime_.conversations->shares_start_only(again);
                 runtime_.conversations->note_hit(again.index);
@@ -436,7 +446,8 @@ Flow Request::restore() {
     const bool untiered = runtime_.bs.size() == 1 && !runtime_.conversations->enabled() && !runtime_.disk.enabled();
     const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->cvec == runtime_.cvec_cached &&
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
-    if (!skip_untiered && (!from_live || cut_live || incoming || slot_source >= 0) &&
+    // a side reading comes back to its conversation: the start of it stays, another one or one that goes on past it moves out
+    if (!skip_untiered && !side_of_live() && (!from_live || cut_live || incoming || slot_source >= 0) &&
         !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;

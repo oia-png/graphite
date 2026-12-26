@@ -178,7 +178,10 @@ void Session::kv_trim(int64_t positions) {
     cudaStreamSynchronize(stream_);
     pk_.trim(positions, m_.kv_pool());
     backed_ = positions;
-    if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
+    if (positions == 0) {   // the conversation left the card: the next starts at 0 or is restored
+        stale_ = false;
+        view_from(0);
+    }
 }
 
 std::string Session::kv_pool_line() const {
@@ -202,7 +205,7 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     if (pos < 0) return {model::Status::Error, "mistral5: a negative checkpoint position"};
     std::string err;
     if (save) {
-        if (stale_ || backed_ == 0) return {model::Status::Error, "mistral5: the conversation has no state to save"};
+        if (stale_ || backed_ == 0 || from_ > 0) return {model::Status::Error, "mistral5: the conversation has no state to save"};
         if (!prompt_end(err) || !settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
     } else if (model::Result r = ensured(std::max<int64_t>(backed_, std::max<int64_t>(pos, 1))); !r.ok()) {
         return r;
@@ -216,6 +219,7 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 
 model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     if (pos < 0) return {model::Status::Error, "mistral5: a negative restored position"};
+    view_from(0);
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     win_pos_ = pos;
     win_rows_ = 0;
@@ -225,8 +229,26 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     return {};
 }
 
+// A conversation that begins at `pos` in this one's caches: no row carries its position, so the moved view and an empty
+// running state give the bits of a new session.
+model::Result Session::fresh_from(int64_t pos) {
+    if (pos < 0) {
+        if (from_ > 0) stale_ = true;   // until the conversation's running state is back
+        view_from(0);
+        return {};
+    }
+    if (pos == 0 || from_ > 0) return {model::Status::Error, "mistral5: no conversation to read beside"};
+    if (stale_) return stale();
+    std::string err;
+    if (!prompt_end(err) || !settle(pos, err)) return {model::Status::Error, "mistral5: " + err};
+    view_from(pos);
+    clear_states();
+    head_rows_ = 0;
+    return check(err) ? model::Result{} : model::Result{model::Status::Error, "mistral5: " + err};
+}
+
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
-    if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
+    if (positions < 0 || positions > backed_ || from_ > 0) return {model::Status::Error, "mistral5: positions that were never run"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     kv.clear();
     for (size_t i = 0; i < cells_.size(); ++i) {

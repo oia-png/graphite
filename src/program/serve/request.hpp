@@ -50,6 +50,11 @@ protected:
     int64_t req_gprompt{};
     int64_t req_hold{-1};
     int64_t hold_tail{};   ///< the ids after the first req_hold (0: nothing said)
+    int64_t req_fresh{-1};   ///< fresh=N as the line gave it (-1: absent)
+    /// A side reading (fresh=N): the ids before side_at are the conversation, the ones from it on are read as a
+    /// conversation of their own, and the session then goes back to side_at. -1: an ordinary request.
+    int64_t side_at{-1};
+    bool side_on{};        ///< the session reads from side_at as from its start: side_end takes it back
     int64_t req_reply{};   ///< reply=N: the first N ids are the prompt, the rest the reply being written (no turn begins there)
     /// The tokens of the reply that come before this run (past reply=N): a seeded draw counts on from them, so a reply
     /// that continues in a new run (a batch slot, the solo path again) draws what it would have drawn without the move.
@@ -182,11 +187,17 @@ protected:
     Clock::time_point read_t0{};   ///< the RESUME that starts the read: the net read's clock starts here
     /// The net prompt read: from that RESUME to the read's end, without the restore's time.
     double read_ms{};
+    /// The prompt's first ids a held conversation may stand for, and the one after them: a side reading's end at side_at.
+    int64_t held_ids() const { return side_at > 0 ? side_at + 1 : n; }
     bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
+    /// Whether the live conversation is the one a side reading leaves and comes back to, or the start of it.
+    bool side_of_live();
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();
     Flow restore();
     Flow parse();
+    /// Why fresh=N cannot be a side reading (null: it can); `as_ids`: the prompt came as a list of ids.
+    const char* side_refusal(bool as_ids) const;
     Flow prepare_prompt();
     virtual Flow prepare_image() = 0;
     /// Once the prompt is known and fits the context: the room its slot's KV takes (Flow::next: the request does not run now).
@@ -221,6 +232,10 @@ protected:
     virtual void prompt_parts_begin() {}
     virtual Flow read_to(int64_t to) = 0;
     virtual Flow prompt_end() { return Flow::proceed; }
+    /// The read stands at side_at: a checkpoint there, then the session reads on as from its start.
+    virtual Flow side_begin() { return Flow::proceed; }
+    /// The session back at side_at with the conversation it had there, whatever ended the side reading.
+    virtual void side_end() {}
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.
     virtual bool turn_checkpoint_at_last_token() const { return false; }
     // ---- restoring a conversation: what it does to the model's sessions.  Per request.

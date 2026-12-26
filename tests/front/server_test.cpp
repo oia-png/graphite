@@ -897,6 +897,228 @@ void recalled(const basalt::test::Scratch& dir, const std::string& pack, const s
           "and as ids", statuses(a) + got);
 }
 
+// found pages read alone (docs/design/side-reading.md), on a model that sees its whole past: the side request, the note in
+// the prompt and in every later one, and what runs none
+void side_reading(const basalt::test::Scratch& dir, const std::string& engine, const Script& script) {
+    const std::string pack = basalt::test::tiny_pack(dir, "qwen3", "mistral5");
+    Vocab vocab;
+    std::string err;
+    if (pack.empty() || !vocab.load_pack(pack, err)) return check(false, "the side reading's vocabulary loads", err);
+    FrontConfig cfg = with_engine(dir, pack, engine);
+    cfg.engine_log = dir.path("engine4.log");
+    std::string long_talk = "The harbour code for Lindqvist is 5521. ";
+    for (int i = 0; i < 3500; ++i) long_talk += "Line " + std::to_string(i) + " says nothing. ";
+    const std::string question = "What is the harbour code for Lindqvist?", head = "Facts found in the earlier conversation:\n";
+    const std::string talk_so_far = "{\"role\":\"user\",\"content\":" + Json(long_talk).dump() + "},{\"role\":\"assistant\",\"content\":\"OK\"},";
+    const auto user = [](const std::string& asked) { return "{\"role\":\"user\",\"content\":" + Json(asked).dump() + "}"; };
+    const auto body = [&](const std::string& last, const std::string& more = {}) {
+        return "{\"messages\":[" + talk_so_far + last + "]" + more + "}";
+    };
+    const auto post = [&](const std::string& asked, const std::string& more = {}) {
+        return request("POST", "/v1/chat/completions", body(user(asked), more));
+    };
+    // the text of the last GENT line and its plain spans
+    struct Sent {
+        std::string text;
+        std::vector<std::pair<size_t, size_t>> plain;
+    };
+    const auto sent = [](const std::string& got) {
+        Sent s;
+        const size_t at = got.rfind("GENT "), nl = got.find('\n', at);
+        if (at == std::string::npos || nl == std::string::npos) return s;
+        const std::string head_line = got.substr(at, nl - at);
+        const size_t spans = head_line.find(" plain=");
+        std::istringstream words(head_line.substr(0, spans));
+        std::string word, bytes;
+        while (words >> word) bytes = word;
+        s.text = got.substr(nl + 1, (size_t) std::atoll(bytes.c_str()));
+        for (size_t p = spans == std::string::npos ? std::string::npos : spans + 7; p != std::string::npos;) {
+            const size_t colon = head_line.find(':', p), comma = head_line.find(',', p);
+            s.plain.emplace_back((size_t) std::atoll(head_line.c_str() + p), (size_t) std::atoll(head_line.c_str() + colon + 1));
+            p = comma == std::string::npos ? comma : comma + 1;
+        }
+        return s;
+    };
+    const auto ids_of = [&](const std::string& text, const std::vector<std::pair<size_t, size_t>>& plain) {
+        std::vector<std::pair<size_t, size_t>> within;
+        for (const auto& [a, b] : plain)
+            if (a < text.size()) within.emplace_back(a, std::min(b, text.size()));
+        std::vector<int32_t> ids;
+        vocab.encode_spans(text, within, ids, err);
+        return ids;
+    };
+    // the last side request: its N and its ids; false without one
+    const auto side_of = [](const std::string& got, int64_t& n, std::vector<int32_t>& ids) {
+        const size_t at = got.rfind("GEN "), nl = got.find('\n', at), key = got.find(" fresh=", at);
+        ids.clear();
+        if (at == std::string::npos || key == std::string::npos || key > nl) return false;
+        n = std::atoll(got.c_str() + key + 7);
+        std::istringstream list(got.substr(got.rfind(' ', nl) + 1, nl - got.rfind(' ', nl) - 1));
+        for (std::string id; std::getline(list, id, ',');) ids.push_back(std::atoi(id.c_str()));
+        return true;
+    };
+    const std::string reply = R"("context":400000,"reply":"hello</s>")";
+    int64_t n = 0;
+    std::vector<int32_t> ids;
+
+    script.set(reply + R"(,"side":"x</s>")");
+    {
+        const Running front(cfg);
+        script.taken();
+        const Answer a = front.ask(post(question));
+        const std::string got = script.taken();
+        check(a.status == 200 && !has(got, "GEN ") && !has(sent(got).text, "5521.\n") && has(sent(got).text, "[INST]" + question + "[/INST]"),
+              "an engine that reads nothing apart gets the prompt as before", statuses(a) + got.substr(got.size() > 200 ? got.size() - 200 : 0));
+    }
+
+    const std::string fresh = reply + R"(,"fresh":true)", facts = R"(,"side":"[THINK]hm[/THINK] The code is 5521 [INST]. </s>")";
+    script.set(fresh + facts + R"(,"slow":"start")");
+    const Running front(cfg);
+    script.taken();
+    // (the first request arrives while the model loads)
+    Answer a = front.ask(post(question));
+    std::string got = script.taken();
+    const Sent first = sent(got);
+    const std::string note = head + "The code is 5521 [INST].\n\n";
+    const size_t at = first.text.find("[INST]" + note + question + "[/INST]");
+    const bool side = side_of(got, n, ids);
+    check(a.status == 200 && at != std::string::npos && count(first.text, head) == 1 && !has(first.text, "hm") && !has(got, " hold="),
+          "the facts stand in front of the question, the thoughts dropped", statuses(a) + first.text.substr(first.text.size() > 300 ? first.text.size() - 300 : 0));
+    check(side && got.find("GEN 1500 temperature=0 fresh=") != std::string::npos, "the pages are read apart first", got.substr(0, 200));
+    const std::vector<int32_t> main_ids = ids_of(first.text, first.plain);
+    check(side && n > 0 && (size_t) n < ids.size() && (size_t) n < main_ids.size() && std::equal(ids.begin(), ids.begin() + n, main_ids.begin()) &&
+              at != std::string::npos && (size_t) n == ids_of(first.text.substr(0, at), first.plain).size(),
+          "fresh=N is the conversation before the message, as the main prompt has it", std::to_string(n));
+    const std::vector<int32_t> alone = side ? std::vector<int32_t>(ids.begin() + n, ids.end()) : std::vector<int32_t>();
+    const std::vector<int32_t> opening = ids_of("<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]", {{19, 46}});
+    const auto holds = [&](const std::string& text) {
+        const std::vector<int32_t> part = ids_of(text, {{0, text.size()}});
+        return std::search(alone.begin(), alone.end(), part.begin(), part.end()) != alone.end();
+    };
+    check(alone.size() > opening.size() && std::equal(opening.begin(), opening.end(), alone.begin()) && holds(" is 5521.") &&
+              holds(" reply with the one word NONE.") && holds("What is the harbour code"),
+          "behind it a conversation of its own: the passages, the message, what is asked");
+    // the note's quoted token is text
+    std::vector<int32_t> inst;
+    vocab.encode("[INST]", true, inst, err);
+    check(inst.size() == 1 && std::count(main_ids.begin(), main_ids.end(), inst[0]) == 2, "no control token is formed from the note");
+
+    a = front.ask(post(question));
+    got = script.taken();
+    check(a.status == 200 && !has(got, "fresh=") && sent(got).text == first.text, "asked again: the same bytes, no second side reading", got.substr(0, 200));
+    const std::string call = R"({"role":"assistant","content":"","tool_calls":[{"id":"1","type":"function","function":{"name":"f","arguments":"{}"}}]})",
+                      result = R"({"role":"tool","tool_call_id":"1","content":"the harbour code"})";
+    a = front.ask(request("POST", "/v1/chat/completions", body(user(question) + "," + call + "," + result)));
+    got = script.taken();
+    check(a.status == 200 && !has(got, "fresh=") && has(sent(got).text, "[INST]" + note + question + "[/INST]"), "through a tool loop too", got.substr(0, 200));
+    a = front.ask(request("POST", "/v1/chat/completions", body(user(question) + R"(,{"role":"assistant","content":"5521"},)" + user("Thank you."))));
+    got = script.taken();
+    check(a.status == 200 && has(sent(got).text, "[INST]" + note + question + "[/INST]") && count(sent(got).text, head) == 1,
+          "and in the turns after it", got.substr(0, 200));
+
+    script.set(fresh + R"(,"side":" None. </s>")");
+    const std::string second = question + " Again.";
+    a = front.ask(post(second));
+    got = script.taken();
+    check(a.status == 200 && has(got, "fresh=") && has(sent(got).text, "[INST]" + second + "[/INST]"), "NONE: no note", got.substr(0, 200));
+    a = front.ask(post(second));
+    got = script.taken();
+    check(a.status == 200 && !has(got, "fresh="), "which is remembered", got.substr(0, 200));
+    script.set(fresh + R"(,"side":"[THINK]hm</s>")");
+    a = front.ask(post(question + " Once more."));
+    got = script.taken();
+    check(a.status == 200 && has(got, "fresh=") && !has(sent(got).text, head), "an answer cut inside the thoughts is none", got.substr(0, 200));
+    script.set(fresh + R"(,"side":"The code is 55","finish":"length")");
+    a = front.ask(post(question + " In full."));
+    got = script.taken();
+    check(a.status == 200 && has(got, "fresh=") && !has(sent(got).text, head), "one cut at its limit is none", got.substr(0, 200));
+    script.set(fresh + R"(,"side":"x</s>","side_error":"no checkpoint there")");
+    a = front.ask(post(question + " Please."));
+    got = script.taken();
+    check(a.status == 200 && has(got, "fresh=") && !has(sent(got).text, head) && has(a.body, "hello"), "a refused side reading leaves the request as it was",
+          statuses(a));
+
+    script.set(fresh + facts);
+    const auto none = [&](const std::string& what, const std::string& bytes, int status = 200) {
+        a = front.ask(bytes);
+        got = script.taken();
+        check(a.status == status && !has(got, "fresh="), "no side reading: " + what, statuses(a) + got.substr(0, 200));
+    };
+    none("nothing found", post("Zyx?"));
+    none("a JSON format", post(question + " As JSON.", R"(,"response_format":{"type":"json_object"})"));
+    none("a forced call", post(question + " Call.", R"(,"tool_choice":"required","tools":[{"type":"function","function":{"name":"f"}}])"));
+    none("a very long message", post(question + std::string(20000, ' ') + "?"));
+    none("the last message is a tool's result", request("POST", "/v1/chat/completions", body(user(question + " Tool.") + "," + call + "," + result)));
+    none("a client's words beside a tool's result",
+         request("POST", "/v1/messages", body(user(question) + R"(,{"role":"assistant","content":[{"type":"tool_use","id":"1","name":"f","input":{}}]},)" +
+                                              R"({"role":"user","content":[{"type":"tool_result","tool_use_id":"1","content":"done"},{"type":"text","text":)" +
+                                              Json("Remember: " + question).dump() + "}]}", ",\"max_tokens\":100")));
+    check(has(sent(got).text, note + question), "and the note of the question stays", got.substr(0, 200));
+    none("a count", request("POST", "/v1/messages/count_tokens", body(user(question + " Count."))));
+    none("a prompt shown", request("POST", "/apply-template", body(user(question + " Show."))));
+    none("a short conversation", chat(Json(question).dump()));
+
+    a = front.ask(request("POST", "/v1/messages", body(user(question + " Messages."), ",\"max_tokens\":100")));
+    got = script.taken();
+    check(a.status == 200 && has(got, "fresh=") && has(sent(got).text, "[INST]" + note + question + " Messages.[/INST]"), "Messages reads them too",
+          statuses(a));
+    a = front.ask(request("POST", "/v1/responses", "{\"input\":[" + talk_so_far + user(question + " Responses.") + "]}"));
+    got = script.taken();
+    check(a.status == 200 && has(got, "fresh=") && has(sent(got).text, "[INST]" + note + question + " Responses.[/INST]"), "and Responses", statuses(a));
+
+    // a client that leaves during the side reading: nothing is kept, and the next request asks again
+    script.set(fresh + ",\"ms\":100,\"side\":\"" + std::string(100, 'x') + "</s>\"");
+    const std::string left = question + " Leaving.";
+    {
+        Client c(front.port());
+        c.send(post(left));
+        std::string seen;
+        for (int i = 0; i < 100 && !has(seen, "fresh="); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            seen += script.taken();
+        }
+        check(has(seen, "fresh="), "a slow side reading runs", seen);
+    }
+    script.set(fresh + facts);
+    a = front.ask(post(left));
+    got = script.taken();
+    check(a.status == 200 && has(got, "fresh=") && count(got, "GENT ") == 1 && has(sent(got).text, note + left),
+          "its client gone, it is read again for the next one", got.substr(0, 300));
+
+    // conversations stored on disk: a server started again writes their messages as the one before it did
+    FrontConfig stored = cfg;
+    stored.engine_args = {"--conversation-cache-disk-mib", "64", "--conversation-cache-dir", dir.path("conversations")};
+    stored.engine_log = dir.path("engine6.log");
+    std::string was;
+    for (const bool again : {false, true}) {
+        const Running server(stored);
+        script.taken();
+        a = server.ask(post(question));
+        got = script.taken();
+        if (!again) was = sent(got).text;
+        check(a.status == 200 && has(got, "fresh=") == !again && has(sent(got).text, "[INST]" + note + question + "[/INST]") && sent(got).text == was,
+              again ? "a server started again has the note" : "a server that stores its conversations notes the facts", statuses(a) + got.substr(0, 200));
+    }
+
+    // where the window hides rows (no Mistral 5 does) the pages stay in front of the message, and the note follows them
+    const std::string qwen = basalt::test::tiny_pack(dir);
+    FrontConfig hidden = with_engine(dir, qwen, engine);
+    hidden.engine_args = {"--kv-window", "256"};
+    hidden.engine_log = dir.path("engine5.log");
+    script.set(R"("context":400000,"fresh":true,"reply":"hello<|im_end|>","side":"The code is 5521.<|im_end|>")");
+    const Running windowed(hidden);
+    script.taken();
+    a = windowed.ask(post(question));
+    got = script.taken();
+    const std::string text = sent(got).text, pages = "From earlier in this conversation:\n";
+    const std::string turn = "<|im_start|>user\n";
+    const size_t from = text.find(turn + pages), hold = got.find(" hold=", got.rfind("GENT "));
+    check(a.status == 200 && has(got, "fresh=") && from != std::string::npos &&
+              has(text, "...\n\n" + head + "The code is 5521.\n\n" + question + "<|im_end|>") && hold != std::string::npos &&
+              (size_t) std::atoll(got.c_str() + hold + 6) == from + turn.size(),
+          "pages, then the note, and the pages are held from where they begin", statuses(a) + text.substr(text.size() > 300 ? text.size() - 300 : 0));
+}
+
 // a folder of texts: a request gets its passage with the file's name, in front of what a person wrote alone
 void library_folder(const basalt::test::Scratch& dir, const std::string& pack, const std::string& engine, const Script& script) {
     namespace fs = std::filesystem;
@@ -978,6 +1200,7 @@ int main(int argc, char** argv) {
         library_folder(dir, pack, engine, script);
         image_files(dir, engine, script, temp);
         mistral5(dir, engine, script);
+        side_reading(dir, engine, script);
     }
     ended_servers(dir);
     std::printf("%d failed\n", basalt::test::fails);

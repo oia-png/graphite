@@ -410,6 +410,14 @@ public:
     /// The regions of running_state() hold a checkpoint's bytes again, `head` (its size as running_state gave it) the host
     /// part saved with them: the session's own record of them follows.
     virtual Result running_restored(int64_t pos, const uint8_t* head) { (void) pos; (void) head; return {}; }
+    /// Whether fresh_from() works, known from the start.
+    virtual bool reads_fresh() const { return false; }
+    /// From now on the session reads and decodes as if its conversation began at `pos`, where it stands: no row sees one
+    /// before it, the running state is a new conversation's, and what it computes is what a new session computes of the same
+    /// tokens. Calls go on naming positions of the whole conversation, whose rows below `pos` are left as they are; no
+    /// drafts, no saves meanwhile. -1: that ends, and the running state is to be restored (at `pos` or before it); so do
+    /// running_restored() and a read from position 0.
+    virtual Result fresh_from(int64_t pos) { (void) pos; return {Status::NotImplemented, "this model reads nothing beside its conversation"}; }
     /// The positional state below `positions`, one entry per layer that holds any, in the store's K/V form: a layer's
     /// `page_size` is the positions behind one of its rows, `cells` its rows times that.  What a conversation parked
     /// out of VRAM takes along; a store cuts it at any position, so restore takes what a cut left.

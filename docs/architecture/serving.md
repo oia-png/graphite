@@ -20,6 +20,7 @@ pays no indirect call. `Flow::next` returns to command dispatch; `Flow::error` e
 | The batch slots' rounds: windows, shared rows, groups, accept, drafts | `batch_round.cpp`, `batch_plan.hpp` |
 | Completion, slot admission and reports | `request_finish.cpp` |
 | A model that offers only sessions | `session_engine.cpp` |
+| A prompt read beside the conversation (`fresh=N`) and the way back | `session_request_side.cpp` |
 | The console's figures once the server sends `STATS` (XSLOT, XMAP, INFO cards=) | `console_stats.hpp`, `commands.cpp` |
 
 A model with its own serving derives from both classes in its own folder; see `src/models/qwen4exp/serve/`.
@@ -66,6 +67,13 @@ place in the token ids), as the front does for the pages it puts before the last
 The read then stops at the header of the message that holds this place, saves a checkpoint there, and that checkpoint is
 the conversation's anchor instead of the last turn's end. A model with a running state can only go back to a checkpoint,
 so without it every such request would read the conversation again from its first turn.
+
+A solo request of token ids can carry a prompt of its own behind the conversation (`fresh=N`: the first `N` ids are the
+conversation's, `docs/design/side-reading.md`). No source of the prompt's start counts beyond `N`; there the read stops,
+saves the checkpoint that leads back, and the rest is read and answered as a conversation of its own. However the request
+ends, that checkpoint is mounted again and the live conversation is the first `N` ids; if it cannot be, the conversation
+is dropped as after any failed restore. `INFO fresh=1` says that the model's session can do it
+(`ModelSession::reads_fresh`). `ERR fresh: ...` refuses a request that cannot be one, with the session untouched.
 
 ## Restored conversation buffers
 
