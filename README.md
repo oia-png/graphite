@@ -30,17 +30,30 @@ memory from what the machine it runs on has. The server speaks the OpenAI and An
   other programs need RAM, it gives places back ([how](docs/design/expert-executor.md)). On the laptop below, without drafts:
   Mistral 5 Nano (95B) at 26 to 32 tok/s with one 32 GB memory module and 51 to 53 with two, Qwen3.8-Flash-Next (a 123 GiB
   pack) at 24 to 28 with two. ERNIE, GLM, DeepSeek, Hy4-flash and Gemma 4 run on it too, tested on small random packs only.
+- **Mistral 5 Nano (95B) with a context of a million tokens on an 8 GB card.** With `--kv-window 16384` the newest rows of
+  its attention stay on the card and the older ones lie in RAM; nothing is coded or dropped, a token gets the same bits as
+  with everything on the card ([far rows](docs/design/far-rows.md)). With two memory modules: 905,418 tokens read in 8.5 to
+  9.4 minutes, 32 of 32 single facts found in them, answers at 28 to 49 tok/s. Chains of three facts are its weak side that
+  deep (4 of 20 in the conversation itself), so the server reads the pages it finds for a question alone and writes their
+  facts in front of it ([side reading](docs/design/side-reading.md)): 6 of 6 chains at 76K tokens, not measured at a million.
 - **Qwen4-35B-A3B to a million tokens on an 8 GB card.** The newest window of K/V stays exact on the card; older blocks
   go to RAM and disk, coded with KVTC (about 1 bit a value) when a codec file is given, and at a read's first and last
   chunk and every 8K tokens between, a magnifier scores the archived blocks with the model's own indexer and brings the
   wanted ones back ([kv-tiers](docs/design/kv-tiers.md): in the engine core, the attention selection reading the hidden
   blocks from a block table; the reasoning behind it: [kv-archive](docs/design/kv-archive.md)). With the codec, a
   finished conversation is kept on disk as a part that later conversations search (memory across conversations). The
-  indexer's pooled keys are FP16, so the K/V of a full 1M context takes 1.42 GiB of the card instead of 2.04. Single
-  runs with drafts on: decode 81 tok/s early in a conversation and 21-45 tok/s a million tokens deep, a whole 1M-token
-  prompt read in 10-12 minutes.
+  indexer's pooled keys are FP16, so the K/V of a full 1M context takes 1.42 GiB of the card instead of 2.04. While an
+  answer is written the magnifier goes on choosing beside it: a million tokens deep, with two memory modules and recall
+  on, 38 of 40 chains of three facts right at 92 tok/s (median). 930,000 tokens are read in 6 to 7.5 minutes there.
+- **MEMORY mode: earlier conversations stay searchable** (needs `--kv-archive-codec`). A finished conversation is kept once,
+  as a part on disk of about 1.9 KB a token, and every new question brings back the blocks it needs, out of up to 4M
+  tokens. Two books of 930,000 tokens each, read one after the other, no search by words, 60 questions a book: 56 right
+  about the first and 60 about the second; none without the texts. Known fault: a new conversation with nothing in it yet
+  uses this memory badly (26 of 60) until it holds about a thousand tokens; a repair is being tried.
 - **Pages read again.** When a question needs something from far back in a conversation, the native server finds the page
-  and puts its text in front of the question, for any model ([recall](docs/design/recall.md)).
+  and puts its text in front of the question, for any model ([recall](docs/design/recall.md)). `recall-dir` names a folder
+  of texts searched the same way for every message: of 30 facts hidden in 20 million tokens all 30 were answered when the
+  question used the text's words and 24 when it did not, about a second a question (Qwen4).
 - **Long prompt reads.** A long prompt reads layer by layer when the card has room for it, and chunk by chunk otherwise.
 - **A dense decoder family**: Llama, Qwen2 and Qwen3 GGUF models ([families](docs/design/families.md)), with prompt lookup
   drafts, a small model drafting for a big one (`--draft-model`), a Markov table of the model's own text
