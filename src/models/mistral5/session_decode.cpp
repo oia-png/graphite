@@ -7,6 +7,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
 
@@ -29,13 +30,20 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
+        if (!want) screen_.clear();
+        else if (!place_head(screen_.begin(sampler_of(r, t0), (last && r.logits) || (r.history && r.history_len > 0), stream_), err))
+            return {model::Status::Error, "mistral5: " + err};
         if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
+        head_x_ = tap_ + (size_t) (n - head) * g_.n_embd;
         if (!want) continue;
         const int32_t* p = draw(r, t0, head, stream_, err);
         if (!p) return {model::Status::Error, "mistral5: the pick failed"};
         if (!finish_window(err)) return {model::Status::Error, "mistral5: " + err};
+        if (screen_.on() && !screen_.held(head) &&   // more rows in reach than the screen takes: the same draws over the whole head
+            (!whole_head(err) || !(p = draw(r, t0, head, stream_, err)) || !finish_window(err)))
+            return {model::Status::Error, "mistral5: " + err};
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits &&
@@ -46,6 +54,18 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (!finish_window(err)) return {model::Status::Error, "mistral5: " + err};
     stale_ = false;
     return {};
+}
+
+// Where the output head lies for the window about to run (Mistral5Model::head_moves). A whole head now and then is read over the
+// link; a request that keeps needing one has the head back on the card, and it leaves again once the screened windows go on.
+bool Session::place_head(bool screened, std::string& err) {
+    constexpr int kCalm = 256, kLinked = 2;
+    if (!m_.head_moves()) return true;
+    if (!screened) ++head_linked_, head_calm_ = 0;
+    else if (++head_calm_ >= kCalm) head_linked_ = 0;
+    if (m_.head_in_ram() ? head_linked_ <= kLinked : head_calm_ < kCalm) return true;
+    head_linked_ = head_calm_ = 0;   // (no room for the move: the next try is as far off)
+    return prompt_->head_home(!m_.head_in_ram(), stream_, err);
 }
 
 // The windows launched so far are over; false (with `err`) when one failed, or an expert off the card did not come to it.
@@ -66,6 +86,7 @@ model::Result Session::set_logit_bias(const float* bias) {
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: the row is not in the last window"};
+    if (!whole_head(e)) return {model::Status::Error, "mistral5: " + e};
     int32_t t = 0;
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
     if (!draws_.redraw(h, row, sampling_, allow_mask, bias, false, pick_ + 24, &t, e)) return {model::Status::Error, "mistral5: " + e};
@@ -76,6 +97,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (row0 < 0 || n < 1 || row0 + n > head_rows_)
         return {model::Status::Error, "mistral5: the session keeps the last window's logits only"};
+    if (std::string e; !whole_head(e)) return {model::Status::Error, "mistral5: " + e};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
     if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_ + 16, out) != core::HeadDraws::Logprobs::ok)
@@ -85,6 +107,8 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 
 model::Result Session::copy_logits(int row, float* out) {
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: no logits for that row"};
+    // (synced: the copy below is not the stream's, it would not wait for the whole head's product)
+    if (std::string e; !whole_head(e) || !finish_window(e)) return {model::Status::Error, "mistral5: " + e};
     if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "mistral5: copying the logits failed"};
     return {};

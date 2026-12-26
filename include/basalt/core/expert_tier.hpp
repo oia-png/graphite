@@ -349,6 +349,9 @@ public:
     /// The bytes beyond `free_bytes` (the card's free memory) that the slots a shrink, a lend or a cache's grow closed
     /// need to open again (reclaim, then grow) above the floor; 0 when every planned slot is open.
     uint64_t closed_wanted(uint64_t free_bytes) const;
+    /// `bytes` of the planned slots' room the model holds itself for now (0: none): reclaim() opens what fits beside them, and
+    /// neither it nor closed_wanted() misses the rest.
+    void model_holds(uint64_t bytes) { model_holds_ = bytes; }
     uint64_t free_floor() const { return free_floor_; }
     /// --diag-tier-frozen: the start's placement holds, so a cache that grows never takes the tier's slots.
     bool frozen() const { return s_.diag_tier_frozen; }
@@ -828,6 +831,7 @@ private:
     int64_t exact_per_layer_ = 0;           ///< an exact --expert-cache, per layer; 0 when auto
     int64_t lent_per_layer_ = 0;            ///< base slots given up by lend_all(), 0 when none
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)
+    uint64_t model_holds_ = 0;
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
     std::vector<uint64_t> stamp_;           ///< [layer * n_expert + e] last use
     std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] lookups, halved every victim_half_life tokens (empty when 0)

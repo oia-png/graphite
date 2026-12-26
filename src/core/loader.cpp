@@ -172,7 +172,7 @@ void LoadPlan::add(LoadItem it) {
         // only host items join: two device allocations that happen to touch are still two (one copy cannot span them)
         const bool same_dst = p.host != nullptr && it.host != nullptr && p.host + out == it.host;
         const bool same_src = p.from == nullptr && it.from == nullptr && p.file == it.file && p.off + p.bytes == it.off;
-        if (same_src && same_dst && p.conv == it.conv && p.part == it.part) {
+        if (same_src && same_dst && p.conv == it.conv && p.part == it.part && p.staged == it.staged) {
             p.bytes += it.bytes;
             p.count += it.count;
             return;
@@ -759,7 +759,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
             } else if (it.host != nullptr) {
                 uint8_t* dst = it.host + out_off;
                 const FileHandle& f = *handles[(size_t) it.file];
-                if (it.conv == Conv::Copy && pos % kAlign == 0 && (uintptr_t) dst % kAlign == 0 && t.len % kAlign == 0) {
+                if (!it.staged && it.conv == Conv::Copy && pos % kAlign == 0 && (uintptr_t) dst % kAlign == 0 && t.len % kAlign == 0) {
                     if (!read_direct(f, dst, pos, t.len, m.buffered_bytes)) { fail("short read at file offset " + std::to_string(pos)); break; }
                 } else {
                     const int s = take_slot();

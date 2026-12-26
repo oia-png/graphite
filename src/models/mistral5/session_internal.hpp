@@ -12,6 +12,7 @@
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/screened_head.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
@@ -282,7 +283,10 @@ private:
     std::string end_failed_;    // what end_prompt could not say
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq = false);
     void glu(Work& w, float* h, int64_t n);
+    kernels::SamplerParams sampler_of(const model::DecodeRequest& r, int t0) const;
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err);
+    bool whole_head(std::string& err);
+    bool place_head(bool screened, std::string& err);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
     void draft_chain(int n, int64_t keys);
@@ -318,7 +322,7 @@ private:
     float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;
     float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;
     size_t gs_floats_ = 0;
-    std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, head rows, rows
+    std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, whether the head is screened, head rows, rows
     std::set<uint64_t> direct_;
     std::set<uint64_t> nocapture_;   // shapes whose graph found no device memory: they run direct
     float* logits_ = nullptr;                // [kRows][V]
@@ -343,6 +347,9 @@ private:
     int history_len_ = 0;
     kernels::SamplerParams sampling_;
     int head_rows_ = 0;
+    core::ScreenedHead screen_;              // whether the last window's logits are its draw's rows alone
+    const float* head_x_ = nullptr;          // the last window's head rows' states, in tap_
+    int head_calm_ = 0, head_linked_ = 0;    // place_head's: the windows in a row that needed no whole head, the whole heads since such a row
     int64_t lookups_ = 0;
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run

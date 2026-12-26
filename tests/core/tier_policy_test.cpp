@@ -940,6 +940,15 @@ int main() {
     CHECK(slot_state_room(200, 64, true) == 12800);
     CHECK(slot_state_room(200, 0, true) == 200);
 
+    // an optional buffer's room: what is free above the floor beside the start's placement with its least slots, and beside
+    // the whole context where that takes more (its later cells come out of the slots)
+    CHECK(optional_room(1000, 100, 300, 200, 300) == 400);
+    CHECK(optional_room(1000, 100, 300, 200, 500) == 400);
+    CHECK(optional_room(1000, 100, 300, 200, 700) == 200);
+    CHECK(optional_room(1000, 100, 300, 200, 900) == 0);
+    CHECK(optional_room(1000, 100, 300, 200, 5000) == 0);
+    CHECK(optional_room(600, 100, 300, 200, 300) == 0);
+
     // what its uses are worth to an expert's place (two layers a token): one doubling of the use count counts as `keep`
     // tokens, the count halves every half life, and a place never ages by a use
     {

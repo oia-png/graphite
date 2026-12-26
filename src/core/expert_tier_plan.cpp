@@ -575,13 +575,14 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
             return false;
         }
         const int64_t mapped = cache_.mapped_bytes(), lent = cache_.full_bytes() - mapped;
-        const bool all = free_b >= free_floor_ + (uint64_t) lent;
+        const int64_t owed = std::max<int64_t>(0, lent - (int64_t) model_holds_);   // what the model does not hold itself
+        const bool all = free_b >= free_floor_ + (uint64_t) lent, enough = owed == 0 || free_b >= free_floor_ + (uint64_t) owed;
         const uint64_t keep = (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_);
-        const int64_t room = all ? lent : free_b > keep ? (int64_t) (free_b - keep) : 0;
+        const int64_t spare = free_b > keep ? (int64_t) (free_b - keep) : 0;
         std::string e;
-        const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
+        const bool ok = cache_.grow(all ? INT64_MAX : mapped + (enough ? std::max(owed, spare) : spare), e);
         count_live();
-        if (!ok || !all)
+        if (!ok || !enough)
             basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free)%s%s",
                               (double) (cache_.mapped_bytes() - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
                               ok ? "" : ": ", e.c_str());
@@ -1125,7 +1126,8 @@ uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
         const int64_t want = std::max(lent_per_layer_, planned_per_layer_);
         closed += tiered_copies ? tiered_base_bytes(want) : (uint64_t) want * one_each_;
     } else if (partial_lend() && cache_.mapped_bytes() < cache_.full_bytes()) {
-        closed += (uint64_t) (cache_.full_bytes() - cache_.mapped_bytes());
+        const uint64_t lent = (uint64_t) (cache_.full_bytes() - cache_.mapped_bytes());
+        closed += lent > model_holds_ ? lent - model_holds_ : 0;
     } else if (per_layer_ < planned_per_layer_) {
         closed += tiered_copies ? (tiered_base_bytes(planned_per_layer_) - tiered_base_bytes(per_layer_))
                                 : (uint64_t) (planned_per_layer_ - per_layer_) * one_each_;

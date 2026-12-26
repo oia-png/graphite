@@ -68,7 +68,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             embed_streams(m_.embedding().dev(), w_.io, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true);
         } else {
-            const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+            const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) (head > 0 && screen_.on()) << 15) | ((uint64_t) head << 8) | (uint64_t) rows;
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
@@ -422,9 +422,9 @@ void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int r
 }
 
 // The blocks and the head over `rows` rows (tokens and positions staged, the streams embedded): every row's final normed
-// state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits. A
-// sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
-// for a product also leave their q8_1 codes in w.xq.
+// state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits (a
+// screened window's: the rows its draws can reach, screened_head.hpp). A sublayer's write into the streams waits for the
+// next reads, and goes with them in one stream_step; a window's reads for a product also leave their q8_1 codes in w.xq.
 void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, Part part) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
@@ -529,18 +529,39 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (head > 0) mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
         return;
     }
-    if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
-    if (head > 0) mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
+    const float* const x = w.hn + (size_t) (rows - head) * E;
+    if (head > 0 && window && screen_.on()) {
+        bk::native_quantize_q8_1(x, w.xq, E, head, stream_);
+        screen_.logits(w.xq, head, logits_, stream_);
+    } else if (head > 0) {
+        mx8(w, m_.head(), x, head, logits_);
+    }
     if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
 }
 
-const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err) {
+// The whole head over the last window's head rows where its logits hold only what its own draws could reach: before
+// anything else reads them (screened_head.hpp).
+bool Session::whole_head(std::string& err) {
+    if (!screen_.on()) return true;
+    mx8(w_, m_.head(), head_x_, head_rows_, logits_);
+    screen_.whole();
+    ++head_linked_, head_calm_ = 0;
+    return check(err);
+}
+
+// The sampler of the call's rows from t0 on.
+bk::SamplerParams Session::sampler_of(const model::DecodeRequest& r, int t0) const {
     bk::SamplerParams sp;
     if (r.sampling) sp = *r.sampling;
     else sp.greedy = true;
     if (!r.sampling) sp.temperature = 0.f;
     sp.counter += (uint64_t) t0;
     sp.logit_bias = draws_.bias();
+    return sp;
+}
+
+const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err) {
+    const bk::SamplerParams sp = sampler_of(r, t0);
     history_len_ = r.history != nullptr ? r.history_len : 0;
     if (history_len_ > 0) {
         const size_t n = (size_t) kRows * history_len_;
@@ -563,6 +584,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
         err = "the pick failed";
         return nullptr;
     }
+    if (screen_.on()) screen_.counts(rows, st);
     return pick_h_;
 }
 

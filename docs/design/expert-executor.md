@@ -278,14 +278,8 @@ The 4.20 GiB of weights besides the experts: gdp_in 1.74 GiB (32 mixers, 8-bit),
 the shared experts 0.68, dense MLP 0.29, latent projections 0.25, attention 0.21, gdp_out 0.14, routers 0.08. All are
 the pack's own precision. Every token reads all of it, which the card's memory rate bounds.
 
-A screened exact head (not started) would free about 0.55 GiB and most of the head's reads: the card keeps a 2-bit
-copy of every head row and, per row, the norm of its error e_i = w_i - w~_i (by 32-value blocks for a tighter bound);
-the exact 8-bit rows stay in RAM. For a hidden state h the screen gives z~_i and the bound |z_i - z~_i| <= b_i =
-sum over blocks of |e_i,blk| |h_blk|. Greedy is exact: every row whose upper bound z~_i + b_i reaches the best lower
-bound max_j (z~_j - b_j) is scored exactly from its 8-bit row; no other row can be the largest. Sampling needs the
-exact logits of every row whose bound reaches the top-k or top-p cutoff; plain temperature sampling is exact by
-rejection: draw i with weight exp((z~_i + b_i) / T), score it exactly, keep it with probability
-exp((z_i - z~_i - b_i) / T), else draw again. It is worth it only if the bounds keep the candidates to tens of rows.
+The head is the exception: a draw reads a 2-bit copy of it and the exact rows that copy leaves in reach
+([Output head](output-head.md)).
 
 ## RAM kinds
 

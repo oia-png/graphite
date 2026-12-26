@@ -525,7 +525,7 @@ void PromptPath::tick_now(Part part, cudaStream_t st) {
 }
 
 bool PromptPath::end(cudaStream_t st, std::string& err) {
-    if (!began_) return !room_ && (m_.head_bytes_aside() == 0 || head_stuck_) ? head_back(err) : restore_tier(st, err);
+    if (!began_) return !room_ && (m_.head_bytes_aside() == 0 || m_.head_in_ram() || head_stuck_) ? head_back(err) : restore_tier(st, err);
     began_ = false;
     cudaStreamSynchronize(st);
     cudaStreamSynchronize(copy_);
@@ -577,7 +577,7 @@ uint64_t PromptPath::held_bytes() const {
 bool PromptPath::head_back(std::string& err) {
     if (!m_.head_usable()) return (err = "the output head's memory was lost in a move", false);
     const uint64_t need = m_.head_bytes_aside();
-    if (need == 0) return true;
+    if (need == 0 || m_.head_in_ram()) return true;
     core::ExpertTier* const tier = m_.tier();
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
@@ -595,9 +595,40 @@ bool PromptPath::head_back(std::string& err) {
     return true;
 }
 
+bool PromptPath::head_home(bool ram, cudaStream_t st, std::string& err) {
+    core::ExpertTier* const tier = m_.tier();
+    if (began_ || m_.head_in_ram() == ram) return true;
+    if (!ram && tier->frozen()) {   // its slots stay as they are: the head comes back into free room alone
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
+        if (free_b < tier->free_floor() + m_.head_bytes_aside()) return true;
+    }
+    if (cudaStreamSynchronize(st) != cudaSuccess || !m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) {
+        if (err.empty()) err = "the session stream failed";
+        return false;
+    }
+    tier->settle();
+    const auto t0 = std::chrono::steady_clock::now();
+    if (ram) {
+        const uint64_t bytes = m_.head_mapped();
+        (void) m_.experts()->follow_ram(bytes);
+        if (!platform::ram_room(bytes).has(bytes)) return true;
+        if (std::string why; !m_.head_aside(true, 0, why)) return m_.head_usable() ? head_back(err) : (err = why, false);
+    }
+    m_.head_in_ram(ram);
+    head_stuck_ = false;
+    if (!restore_tier(st, err)) return false;
+    if (ram || m_.head_bytes_aside() == 0)   // (else head_back has told that it stays)
+        basalt::log::info("basalt mistral5", "output head: %s (%.0f ms)", ram ? "in page-locked RAM again, its room on the card for experts"
+                                                                              : "back on the card for draws that need it whole",
+                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    return true;
+}
+
 bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
     core::ExpertTier* tier = m_.tier();
     if (!head_back(err)) return false;
+    if (m_.head_moves()) tier->model_holds(m_.head_mapped());   // (planned with the head in RAM)
     if (const auto f = std::exchange(room_, nullptr)) {
         keys_ = 0;
         if (!f(err)) return false;

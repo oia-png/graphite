@@ -32,8 +32,8 @@ using namespace basalt::core;
 
 namespace loader_test {
 
-// ranges at every kind of offset and length, into one host buffer each
-void host_ranges(const TestFile& f, int threads) {
+// ranges at every kind of offset and length, into one host buffer each; `staged`: none of them read in place
+void host_ranges(const TestFile& f, int threads, bool staged = false) {
     struct R { uint64_t off, len; };
     const R ranges[] = {{0, 4096}, {1, 5}, {4095, 2}, {12345, 3 << 20}, {4096, 16 << 20}, {777, (17 << 20) + 13},
                         {(5u << 20) + 3, 35u << 20}, {f.bytes.size() - 100, 100}, {0, f.bytes.size()}};
@@ -47,6 +47,7 @@ void host_ranges(const TestFile& f, int threads) {
         it.off = ranges[i].off;
         it.bytes = ranges[i].len;
         it.host = out[i].data();
+        it.staged = staged;
         plan.add(it);
     }
     Loader loader(threads);
@@ -618,6 +619,7 @@ int main() {
     TestFile f((size_t) 40 << 20 | 777);
     host_ranges(f, 1);
     host_ranges(f, 8);
+    host_ranges(f, 8, /*staged=*/true);
     coalescing(f);
     shares_by_target();
     ram_table(f);

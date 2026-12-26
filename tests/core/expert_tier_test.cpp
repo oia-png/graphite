@@ -255,6 +255,7 @@ int main() {
         core::LoadPlan plan;
         std::string err;
         core::ExpertTier::Reserve reserve;
+        reserve.beside_homes = reserve.modules = 256ull << 20;
         bool ok = tier.open(reserve, h_rows, plan, err);
         if (ok) {
             core::Loader loader;
@@ -374,6 +375,19 @@ int main() {
             };
             CHECK(same());
             CHECK(bytes_right());
+            // a part of the slots' room the model holds itself is not missed, and opens all the same once the card has it
+            CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+            CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + arena / 2));
+            CHECK(tier.closed_wanted(0) > 0);
+            tier.model_holds(arena);
+            CHECK(tier.closed_wanted(0) == 0);
+            // ... room for all of it above the floor, though not for the reserve besides
+            CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+            tier.set_free_floor((int64_t) ((free_b - arena) >> 20) - 64);
+            CHECK(tier.reclaim(err, /*restore=*/true));
+            CHECK(tier.slots() == full && same());
+            tier.set_free_floor(-1);
+            tier.model_holds(0);
             // ... and after a part of it, also those whose slot stayed and took a hotter expert
             CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
             CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + arena / 2));

@@ -4,6 +4,7 @@
 #include "basalt/kernels/q80_screen.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/head_proxy.cuh"
+#include "basalt/kernels/head_proxy_cols.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q80p.cuh"
 #include "basalt/kernels/q80p_dot.cuh"
@@ -215,149 +216,16 @@ constexpr int kTopPer = 8;         // candidates kept per tile of 32 rows and co
 constexpr int kTopCand = 128;      // rows rescored exactly per column
 constexpr float kTopWide = 12.0f;  // a row is a candidate when its approximate score is within this of the column's best
 
-// Tile `blockIdx.x` (32 rows) against columns 0..nc-1 of x: four warps split the row length, one read of the copy for
-// every column; per column the tile's best kTopPer approximate scores (the lower row on a tie).  A group's integer
-// P (the 2-bit codes against the column's int8 values) is an int8 MMA, exact; the float chain per (row, column) takes
-// the groups in order, as the DP4A form did.  A fragments: row = lane / 4 (+8, +16, +24 for the tile's four row groups),
-// k = 4 * (lane % 4) + 0..3 and + 16 of the group: plane (lane % 4) of the row's two words.  B: column lane / 4.
-// D: rows as A, columns 2 * (lane % 4) + 0..1.
+// Per tile and column, the tile's best kTopPer approximate scores.
 template <int N_IN>
 __global__ void __launch_bounds__(128) q80_screen_score_cols_kernel(const uint4* __restrict__ wq,
                                                                     const uint32_t* __restrict__ sc,
                                                                     const px::X81* __restrict__ x, int nc, int n_rows,
                                                                     int64_t n_tiles, float2* __restrict__ cand) {
-    constexpr int kNw4 = px::nw4(N_IN), NW = kNw4 / 4, NB = N_IN / 32;
-    static_assert(N_IN % 256 == 0 && NB <= 128, "rows of whole uint4 quarters");
-    __shared__ __align__(16) float xs[NB][kTopCols], xdd[NB][kTopCols];
-    __shared__ float red[4][kTopCols][32];
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    // the block walks tiles blockIdx.x, + gridDim.x, ...: the columns' staging below is done once for all of them, and the next
-    // tile's weights are read while this one is scored
-    int tile = (int) blockIdx.x;
-    uint4 w[NW];
-    uint32_t s[NW];
-    if (tile < n_tiles) {
-        const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
-#pragma unroll
-        for (int j = 0; j < NW; ++j) {   // constant data: read before the wait
-            w[j] = __ldcs(wq + base + (size_t) j * 32);
-            s[j] = __ldcs(sc + base + (size_t) j * 32);
-        }
-    }
-    pdl_wait();
-    for (int i = tid; i < nc * NB; i += 128) {
-        const int c = i / NB, b = i % NB;
-        const int* q = reinterpret_cast<const int*>(x[c * NB + b].qs);
-        int sum = 0;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) sum = DP4A(0x01010101, q[k], sum);
-        const float d8 = __low2float(x[c * NB + b].ds);
-        xdd[b][c] = d8;
-        xs[b][c] = d8 * (float) sum;
-    }
-    for (int i = tid + nc * NB; i < kTopCols * NB; i += 128) {   // (the columns past nc: zero, never read by a column that is kept)
-        const int c = i / NB, b = i % NB;
-        xdd[b][c] = 0.0f;
-        xs[b][c] = 0.0f;
-    }
-    __syncthreads();
-    const int r = lane >> 2, t = lane & 3;
-    for (; tile < n_tiles; tile += (int) gridDim.x) {
-        uint4 wn[NW];
-        uint32_t sn[NW];
-        const bool more = tile + (int) gridDim.x < n_tiles;
-        if (more) {
-            const size_t base = ((size_t) (tile + (int) gridDim.x) * kNw4 + warp * NW) * 32 + lane;
-#pragma unroll
-            for (int j = 0; j < NW; ++j) {
-                wn[j] = __ldcs(wq + base + (size_t) j * 32);
-                sn[j] = __ldcs(sc + base + (size_t) j * 32);
-            }
-        }
-            float acc[kTopGroups][4][2][2];   // column group, row group, (row r / r + 8 of the MMA), column 2t / 2t + 1
-    #pragma unroll
-        for (int cg = 0; cg < kTopGroups; ++cg)
-    #pragma unroll
-            for (int a4 = 0; a4 < 4; ++a4)
-                for (int i = 0; i < 2; ++i) acc[cg][a4][i][0] = acc[cg][a4][i][1] = 0.0f;
-    #pragma unroll
-        for (int j = 0; j < NW; ++j) {
-            const int w4 = warp * NW + j;
-    #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int g = 2 * w4 + h;
-                const uint32_t wa = h ? w[j].z : w[j].x, wb = h ? w[j].w : w[j].y;
-                uint32_t a[2][4];
-                float sg[2][2];
-    #pragma unroll
-                for (int mi = 0; mi < 2; ++mi)
-    #pragma unroll
-                    for (int i = 0; i < 2; ++i) {
-                        const int src = 16 * mi + 8 * i + r;
-                        const uint32_t v0 = __shfl_sync(0xffffffffu, wa, src), v1 = __shfl_sync(0xffffffffu, wb, src);
-                        a[mi][i] = (v0 >> (2 * t)) & 0x03030303u;
-                        a[mi][2 + i] = (v1 >> (2 * t)) & 0x03030303u;
-                        const uint32_t sw = __shfl_sync(0xffffffffu, s[j], src);
-                        sg[mi][i] = __half2float(__ushort_as_half((unsigned short) (h ? (sw >> 16) : (sw & 0xffff))));
-                    }
-    #pragma unroll
-                for (int cg = 0; cg < kTopGroups; ++cg) {
-                    const int col = cg * 8 + r;
-                    int bw0 = 0, bw1 = 0;
-                    if (col < nc) {
-                        const int* q = reinterpret_cast<const int*>(x[col * NB + g].qs);
-                        bw0 = __ldg(q + t);
-                        bw1 = __ldg(q + 4 + t);
-                    }
-                    const float2 dd = *reinterpret_cast<const float2*>(&xdd[g][cg * 8 + 2 * t]);
-                    const float2 xx = *reinterpret_cast<const float2*>(&xs[g][cg * 8 + 2 * t]);
-    #pragma unroll
-                    for (int mi = 0; mi < 2; ++mi) {
-                        int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-                        asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                                     : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
-                                     : "r"(a[mi][0]), "r"(a[mi][1]), "r"(a[mi][2]), "r"(a[mi][3]), "r"(bw0), "r"(bw1));
-                        acc[cg][mi * 2][0][0] += sg[mi][0] * (dd.x * (float) d0 - 1.5f * xx.x);
-                        acc[cg][mi * 2][0][1] += sg[mi][0] * (dd.y * (float) d1 - 1.5f * xx.y);
-                        acc[cg][mi * 2][1][0] += sg[mi][1] * (dd.x * (float) d2 - 1.5f * xx.x);
-                        acc[cg][mi * 2][1][1] += sg[mi][1] * (dd.y * (float) d3 - 1.5f * xx.y);
-                    }
-                }
-            }
-        }
-        // acc[mi * 2][i][cc] holds row 16 * mi + 8 * i + r, column 2t + cc
-    #pragma unroll
-        for (int mi = 0; mi < 2; ++mi)
-    #pragma unroll
-            for (int i = 0; i < 2; ++i)
-    #pragma unroll
-                for (int cc = 0; cc < 2; ++cc)
-    #pragma unroll
-                    for (int cg = 0; cg < kTopGroups; ++cg) red[warp][cg * 8 + 2 * t + cc][16 * mi + 8 * i + r] = acc[cg][mi * 2][i][cc];
-        __syncthreads();
-        const int row = tile * 32 + lane;
-        for (int c = warp; c < nc; c += 4) {
-            float v = red[0][c][lane] + red[1][c][lane] + red[2][c][lane] + red[3][c][lane];
-            if (row >= n_rows) v = __int_as_float(0xff800000);
-            float2* out = cand + ((size_t) c * n_tiles + tile) * kTopPer;
-            // the tile's kTopPer best (value, then the lower row): a lane's rank is the number of rows before it in that order
-            // (the passes of a max-and-remove reduction that picked the same rows, with a shuffle a row each instead of ten a
-            // pick); the rows past the finite ones read as (-inf, row 0) as the passes gave them
-            const float ninf = __int_as_float(0xff800000);
-            int rank = 0;
-#pragma unroll
-            for (int j = 0; j < 32; ++j) {
-                const float vj = __shfl_sync(0xffffffffu, v, j);
-                rank += (vj > v) || (vj == v && j < lane);
-            }
-            const int nf = __popc(__ballot_sync(0xffffffffu, v > ninf));
-            if (v > ninf && rank < kTopPer) out[rank] = make_float2(v, __int_as_float(tile * 32 + lane));
-            if (lane < kTopPer && lane >= nf) out[lane] = make_float2(ninf, __int_as_float(tile * 32));
-        }
-        __syncthreads();   // the next tile's red[] writes follow this tile's reads
-#pragma unroll
-        for (int j = 0; j < NW; ++j) { w[j] = more ? wn[j] : w[j]; s[j] = more ? sn[j] : s[j]; }
-    }
+    __shared__ px::ColsShared<N_IN, kTopGroups, false> sh;
+    px::score_cols<N_IN, kTopGroups, false>(sh, wq, sc, x, nc, n_rows, n_tiles, [&](int c, int tile, float v, float) {
+        px::tile_best<kTopPer>(v, tile, cand + ((size_t) c * n_tiles + tile) * kTopPer);
+    });
 }
 
 struct TopShared {
@@ -416,41 +284,7 @@ __global__ void __launch_bounds__(512) q80_screen_topk_kernel(const Q80B* __rest
         total = f.cnt;
     }
     if (total > kTopCand) {   // the kTopCand best keys: a radix select over the key's bytes, most significant first
-        if (tid == 0) { f.want = 0ull; f.need = kTopCand; }
-        unsigned long long mask = 0ull;
-        for (int shift = 56; shift >= 0; shift -= 8) {
-            if (tid < 256) f.hist[tid] = 0;
-            __syncthreads();
-            const unsigned long long want = f.want;
-            for (int i = tid; i < nc; i += 512) {
-                const float2 c = __ldcg(&cand[i]);
-                if (!(c.x > ninf && c.x >= lo)) continue;
-                const unsigned long long key = px::cand_key(c);
-                if ((key & mask) == want) atomicAdd(&f.hist[(int) ((key >> shift) & 255u)], 1);
-            }
-            __syncthreads();
-            if (warp == 0) {
-                int b[8], sum = 0;
-#pragma unroll
-                for (int j = 0; j < 8; ++j) { b[j] = f.hist[255 - 8 * lane - j]; sum += b[j]; }
-                int incl = sum;
-#pragma unroll
-                for (int o = 1; o < 32; o <<= 1) {
-                    const int v = __shfl_up_sync(0xffffffffu, incl, o);
-                    if (lane >= o) incl += v;
-                }
-                const int need = f.need, excl = incl - sum;
-                if (excl < need && incl >= need) {
-                    int a = excl, j = 0;
-                    while (a + b[j] < need) a += b[j++];
-                    f.want = want | ((unsigned long long) (255 - 8 * lane - j) << shift);
-                    f.need = need - a;
-                }
-            }
-            mask |= 255ull << shift;
-            __syncthreads();
-        }
-        const unsigned long long kth = f.want;
+        const unsigned long long kth = px::kth_key(f, nc, cand, lo, kTopCand);
         if (tid == 0) f.cnt = 0;
         __syncthreads();
         for (int i = tid; i < nc; i += 512) {

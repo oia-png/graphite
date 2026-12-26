@@ -95,6 +95,10 @@ public:
     void hold(bool h) { hold_ = h; }
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
+    /// The output head's place for the answers that follow (--exp head-ram): `ram`, in page-locked RAM, its room on the card
+    /// the expert tier's; else on the card, where the tier lends it the room. Between windows. It may stay where it was when
+    /// there is no room. False with `err` when the head's bytes or the tier's tables are lost.
+    bool head_home(bool ram, cudaStream_t st, std::string& err);
     bool began() const { return began_; }
     /// `f` runs once, when the path's room is free again and before the tier takes it (null: forgotten); until then buffers that
     /// open hold `keys` bytes of indexer keys.

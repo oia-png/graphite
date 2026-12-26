@@ -58,6 +58,8 @@ struct LoadItem {
     uint8_t* host = nullptr;         ///< the destination in host memory, or
     void* dev = nullptr;             ///< in memory of device `device`
     int device = 0;
+    bool staged = false;             ///< `host` is memory the drive's own copies must not go to (a driver's pages at a card's
+                                     ///< addresses): the bytes come through the loader's staging
     Conv conv = Conv::Copy;
     uint64_t count = kOut;           ///< bytes the bar counts for the item (0: counted elsewhere)
     const char* part = nullptr;      ///< a part of the start's total of its own, by this name (a string that outlives

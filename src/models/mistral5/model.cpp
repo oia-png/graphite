@@ -24,6 +24,7 @@
 #include "basalt/model/flag_defaults.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/spec/draft_vocab.hpp"
 
@@ -140,6 +141,34 @@ bool Mistral5Model::draft_vocab(std::string& err) {
     return true;
 }
 
+// Several slots answer in batch windows, which read the head whole: their copy is made only when asked for.
+bool Mistral5Model::screens(const model::LoadRequest& req) const {
+    return core::exp_flag("head-screen", req.sessions > 1 ? 0 : 1) != 0 &&
+           basalt::kernels::head_screen_supported(basalt::kernels::HeadFormat::Mxfp8, (int) pack_.geo.n_embd);
+}
+
+// The 2-bit copy of the output head (the drafter's own copy where its head is the whole one) and the screen's scratch, in
+// `room` device bytes at most: with less every window reads the head whole.
+bool Mistral5Model::screen_head(uint64_t room, std::string& err) {
+    namespace bk = basalt::kernels;
+    const int E = (int) pack_.geo.n_embd;
+    const int64_t V = head_.rows;
+    core::HeadCopy h{bk::HeadFormat::Mxfp8, head_.w, head_screen_ && !dmap_ ? head_screen_ : nullptr, E, V, core::HeadCopy::cap_of(V), nullptr};
+    const uint64_t bytes = h.copy ? 0 : bk::head_screen_bytes(E, V), scratch = bk::head_screen_scratch_bytes(V, core::ScreenedHead::kRows, h.cap);
+    if (bytes + scratch > room) {
+        basalt::log::info("basalt mistral5", "output head: read whole, its 2-bit copy (%.0f MiB) does not fit beside the context and a "
+                          "token's experts (%.0f MiB left)", (double) (bytes + scratch) / 1048576.0, (double) room / 1048576.0);
+        return true;
+    }
+    if (!h.copy) h.copy = device_buf(bytes);
+    h.scratch = device_buf(scratch);
+    if (!h.copy || !h.scratch) return (err = "out of device memory for the output head's 2-bit copy (--exp head-screen=0 does without)", false);
+    head_copy_ = h;
+    basalt::log::info("basalt mistral5", "output head: read through a 2-bit copy (%.0f MiB%s), up to %d of its %lld rows for a draw",
+                      (double) bytes / 1048576.0, bytes == 0 ? " more, the drafter's own" : "", h.cap, (long long) V);
+    return true;
+}
+
 void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, void* stream) {
     if (!dctx_.on() || !head_screen_) return;
     const std::lock_guard<std::mutex> lock(dctx_mu_);
@@ -200,14 +229,22 @@ float* Mistral5Model::small(const std::string& name, uint64_t floats, core::Load
 }
 
 bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m,
-                        std::string& err, core::ElasticArray* own) {
+                        std::string& err, core::ElasticArray* own, bool ram) {
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeMxfp8 || K % 128 || rows % 16 || t->bytes != mx8_bytes(rows, K)) {
         err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
     std::string why;   // (without an array of its own it is a weight like the others)
-    void* p = own && own->open(t->bytes, why, /*step_granules=*/8, /*step_extents=*/true) && own->ensure(t->bytes, 0, why) ? own->data() : device_buf(t->bytes);
+    void* p = nullptr;
+    if (own && own->open(t->bytes, why, /*step_granules=*/8, /*step_extents=*/true)) {
+        if (ram && !own->ensure(t->bytes, 0, why, nullptr, nullptr, /*host_before=*/~0ull) && !own->to_card(0, why)) {   // the card's, then, all of it
+            err = "no memory for " + name + ": " + why;
+            return false;
+        }
+        if (own->ensure(t->bytes, 0, why)) p = own->data();
+    }
+    if (!p) p = device_buf(t->bytes);
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
@@ -216,11 +253,16 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
     it.file = file;
     it.off = t->offset;
     it.bytes = t->bytes;
-    it.dev = p;
-    it.device = device_;
+    if (own && own->host_bytes() > 0) {
+        it.host = static_cast<uint8_t*>(p);
+        it.staged = true;
+    } else {
+        it.dev = p;
+        it.device = device_;
+        weight_bytes_ += t->bytes;
+    }
     reads.add(it);
     m = {static_cast<const uint8_t*>(p), rows, K};
-    weight_bytes_ += t->bytes;
     return true;
 }
 
@@ -318,9 +360,20 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const TensorRef* const words = pack_.find("token_embd");
     if (!words || words->type != kTypeBF16 || words->bytes != (uint64_t) V * E * 2)
         return fail("token_embd is not BF16 [n_vocab][n_embd]");
-    if (!mx8("output", V, E, reads, file, head_, err, &head_mem_) || !(output_norm_ = small("output_norm", (uint64_t) E, reads, file, err)) ||
+    // --exp head-ram=1: the head in page-locked RAM from the start while its draws read few of its rows (screens()), so that the
+    // expert tier is sized with its room
+    head_moves_ = core::exp_flag("head-ram", 0) != 0 && screens(req) && req.sessions <= 1 && req.gpus.cards.size() <= 1 &&
+                  core::vmm::host_granularity() != 0;
+    const bool ram = head_moves_ && platform::ram_room(mx8_bytes(V, E)).has(mx8_bytes(V, E));
+    if (!mx8("output", V, E, reads, file, head_, err, &head_mem_, ram) || !(output_norm_ = small("output_norm", (uint64_t) E, reads, file, err)) ||
         !(readout_ = small("readout", kStreams, reads, file, err)))
         return fail(err);
+
+    head_in_ram_ = head_mem_.host_bytes() > 0;
+    if (head_moves_)
+        basalt::log::info("basalt mistral5", "output head: %.0f MiB in %s", (double) mx8_bytes(V, E) / 1048576.0,
+                          head_in_ram_ ? "page-locked RAM, their room on the card for experts" : "the card's memory: the RAM has no room for them");
+    head_moves_ = head_in_ram_;   // (the tier's size is planned once: a head that leaves later gives it nothing)
 
     const GdpShape& gs = g.gdp;
     int n_gdp = 0, n_sdsa = 0;
@@ -460,6 +513,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +
                                                             " MiB available; lower --max-context or use --kv int8")};
+    uint64_t least = 0;   // a copy of each expert of a token
+    for (const ExpertLayer& el : pack_.experts) least += (uint64_t) g.n_used * ((el.blob_bytes + 255) / 256 * 256);
+    if (screens(req) && !screen_head(core::policy::optional_room(free_b, (uint64_t) reserve.mib * kMiB, first, least, need), err)) return fail(err);
+    if (!head_copy_.copy && head_in_ram_) return fail("--exp head-ram=1: no room on the card for the output head's 2-bit copy");
+    if (!head_copy_.copy) head_moves_ = false;
     if (!open_tier(req, need, first, reads, err)) return fail(err);
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
@@ -616,6 +674,11 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (head_screen_) {   // the draft head is on the card now
         basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};
+    }
+    if (head_copy_.copy && head_copy_.copy != head_screen_) {
+        basalt::kernels::head_screen_pack(head_copy_.format, head_copy_.head, head_copy_.n_in, head_copy_.n_rows,
+                                          const_cast<void*>(head_copy_.copy), nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the output head's copy failed"};
     }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
     for (int i = 0; i < slots_; ++i) {

@@ -6,6 +6,7 @@
 #include "basalt/core/elastic_array.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/screened_head.hpp"
 #include "basalt/core/token_table.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -106,11 +107,19 @@ public:
     /// The token embedding: a window gathers from dev() by the numbers place() gives its tokens.
     core::TokenTable& embedding() const { return embd_; }
     const Mx8& head() const { return head_; }
+    /// ... and its 2-bit copy, through which a draw reads only the rows it can reach (no copy: --exp head-screen=0).
+    const core::HeadCopy& head_copy() const { return head_copy_; }
     /// Only an answer's rows read the head whole, so a long prompt has its room: aside, its bytes lie in page-locked RAM at the
     /// same addresses, where what reads them meanwhile reads them over the link. False with `err` when some stayed where they
     /// were; `keep_free`: the device bytes a return leaves free.
     bool head_aside(bool aside, uint64_t keep_free, std::string& err);
     uint64_t head_bytes_aside() const { return head_mem_.host_bytes(); }
+    uint64_t head_mapped() const { return head_mem_.mapped(); }   ///< ... and on the card
+    /// The head's place between prompts (--exp head-ram): in RAM while the draws read few of its rows, its room on the card the
+    /// expert tier's; on the card for a request that needs it whole (PromptPath::head_home).
+    bool head_moves() const { return head_moves_; }
+    bool head_in_ram() const { return head_in_ram_; }
+    void head_in_ram(bool ram) { head_in_ram_ = ram; }
     /// False once a move could not be undone: the head's bytes are not known to be anywhere, and nothing may read them.
     bool head_usable() const { return head_mem_.usable(); }
     /// The device bytes head_aside gives: 0 with several slots, whose answers go on between a prompt's chunks, and with
@@ -171,14 +180,17 @@ public:
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
     /// `own`: the array to put it in, not yet open.
+    /// ... and `ram`: its bytes in page-locked RAM, where there is room for them.
     bool mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err,
-             core::ElasticArray* own = nullptr);
+             core::ElasticArray* own = nullptr, bool ram = false);
     bool bf16(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m, std::string& err);
     bool ports(const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err);
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes);
     bool draft_vocab(std::string& err);
+    bool screens(const model::LoadRequest& req) const;
+    bool screen_head(uint64_t room, std::string& err);
     bool reads_experts(const model::LoadRequest& req, uint64_t table) const;
     /// `need`: the card's bytes beside the tier at the whole context, `first`: what of them the start leaves free.
     bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t first, core::LoadPlan& reads, std::string& err);
@@ -195,6 +207,8 @@ private:
     mutable core::TokenTable embd_;
     Mx8 head_;
     core::ElasticArray head_mem_;      // the head's bytes
+    core::HeadCopy head_copy_;
+    bool head_moves_ = false, head_in_ram_ = false;
     Mx8 dhead_;
     int32_t* dmap_ = nullptr;
     uint8_t* head_screen_ = nullptr;   // the draft head's 2-bit copy (mx_screen)

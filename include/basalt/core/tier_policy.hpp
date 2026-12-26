@@ -556,6 +556,14 @@ inline uint64_t slot_state_room(uint64_t slot, int slots, bool frozen) {
     return slot * (uint64_t) (frozen && slots > 1 ? slots : 1);
 }
 
+/// The card's room for a buffer taken before the tier opens and never given back, with `floor` bytes staying free: beside
+/// what the start places (`first`, and `least` bytes of the tier's slots) and beside the whole promised context (`need`),
+/// for which a tier that learns lends every slot. Under a context whose cells are backed as it grows, either may be more.
+inline uint64_t optional_room(uint64_t free_bytes, uint64_t floor, uint64_t first, uint64_t least, uint64_t need) {
+    const uint64_t kept = floor + std::max(first + least, need);
+    return free_bytes > kept ? free_bytes - kept : 0;
+}
+
 /// Slots per layer a lent arena opens again with: all `lent` when they fit above the reserve, else what fits above the
 /// tier's own room and the reserve.
 inline int64_t reclaim_slots(uint64_t free_bytes, uint64_t room, uint64_t floor, uint64_t one_each, int64_t lent) {

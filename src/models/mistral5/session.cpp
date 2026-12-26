@@ -118,6 +118,10 @@ uint64_t laid(const std::vector<uint64_t>& cells) {
     return sum;
 }
 
+// The words of a session's picks on the card and on the host: the draws' (kRows), what a row's later calls take, the screened head's.
+constexpr int kPickScreen = 32, kPickWords = 64;
+static_assert(kPickScreen + core::ScreenedHead::kWords <= kPickWords && core::ScreenedHead::kRows >= kRows);
+
 // A session's own state, one fixed region of its KV pool (core::PooledKv::add_fixed), backed with its first position: the
 // DeltaProduct states and records, its window's logits and final states, its picks, its drafter's own rows.
 struct Own {
@@ -136,7 +140,7 @@ void lay_own(Own& o, const Geometry& g, A&& a) {
     o.rec_in = f((int64_t) ng * kRows * cc), o.rec_conv = f((int64_t) ng * kRows * cc), o.rec_ab = f((int64_t) ng * kRows * ab);
     o.logits = f((int64_t) kRows * g.n_vocab);
     o.tap = f(kRows * E), o.h_last = f(E);
-    o.pick = (int32_t*) a(4 * 32);
+    o.pick = (int32_t*) a(4 * kPickWords);
 }
 
 // A bump allocator over a region (null: counting only), 256-byte aligned pieces.
@@ -400,13 +404,14 @@ bool Session::init(std::string& err) {
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
     logits_ = o.logits, lp_ = m_.batch().lp, tap_ = o.tap, h_last_ = o.h_last, pick_ = o.pick;
     void* h = nullptr;
-    if (cudaHostAlloc(&h, (size_t) kStage * 2 * kRows * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc(&h, (size_t) kStage * 2 * kRows * 4 + kPickWords * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the staging";
         return false;
     }
     pinned_.push_back(h);
     io_h_ = (int32_t*) h;
     pick_h_ = io_h_ + (size_t) kStage * 2 * kRows;
+    screen_.init(m_.head_copy(), pick_ + kPickScreen, pick_h_ + kPickScreen);
     if (m_.mtp()) {
         if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocDefault) != cudaSuccess) {
             err = "cannot pin the drafter's staging";

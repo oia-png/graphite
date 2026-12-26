@@ -71,7 +71,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   as decode windows.
 - **Decode:** windows of up to 16 rows. The projections read their weights once a window, the experts run grouped by
   expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the
-  rows beside it: drafting gives plain decoding's tokens.
+  rows beside it: drafting gives plain decoding's tokens. The head is read through a 2-bit copy (251 MiB of the card) where a
+  request's sampling allows it, with the same tokens ([Output head](../design/output-head.md)).
 
 ## Memory
 

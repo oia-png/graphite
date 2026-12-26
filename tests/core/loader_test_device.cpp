@@ -1,11 +1,13 @@
 // tests/core/loader_test_device.cpp - the loader cases that need a CUDA device or force the pinned-memory fallback.
 #include "loader_test_fixture.hpp"
 
+#include "basalt/core/elastic_array.hpp"
 #include "basalt/core/loader.hpp"
 
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/ram_table.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 
 #include "basalt/kernels/f16_bits.hpp"
@@ -42,6 +44,25 @@ void device(const TestFile& f) {
             (void) cudaGetLastError();
             return;
         }
+    }
+    if (vmm::host_granularity() != 0) {   // host pages at a card's addresses (ElasticArray): staged reads land there
+        ElasticArray a;
+        std::string err;
+        const uint64_t n = std::min<uint64_t>(f.bytes.size(), 40ull << 20);
+        const bool open = a.open(n, err, 4, /*step_extents=*/true) && a.ensure(n, 0, err, nullptr, nullptr, ~0ull);
+        check(open && a.host_bytes() == a.backed(), "an array in host memory");
+        LoadPlan plan;
+        LoadItem it;
+        it.file = plan.file(f.path);
+        it.bytes = n;
+        it.host = a.data();
+        it.staged = true;
+        plan.add(it);
+        Loader loader(4);
+        check(open && loader.run(plan, err) && std::memcmp(a.data(), f.bytes.data(), n) == 0, "a staged read into an array's host pages");
+        std::vector<uint8_t> back(n);
+        check(open && a.to_card(0, err) && a.copy(back.data(), 0, n, /*to_host=*/true) && std::memcmp(back.data(), f.bytes.data(), n) == 0,
+              "... and from there to the card");
     }
     {   // a valid device then the first invalid ordinal, starting on another card when available
         int count = 0, original = 0;

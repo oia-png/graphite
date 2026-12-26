@@ -131,6 +131,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/q6k_vhead.cu
                         src/kernels/cuda/q80_screen.cu
                         src/kernels/cuda/mx_screen.cu
+                        src/kernels/cuda/head_screen.cu
                         src/kernels/cuda/native_bf16.cu
                         src/kernels/cuda/dequant_bf16.cu
                         src/kernels/cuda/wait_abort.cu
@@ -170,7 +171,7 @@ add_library(kv_tiers STATIC src/core/kv_tiers/block_ring.cpp src/core/kv_tiers/t
 target_include_directories(kv_tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(kv_tiers PUBLIC kernels core platform kvtc_fit warnings ${_gpu_runtime_target})
 # the session core: what every model's session answers the same way (a head row's requests)
-add_library(session_core STATIC src/core/head_draws.cpp)
+add_library(session_core STATIC src/core/head_draws.cpp src/core/screened_head.cpp)
 target_include_directories(session_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(session_core PUBLIC kernels core warnings ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)

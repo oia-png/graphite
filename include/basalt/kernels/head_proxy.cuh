@@ -199,12 +199,13 @@ __device__ __forceinline__ unsigned long long cand_key(float2 c) {
     return ((unsigned long long) o << 32) | (unsigned) (0xffffffffu - (unsigned) __float_as_int(c.y));
 }
 
-// The kMaxCand-th largest key among the nc candidates within kDelta of m (more than kMaxCand of them): a radix
-// select over the key's bytes, most significant first.
-__device__ __forceinline__ unsigned long long kth_key(Final& f, int nc, const float2* __restrict__ cand, float m) {
+// The kth largest key among the nc candidates of finite scores >= lo (more than kth of them): a radix select over the
+// key's bytes, most significant first, by a block of 512 threads.  F: shared state with hist[256], want and need.
+template <class F>
+__device__ __forceinline__ unsigned long long kth_key(F& f, int nc, const float2* __restrict__ cand, float lo, int kth) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const float ninf = __int_as_float(0xff800000);
-    if (tid == 0) { f.want = 0ull; f.need = kMaxCand; }
+    if (tid == 0) { f.want = 0ull; f.need = kth; }
     unsigned long long mask = 0ull;
     for (int shift = 56; shift >= 0; shift -= 8) {
         if (tid < 256) f.hist[tid] = 0;
@@ -212,7 +213,7 @@ __device__ __forceinline__ unsigned long long kth_key(Final& f, int nc, const fl
         const unsigned long long want = f.want;
         for (int i = tid; i < nc; i += 512) {
             const float2 c = __ldcg(&cand[i]);
-            if (!(c.x > ninf && c.x >= m - kDelta)) continue;
+            if (!(c.x > ninf && c.x >= lo)) continue;
             const unsigned long long k = cand_key(c);
             if ((k & mask) == want) atomicAdd(&f.hist[(int) ((k >> shift) & 255u)], 1);
         }
@@ -278,7 +279,7 @@ __device__ __forceinline__ int collect(Final& f, int n_tiles, const int32_t* __r
     __syncthreads();
     const int total = f.cnt;
     if (total > kMaxCand) {
-        const unsigned long long kth = kth_key(f, nc, cand, m);
+        const unsigned long long kth = kth_key(f, nc, cand, m - kDelta, kMaxCand);
         if (tid == 0) f.cnt = 0;
         __syncthreads();
         for (int i = tid; i < nc; i += 512) {
