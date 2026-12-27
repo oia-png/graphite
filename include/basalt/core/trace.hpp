@@ -15,6 +15,15 @@
 
 #if defined(BASALT_NVTX) && BASALT_NVTX
 #include <nvtx3/nvToolsExt.h>
+// on Windows it brings in <windows.h>, whose empty macros near and far would swallow variables of those names
+#if defined(_WIN32)
+#undef near
+#undef far
+#undef NEAR
+#undef FAR
+#define NEAR
+#define FAR
+#endif
 #define BASALT_TRACE_NVTX 1
 #else
 #define BASALT_TRACE_NVTX 0
