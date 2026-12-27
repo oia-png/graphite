@@ -48,8 +48,9 @@ memory from what the machine it runs on has. The server speaks the OpenAI and An
 - **MEMORY mode: earlier conversations stay searchable** (needs `--kv-archive-codec`). A finished conversation is kept once,
   as a part on disk of about 1.9 KB a token, and every new question brings back the blocks it needs, out of up to 4M
   tokens. Two books of 930,000 tokens each, read one after the other, no search by words, 60 questions a book: 56 right
-  about the first and 60 about the second; none without the texts. Known fault: a new conversation with nothing in it yet
-  uses this memory badly (26 of 60) until it holds about a thousand tokens; a repair is being tried.
+  about the first and 60 about the second; none without the texts. Known faults, both being repaired: a new conversation with
+  nothing in it yet uses this memory badly (26 of 60) until it holds about a thousand tokens, and ordinary questions can
+  get answers about those earlier texts. `"kv-archive-memory": "off"` turns it off and leaves the magnifier on.
 - **Pages read again.** When a question needs something from far back in a conversation, the native server finds the page
   and puts its text in front of the question, for any model ([recall](docs/design/recall.md)). `recall-dir` names a folder
   of texts searched the same way for every message: of 30 facts hidden in 20 million tokens all 30 were answered when the
@@ -115,15 +116,19 @@ Mistral 5 Nano from the SSD, on the same machine: [the design page](docs/design/
 
 ## Build and run (Windows)
 
-Visual Studio 2022 Build Tools, CUDA 13, CMake and Ninja; from an x64 VS prompt:
+Git, Visual Studio 2022 Build Tools (17.14 or later, with the C++ workload), CUDA 13, CMake and Ninja; from an x64 VS
+prompt:
 
 ```sh
+git clone -b alpha https://github.com/oia-png/graphite
+cd graphite
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="qwen4exp;mistral5;llama;qwen2;qwen3"
 cmake --build build -j
 bin\basalt.exe serve --config config.json
 ```
 
-The build needs no Python (`-DBASALT_PYTHON_ENV=ON` makes the environment of Basalt's Python front with uv).
+The build and the server need no Python; `basalt doctor`, `basalt config check` and Basalt's Python front do
+(`-DBASALT_PYTHON_ENV=ON` makes their environment with uv).
 
 Mistral 5 Nano needs no config, only [its pack](docs/models/mistral5.md#pack) (without `--max-context` a conversation
 holds 8,192 tokens):
@@ -132,7 +137,9 @@ holds 8,192 tokens):
 bin\basalt.exe serve models\Mistral-5-Nano-Preview-MXFP4.basalt --max-context 32768
 ```
 
-A config for Qwen4-35B-A3B at 128K (paths are examples):
+Qwen4-35B-A3B: its pack is `Qwen4-35B-A3B-NVFP4.basalt` (39 GiB) from
+[jesdga/Qwen4-35B-A3B-Basalt](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) on Hugging Face. A `config.json` for it
+at 128K (paths are examples):
 
 ```json
 {
@@ -159,10 +166,11 @@ For a million tokens, the model entry adds the window and the archive (one conve
 
 Without `kv-archive-codec` the archive keeps the K/V as it is (about 4.5 times the disk of the 1-bit KVTC records)
 and conversations are not kept as parts. The KVTC codec file (`--kv-archive-codec`) is a calibration of the model's K/V:
-serve with `"kv-window": 16384, "kv-archive-codec": "none", "exp": "kvtc_moments=1"`, send a few long prompts of the
-kind of text the model will read (the archive folder gets `kvtc-moments.bin`), then
-`basalt kvtc fit qwen4-1.0.kvtc kvtc-moments.bin --bits 1` writes the file on the CPU
-([kvtc-native](docs/design/kvtc-native.md)).
+serve with `"kv-window": 16384, "kv-archive-codec": "none", "exp": "kvtc_moments=1"`, send a few long prompts (well over
+16,384 tokens each) of the kind of text the model will read, and stop the server with Ctrl+C: it then writes
+`kvtc-moments.bin` to the archive folder.
+`bin\basalt.exe kvtc fit qwen4-1.0.kvtc D:/kv-archive/kvtc-moments.bin --bits 1` makes the codec file of it on the CPU in
+a few minutes ([kvtc-native](docs/design/kvtc-native.md)).
 
 ## References
 
